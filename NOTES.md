@@ -2309,3 +2309,21 @@ Reports are durable under `~/.local/share/tetrabench-release-030-final/`, includ
 `FINAL_REPORT.json`, `journeys/REPORT.json`, and `public/REPORT.json`.
 
 Generated with [OpenCode](https://opencode.ai) (model: openai/gpt-6-astra).
+
+## 2026-12-20T21:20:00Z: Paired run comparison
+
+Provenance: daily feature run requested through kestrel; observations from this
+checkout and two local Docker Oracle runs. No Modal, S3, Tigris, or model call.
+
+Observation: answering whether a harness or model change helped previously meant
+reading two `result` tables by eye. `compare` (D-141) pairs terminal runs by task
+ID from their already-validated reward summaries. A real three-task, three-attempt
+project with a coin-flip solution produced 3/9 and 5/9; the comparison reported
+`+0.222222` with a 95% bootstrap interval of `0` to `+0.666667`, verdict
+`inconclusive`. Saved `result --json` documents initially failed strict tuple
+validation; JSON-mode validation fixed that before the fixtures were recorded.
+
+Inference: with few tasks the task-level bootstrap is wide or degenerate, which
+is the honest answer; attempt-level noise is not modelled and is documented as a
+limit rather than hidden. The 46 local failures in native renewal and installer
+tests reproduce on clean `master` on this arm64 host and are environmental.
