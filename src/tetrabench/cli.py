@@ -1951,6 +1951,161 @@ def result(
         raise typer.Exit(exit_code)
 
 
+def _compared_input(selector: str, profile: str | None):
+    """Resolve a run ID or a saved ``result --json`` path to a validated summary."""
+    from tetrabench.compare import compared_run, load_result_file
+
+    if "/" in selector:
+        run_id, outcome, summary = load_result_file(Path(selector))
+        return compared_run(run_id, outcome, summary, "file"), summary
+    reference = RunReferenceStore().read(selector)
+    if reference is not None:
+        report = get_engine(reference.engine).result(reference)
+        source = "recorded"
+    elif profile is not None:
+        report = _remote_result_service(profile).result(selector)
+        source = "remote"
+    else:
+        raise ValueError(
+            f"no local reference for run {selector}; pass --profile for a remote "
+            "run, or a saved result JSON path such as ./result.json"
+        )
+    summary = getattr(report, "summary", None)
+    if getattr(report, "state", None) != "terminal" or summary is None:
+        raise ValueError(
+            f"run {selector} has no validated terminal reward summary "
+            f"(state: {getattr(report, 'state', 'unknown')})"
+        )
+    return (
+        compared_run(selector, getattr(report, "outcome", None), summary, source),
+        summary,
+    )
+
+
+def _signed(value: str) -> str:
+    return value if value.startswith("-") or value == "0" else f"+{value}"
+
+
+@app.command()
+def compare(
+    baseline: Annotated[
+        str, typer.Argument(help="Baseline run ID or saved result JSON path.")
+    ],
+    candidate: Annotated[
+        str, typer.Argument(help="Candidate run ID or saved result JSON path.")
+    ],
+    profile: Annotated[
+        str | None,
+        typer.Option(help="Remote storage profile for runs without a local reference."),
+    ] = None,
+    resamples: Annotated[
+        int, typer.Option(help="Paired bootstrap resamples over shared tasks.")
+    ] = 10_000,
+    seed: Annotated[int, typer.Option(help="Bootstrap random seed.")] = 0,
+    confidence: Annotated[
+        str, typer.Option(help="Confidence level for the delta interval.")
+    ] = "0.95",
+    fail_on_regression: Annotated[
+        bool,
+        typer.Option(
+            "--fail-on-regression",
+            help="Exit 1 when the whole delta interval is below zero.",
+        ),
+    ] = False,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit canonical JSON to stdout."),
+    ] = False,
+) -> None:
+    """Compare two terminal runs task by task with a paired bootstrap interval."""
+    from decimal import Decimal, InvalidOperation
+
+    from tetrabench.compare import compare_summaries, rounded_decimal
+
+    try:
+        try:
+            level = Decimal(confidence)
+        except InvalidOperation:
+            raise ValueError("confidence must be a decimal number") from None
+        before, before_summary = _compared_input(baseline, profile)
+        after, after_summary = _compared_input(candidate, profile)
+        report = compare_summaries(
+            before,
+            before_summary,
+            after,
+            after_summary,
+            resamples=resamples,
+            seed=seed,
+            confidence=level,
+        )
+    except (
+        BotoCoreError,
+        ClientError,
+        ModalError,
+        OSError,
+        RuntimeError,
+        S3ConflictError,
+        S3IntegrityError,
+        ValueError,
+        ValidationError,
+    ) as error:
+        _fail_command(error, json_output=json_output)
+    if json_output:
+        typer.echo(canonical_model_bytes(report).decode("utf-8"))
+    else:
+        sides = (("Baseline", report.baseline), ("Candidate", report.candidate))
+        for label, side in sides:
+            aggregate = (
+                rounded_decimal(side.aggregate) if side.aggregate is not None else None
+            )
+            if side.pass_count is not None:
+                score = f"pass rate {aggregate} ({side.pass_count}/{side.sample_count})"
+            else:
+                score = f"mean reward {aggregate or 'unavailable'}"
+            out.print(
+                f"{label}: {side.run_id} ({side.outcome or 'no outcome'}; {score})",
+                markup=False,
+            )
+        percent = Decimal(report.interval.confidence) * 100
+        out.print(
+            f"Shared tasks: {report.shared_task_count}; mean task score "
+            f"{report.baseline_mean} -> {report.candidate_mean}",
+            markup=False,
+        )
+        out.print(
+            f"Delta: {_signed(report.mean_delta)} "
+            f"({percent.normalize():f}% CI {_signed(report.interval.lower)} to "
+            f"{_signed(report.interval.upper)}; {report.interval.resamples} paired "
+            f"bootstrap resamples, seed {report.interval.seed})",
+            markup=False,
+        )
+        out.print(
+            f"Verdict: {report.verdict} ({report.improved_count} improved, "
+            f"{report.regressed_count} regressed, {report.unchanged_count} unchanged)",
+            markup=False,
+        )
+        table = Table("Task", "Baseline", "Candidate", "Delta", "Change")
+        style = {"improved": "green", "regressed": "red", "unchanged": "dim"}
+        for task in report.tasks:
+            table.add_row(
+                task.task_id,
+                task.baseline,
+                task.candidate,
+                _signed(task.delta),
+                f"[{style[task.change]}]{task.change}[/{style[task.change]}]",
+            )
+        out.print(table)
+        for label, task_ids in (
+            ("Only in baseline", report.baseline_only),
+            ("Only in candidate", report.candidate_only),
+            ("Reward unavailable", report.unavailable),
+        ):
+            if task_ids:
+                out.print(f"{label}: {', '.join(task_ids)}", markup=False)
+    if fail_on_regression and report.verdict == "regressed":
+        raise typer.Exit(1)
+
+
 def _print_artifact_verification(report) -> None:
     """Identical, untruncated audit evidence for recorded and legacy routing."""
     out.print(f"Run: {report.run_id}", markup=False)

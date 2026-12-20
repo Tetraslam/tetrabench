@@ -1,0 +1,386 @@
+{
+  "cleanup_complete": true,
+  "costs": {
+    "auxiliary": {
+      "amount_usd": null,
+      "coverage": "unknown",
+      "sources": [
+        "unknown"
+      ]
+    },
+    "evidence": [
+      {
+        "amount_usd": null,
+        "category": "model",
+        "coverage": "unknown",
+        "limitations": [
+          "Observed model unavailable; requested identity is not observation"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/coin-flip__F44HyuR",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "auxiliary",
+        "coverage": "unknown",
+        "limitations": [
+          "Auxiliary usage is not independently covered"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/coin-flip__F44HyuR",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "model",
+        "coverage": "unknown",
+        "limitations": [
+          "Observed model unavailable; requested identity is not observation"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/coin-flip__dQ6t4mN",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "auxiliary",
+        "coverage": "unknown",
+        "limitations": [
+          "Auxiliary usage is not independently covered"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/coin-flip__dQ6t4mN",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "model",
+        "coverage": "unknown",
+        "limitations": [
+          "Observed model unavailable; requested identity is not observation"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/coin-flip__mz96VuF",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "auxiliary",
+        "coverage": "unknown",
+        "limitations": [
+          "Auxiliary usage is not independently covered"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/coin-flip__mz96VuF",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "model",
+        "coverage": "unknown",
+        "limitations": [
+          "Observed model unavailable; requested identity is not observation"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/hello-tetrabench__TEv2Tq6",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "auxiliary",
+        "coverage": "unknown",
+        "limitations": [
+          "Auxiliary usage is not independently covered"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/hello-tetrabench__TEv2Tq6",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "model",
+        "coverage": "unknown",
+        "limitations": [
+          "Observed model unavailable; requested identity is not observation"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/hello-tetrabench__dPmjCDg",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "auxiliary",
+        "coverage": "unknown",
+        "limitations": [
+          "Auxiliary usage is not independently covered"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/hello-tetrabench__dPmjCDg",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "model",
+        "coverage": "unknown",
+        "limitations": [
+          "Observed model unavailable; requested identity is not observation"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/hello-tetrabench__qg5pneG",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "auxiliary",
+        "coverage": "unknown",
+        "limitations": [
+          "Auxiliary usage is not independently covered"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/hello-tetrabench__qg5pneG",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "model",
+        "coverage": "unknown",
+        "limitations": [
+          "Observed model unavailable; requested identity is not observation"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/off-by-one__JAzu3NY",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "auxiliary",
+        "coverage": "unknown",
+        "limitations": [
+          "Auxiliary usage is not independently covered"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/off-by-one__JAzu3NY",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "model",
+        "coverage": "unknown",
+        "limitations": [
+          "Observed model unavailable; requested identity is not observation"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/off-by-one__fjWadAp",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "auxiliary",
+        "coverage": "unknown",
+        "limitations": [
+          "Auxiliary usage is not independently covered"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/off-by-one__fjWadAp",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "model",
+        "coverage": "unknown",
+        "limitations": [
+          "Observed model unavailable; requested identity is not observation"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/off-by-one__izB3NiJ",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "auxiliary",
+        "coverage": "unknown",
+        "limitations": [
+          "Auxiliary usage is not independently covered"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "harbor-job/off-by-one__izB3NiJ",
+        "source": "unknown",
+        "source_artifacts": []
+      },
+      {
+        "amount_usd": null,
+        "category": "infrastructure",
+        "coverage": "unknown",
+        "limitations": [
+          "Infrastructure billing is not collected by the Harbor runner"
+        ],
+        "observed_models": [],
+        "requested_model": null,
+        "scope": "run",
+        "source": "unknown",
+        "source_artifacts": []
+      }
+    ],
+    "infrastructure": {
+      "amount_usd": null,
+      "coverage": "unknown",
+      "sources": [
+        "unknown"
+      ]
+    },
+    "limitations": [
+      "Known amounts are subtotals; missing evidence is not zero",
+      "Harness prices and estimates are not a reconciled provider invoice"
+    ],
+    "model": {
+      "amount_usd": null,
+      "coverage": "unknown",
+      "sources": [
+        "unknown"
+      ]
+    },
+    "omitted_evidence_count": 0,
+    "schema_version": 1
+  },
+  "detail": "Local native Harbor evidence.",
+  "job_directory": "/private/output/candidate/harbor-job",
+  "outcome": "succeeded",
+  "result_error": null,
+  "reward": "0.555555555555555555555555555555555555555555555555556",
+  "run_id": "candidate",
+  "schema_version": 1,
+  "state": "terminal",
+  "summary": {
+    "aggregate": "0.555555555555555555555555555555555555555555555555556",
+    "aggregate_kind": "binary_pass_rate",
+    "pass_count": 5,
+    "policy": "binary",
+    "sample_count": 9,
+    "schema_version": 1,
+    "task_count": 3,
+    "tasks": [
+      {
+        "aggregate": "0.666666666666666666666666666666666666666666666666667",
+        "pass_count": 2,
+        "policy": "binary",
+        "sample_count": 3,
+        "task_id": "coin-flip"
+      },
+      {
+        "aggregate": "1",
+        "pass_count": 3,
+        "policy": "binary",
+        "sample_count": 3,
+        "task_id": "hello-tetrabench"
+      },
+      {
+        "aggregate": "0",
+        "pass_count": 0,
+        "policy": "binary",
+        "sample_count": 3,
+        "task_id": "off-by-one"
+      }
+    ],
+    "trials": [
+      {
+        "policy": "binary",
+        "sample_index": null,
+        "task_id": "coin-flip",
+        "trial_name": "coin-flip__F44HyuR",
+        "value": "1"
+      },
+      {
+        "policy": "binary",
+        "sample_index": null,
+        "task_id": "coin-flip",
+        "trial_name": "coin-flip__dQ6t4mN",
+        "value": "1"
+      },
+      {
+        "policy": "binary",
+        "sample_index": null,
+        "task_id": "coin-flip",
+        "trial_name": "coin-flip__mz96VuF",
+        "value": "0"
+      },
+      {
+        "policy": "binary",
+        "sample_index": null,
+        "task_id": "hello-tetrabench",
+        "trial_name": "hello-tetrabench__TEv2Tq6",
+        "value": "1"
+      },
+      {
+        "policy": "binary",
+        "sample_index": null,
+        "task_id": "hello-tetrabench",
+        "trial_name": "hello-tetrabench__dPmjCDg",
+        "value": "1"
+      },
+      {
+        "policy": "binary",
+        "sample_index": null,
+        "task_id": "hello-tetrabench",
+        "trial_name": "hello-tetrabench__qg5pneG",
+        "value": "1"
+      },
+      {
+        "policy": "binary",
+        "sample_index": null,
+        "task_id": "off-by-one",
+        "trial_name": "off-by-one__JAzu3NY",
+        "value": "0"
+      },
+      {
+        "policy": "binary",
+        "sample_index": null,
+        "task_id": "off-by-one",
+        "trial_name": "off-by-one__fjWadAp",
+        "value": "0"
+      },
+      {
+        "policy": "binary",
+        "sample_index": null,
+        "task_id": "off-by-one",
+        "trial_name": "off-by-one__izB3NiJ",
+        "value": "0"
+      }
+    ]
+  }
+}

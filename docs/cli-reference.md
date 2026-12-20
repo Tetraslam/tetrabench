@@ -1118,6 +1118,36 @@ run IDs from validated remote record keys; malformed keys make the command exit
 `3`, as do conflicting run records. There is no remote index or tetrabench run
 database.
 
+### Run comparison
+
+`tetrabench compare BASELINE CANDIDATE [--profile PROFILE] [--resamples N]
+[--seed N] [--confidence LEVEL] [--fail-on-regression] [--json]` pairs two
+terminal runs task by task. Each argument is a run ID or, when it contains `/`,
+a saved `result --json` document such as `./baseline.json`. Run IDs route
+through their local reference like `result`; `--profile` is needed only for a
+remote run without one. Saved documents are revalidated against the canonical
+reward-summary invariants, so edited counts are rejected.
+
+Both runs need a validated terminal reward summary and the same reward policy.
+Each task's score is its binary pass rate or numeric mean over its attempts.
+Tasks present in only one run, or with an unavailable numeric reward, are listed
+and excluded from the paired statistics. Task deltas, both mean task scores,
+and the interval are rounded to six decimal places.
+
+The interval is a percentile bootstrap of the mean task delta, resampling shared
+tasks with replacement (default 10,000 resamples, seed 0, 95% confidence). The
+same inputs and settings produce identical output. Resampling tasks treats each
+task as one paired observation; it does not model attempt-level noise within a
+task, and few tasks give wide or degenerate intervals. The verdict is `improved`
+or `regressed` only when the whole interval lies above or below zero; otherwise
+it is `inconclusive`. A per-task `improved` or `regressed` label only reports
+the sign of that task's delta.
+
+`compare` exits `0` after a comparison, including regressions. With
+`--fail-on-regression` it exits `1` for a `regressed` verdict, for use as a CI
+gate. Unknown runs, nonterminal runs, incomparable policies, no shared task, and
+invalid files or settings exit `2`. It reads results only and writes nothing.
+
 ## Cancellation and recovery
 
 `tetrabench cancel RUN_ID` asks before mutation. For a running Docker job, it

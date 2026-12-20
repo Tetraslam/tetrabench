@@ -131,6 +131,7 @@ stricter rules used by tetrabench's own benchmark catalog.
 | `submit` | Compatibility alias for `run --engine modal --detach` | Cloud mutation |
 | `status`, `result` | Inspect a run using its recorded engine and location | Local or provider reads |
 | `runs` | List local run references/receipts or remote records | Local or provider reads |
+| `compare` | Pair two terminal runs task by task with a bootstrap interval | Local or provider reads |
 | `cancel` | Interrupt local work or cancel remote work | Mutation, confirmation required |
 | `recover` | Clean a stopped Modal owner and prepare a successor | Cloud mutation, confirmation required |
 | `artifacts pull` | Download a successful Modal run's artifacts | New private output directory |
@@ -139,6 +140,17 @@ stricter rules used by tetrabench's own benchmark catalog.
 Commands except `sections` accept `--json` for canonical machine-readable output.
 The `--json` forms of `controller deploy`, `cancel`, and `recover`, plus
 `controller configure --write --json`, require `--yes`.
+
+To check whether a harness, model, or task change helped, compare two terminal
+runs of the same section. Arguments are run IDs or saved `result --json` files:
+
+```console
+tetrabench compare baseline candidate
+tetrabench result baseline --json > baseline.json
+tetrabench compare ./baseline.json candidate --fail-on-regression
+```
+
+See [run comparison](docs/cli-reference.md#run-comparison) for the statistics.
 
 See the [CLI reference](docs/cli-reference.md) for exit codes, retained failure
 evidence, provider-read boundaries, cancellation and recovery behavior, and
