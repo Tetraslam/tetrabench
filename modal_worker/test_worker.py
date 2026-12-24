@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import shutil
 import subprocess
 from types import SimpleNamespace
@@ -260,15 +261,13 @@ def test_real_phase_protocol(tmp_path, spec):
             "--ro-bind",
             "/usr",
             "/usr",
-            "--symlink",
-            "usr/bin",
-            "/bin",
-            "--symlink",
-            "usr/lib",
-            "/lib",
-            "--symlink",
-            "usr/lib",
-            "/lib64",
+        ]
+        for host_path in ("/bin", "/lib", "/lib64"):
+            if os.path.islink(host_path):
+                cmd.extend(["--symlink", os.readlink(host_path), host_path])
+            elif os.path.isdir(host_path):
+                cmd.extend(["--ro-bind", host_path, host_path])
+        cmd.extend([
             "--dev",
             "/dev",
             "--proc",
@@ -283,7 +282,7 @@ def test_real_phase_protocol(tmp_path, spec):
             "--ro-bind",
             str(group),
             "/etc/group",
-        ]
+        ])
         if "argv" in payload:
             cmd.extend(["--setenv", "OPENAI_API_KEY", "test-canary"])
         # Unprivileged user namespaces prohibit setgroups(2).

@@ -820,9 +820,7 @@ fn empty_reason(trials: &[TrialRecord]) -> &'static str {
 // ---------------------------------------------------------------------------
 // PNG
 
-// The workspace already requires the sibling rune-ui checkout.
-const FONT_DATA: &[u8] =
-    include_bytes!("../../../../rune-ui/crates/rune-ui/assets/fonts/CommitMono-500.ttf");
+const FONT_DATA: &[u8] = include_bytes!("../assets/CommitMono-500.ttf");
 
 struct Face {
     font: FontRef<'static>,
