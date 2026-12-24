@@ -1,0 +1,54 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Fence delayed publishers with durable SQLite leases and replayable commits."
+category = "systems"
+difficulty = "hard"
+tags = ["python", "sqlite", "concurrency", "leases", "fencing"]
+
+[agent]
+timeout_sec = 1800
+
+[environment]
+network_mode = "no-network"
+build_timeout_sec = 120
+cpus = 2
+memory_mb = 512
+
+[verifier]
+network_mode = "no-network"
+timeout_sec = 20
+
+[local_ns]
+enabled = true
+requires = ["python3"]
+
+[mutants.inclusive]
+file = "authority.py"
+old = "now < deadline"
+new = "now <= deadline"
+gate = "expiry"
+
+[mutants.rewind]
+file = "authority.py"
+old = "now = max(now, clock)"
+new = "now = now"
+gate = "skew"
+
+[mutants.lost_commit_clock]
+file = "authority.py"
+old = "(key, now, epoch, holder, deadline)"
+new = "(key, clock if op == 'commit' and result else now, epoch, holder, deadline)"
+gate = "skew"
+
+[mutants.owner_only]
+file = "authority.py"
+old = "owner == holder and token == epoch"
+new = "owner == holder"
+gate = "takeover"
+
+[mutants.loose_replay]
+file = "authority.py"
+old = "return receipt == (owner, value)"
+new = "return True"
+gate = "replay"

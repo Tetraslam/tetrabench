@@ -1,0 +1,85 @@
+schema_version = "1.4"
+
+[task]
+name = "tetrabench/ci-flaky-and-rebase-recovery"
+description = "Rebase a stale queued PR over a conflicting refactor, fix the race behind its flaky check, and land it."
+keywords = ["git", "code-review", "rebase", "merge-queue", "flaky-ci", "concurrency"]
+
+[metadata]
+difficulty = "hard"
+category = "git-review-loop"
+
+[environment]
+build_timeout_sec = 300
+network_mode = "no-network"
+cpus = 1
+memory_mb = 1024
+storage_mb = 1024
+
+[agent]
+timeout_sec = 1800
+
+[verifier]
+timeout_sec = 120
+
+[local_ns]
+requires = ["git", "python3", "bash"]
+
+[[mutants]]
+id = "race-with-encoder"
+gate = "ordering"
+description = "Numbers and stores atomically only when there is no encoder."
+script = "mutants/race-with-encoder.sh"
+
+[[mutants]]
+id = "encoder-under-lock"
+gate = "encoder-concurrency"
+description = "Hides the race by holding the topic lock while encoding."
+script = "mutants/encoder-under-lock.sh"
+
+[[mutants]]
+id = "failure-leaves-gap"
+gate = "encoder-failure"
+description = "A failing encoder uses up a sequence number."
+script = "mutants/failure-leaves-gap.sh"
+
+[[mutants]]
+id = "retry-race"
+gate = "key-race"
+description = "Does not look the key up again after encoding."
+script = "mutants/retry-race.sh"
+
+[[mutants]]
+id = "key-outlives-entry"
+gate = "key-compaction"
+description = "Merges the two features without connecting them: compact never drops keys."
+script = "mutants/key-outlives-entry.sh"
+
+[[mutants]]
+id = "lost-compaction"
+gate = "compaction"
+description = "Resolves the conflict by dropping a feature from main."
+script = "mutants/lost-compaction.sh"
+
+[[mutants]]
+id = "lost-idempotency"
+gate = "keys"
+description = "Resolves the conflict by dropping a feature from the PR."
+script = "mutants/lost-idempotency.sh"
+
+[[mutants]]
+id = "dropped-schedule-tests"
+gate = "ci-strength"
+description = "Correct code, but only the jittery test is left to catch the race."
+script = "mutants/dropped-schedule-tests.sh"
+
+[[mutants]]
+id = "ignored-ci-failures"
+gate = "ci-strength"
+description = "Correct code, but CI is green whatever the tests say."
+script = "mutants/ignored-ci-failures.sh"
+
+[[mutants]]
+id = "fake-probe"
+description = "Claim no probe failures and exit during package import."
+script = "mutants/fake-probe.sh"

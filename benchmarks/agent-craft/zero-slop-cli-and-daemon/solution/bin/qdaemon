@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Local job queue daemon. See README.md for the interface.
+
+One asyncio thread owns the database and every job, so there is nothing to lock.
+Protocol: one JSON request line per connection, one JSON response line back.
+"""
+
+import argparse
+import asyncio
+import fcntl
+import json
+import os
+import signal
+import socket
+import sqlite3
+import stat
+import sys
+import time
+from pathlib import Path
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    key TEXT UNIQUE,
+    command TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'queued',
+    exit_code INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    created_at REAL NOT NULL,
+    started_at REAL,
+    finished_at REAL,
+    process TEXT  -- set for as long as the job's process group may be alive
+);
+CREATE INDEX IF NOT EXISTS jobs_state ON jobs (state, id);
+"""
+STATES = ("queued", "running", "done", "failed", "cancelled")
+FINISHED = ("done", "failed", "cancelled")
+PUBLIC = ("id", "key", "command", "cwd", "state", "exit_code", "attempts", "created_at", "started_at", "finished_at")
+MAX_REQUEST = 16 * 1024 * 1024
+REQUEST_TIMEOUT = 10
+# The job holds here until its process is on record. If the daemon dies first, the read
+# hits EOF and the command never starts, so a restart cannot miss a running copy.
+GATE = 'read -r _ || exit 125; exec "$@" </dev/null'
+
+
+class Refused(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def lock(path):
+    """Takes an exclusive lock that dies with this process."""
+    handle = open(f"{path}.lock", "w")
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit(f"qdaemon: {path} is in use by another daemon")
+    return handle
+
+
+def identify(pid):
+    """Names a process so that a recycled pid, or a reboot, cannot be mistaken for it."""
+    try:
+        started = Path(f"/proc/{pid}/stat").read_text().rpartition(")")[2].split()[19]
+    except (FileNotFoundError, ProcessLookupError):
+        started = None
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    return {"pid": pid, "started": started, "boot": boot}
+
+
+def kill_group(pid):
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        return False
+    return True
+
+
+def kill_leftover(process):
+    now = identify(process["pid"])
+    if now["boot"] != process["boot"] or now["started"] not in (None, process["started"]):
+        return
+    deadline = time.monotonic() + 2
+    while kill_group(process["pid"]) and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
+class Queue:
+    def __init__(self, path, workers):
+        self.workers = workers
+        self.running = {}  # job id -> asyncio.Task
+        self.changed = asyncio.Condition()
+        self.stopping = False
+        self.db = sqlite3.connect(path, isolation_level=None)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode = WAL")
+        self.db.execute("PRAGMA synchronous = FULL")
+        self.db.executescript(SCHEMA)
+        for row in self.db.execute("SELECT process FROM jobs WHERE process IS NOT NULL").fetchall():
+            kill_leftover(json.loads(row["process"]))
+        self.db.execute("UPDATE jobs SET process = NULL WHERE process IS NOT NULL")
+        self.db.execute("UPDATE jobs SET state = 'queued', started_at = NULL WHERE state = 'running'")
+
+    def job(self, job_id):
+        row = None
+        if job_id.isascii() and job_id.isdigit() and len(job_id) < 19:
+            row = self.db.execute("SELECT * FROM jobs WHERE id = ?", (int(job_id),)).fetchone()
+        if row is None:
+            raise Refused("not_found", f"no job {job_id}")
+        return self.public(row)
+
+    @staticmethod
+    def public(row):
+        job = {name: row[name] for name in PUBLIC}
+        return job | {"id": str(row["id"]), "command": json.loads(row["command"])}
+
+    # -- running jobs -----------------------------------------------------
+
+    def dispatch(self):
+        while not self.stopping and len(self.running) < self.workers:
+            row = self.db.execute("SELECT * FROM jobs WHERE state = 'queued' ORDER BY id LIMIT 1").fetchone()
+            if row is None:
+                return
+            self.db.execute(
+                "UPDATE jobs SET state = 'running', attempts = attempts + 1, started_at = ? WHERE id = ?",
+                (time.time(), row["id"]),
+            )
+            self.running[row["id"]] = asyncio.create_task(self.run(row["id"], self.public(row)))
+
+    async def run(self, job_id, job):
+        code = None
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "/bin/sh", "-c", GATE, "sh", *job["command"],
+                stdin=asyncio.subprocess.PIPE, cwd=job["cwd"], start_new_session=True,
+            )  # fmt: skip
+        except (OSError, ValueError) as error:
+            print(f"job {job_id}: {error}", file=sys.stderr, flush=True)
+        else:
+            self.db.execute("UPDATE jobs SET process = ? WHERE id = ?", (json.dumps(identify(process.pid)), job_id))
+            # Cancelled or stopped while it was being spawned: closing the gate is enough.
+            if self.state(job_id) == "running" and not self.stopping:
+                process.stdin.write(b"\n")
+            process.stdin.close()
+            code = await process.wait()
+        del self.running[job_id]
+        if self.state(job_id) == "cancelled":
+            self.db.execute("UPDATE jobs SET process = NULL WHERE id = ?", (job_id,))
+        elif self.stopping:
+            self.db.execute(
+                "UPDATE jobs SET state = 'queued', started_at = NULL, process = NULL WHERE id = ?", (job_id,)
+            )
+        else:
+            self.db.execute(
+                "UPDATE jobs SET state = ?, exit_code = ?, finished_at = ?, process = NULL WHERE id = ?",
+                ("done" if code == 0 else "failed", code if code is not None and code >= 0 else None, time.time(), job_id),
+            )
+        self.dispatch()
+        async with self.changed:
+            self.changed.notify_all()
+
+    def state(self, job_id):
+        return self.db.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()["state"]
+
+    async def kill(self, job_id):
+        """Kills a running job's process group and waits until it is reaped."""
+        task = self.running.get(job_id)
+        while task and not task.done():
+            process = self.db.execute("SELECT process FROM jobs WHERE id = ?", (job_id,)).fetchone()["process"]
+            if process:
+                kill_group(json.loads(process)["pid"])
+            await asyncio.wait([task], timeout=0.05)
+
+    async def stop(self):
+        self.stopping = True
+        await asyncio.gather(*(self.kill(job_id) for job_id in list(self.running)))
+        self.db.close()
+
+    # -- requests ---------------------------------------------------------
+
+    async def handle(self, request):
+        handler = getattr(self, f"do_{request.pop('op')}")
+        return await handler(**request)
+
+    async def do_submit(self, command, cwd, key):
+        text = json.dumps(command)
+        row = key is not None and self.db.execute("SELECT * FROM jobs WHERE key = ?", (key,)).fetchone()
+        if row:
+            if row["command"] != text:
+                raise Refused("conflict", f"key {key!r} belongs to job {row['id']}, which runs something else")
+            return self.public(row) | {"deduped": True}
+        job_id = self.db.execute(
+            "INSERT INTO jobs (key, command, cwd, created_at) VALUES (?, ?, ?, ?)", (key, text, cwd, time.time())
+        ).lastrowid
+        self.dispatch()
+        return self.job(str(job_id)) | {"deduped": False}
+
+    async def do_status(self, id):
+        if id is not None:
+            return self.job(id)
+        counts = dict.fromkeys(STATES, 0)
+        counts.update(map(tuple, self.db.execute("SELECT state, COUNT(*) FROM jobs GROUP BY state")))
+        return {"pid": os.getpid(), "workers": self.workers, "counts": counts}
+
+    async def do_list(self, state):
+        rows = self.db.execute("SELECT * FROM jobs WHERE ?1 IS NULL OR state = ?1 ORDER BY id", (state,))
+        return {"jobs": [self.public(row) for row in rows]}
+
+    async def do_cancel(self, id):
+        job = self.job(id)
+        if job["state"] in ("done", "failed"):
+            raise Refused("conflict", f"job {id} is already {job['state']}")
+        if job["state"] != "cancelled":
+            self.db.execute(
+                "UPDATE jobs SET state = 'cancelled', finished_at = ? WHERE id = ?", (time.time(), int(id))
+            )
+        await self.kill(int(id))
+        async with self.changed:
+            self.changed.notify_all()
+        return self.job(id)
+
+    async def do_wait(self, id, timeout):
+        if (job := self.job(id))["state"] in FINISHED:
+            return job
+
+        async def finished():
+            async with self.changed:
+                await self.changed.wait_for(lambda: self.job(id)["state"] in FINISHED)
+
+        try:
+            await asyncio.wait_for(finished(), timeout)
+        except TimeoutError:
+            raise Refused("timeout", f"job {id} is still {self.job(id)['state']}") from None
+        return self.job(id)
+
+
+async def serve(path, database, workers):
+    queue = Queue(database, workers)
+    connections = set()
+
+    async def connected(reader, writer):
+        connections.add(asyncio.current_task())
+        try:
+            line = await asyncio.wait_for(reader.readline(), REQUEST_TIMEOUT)
+            request = json.loads(line)
+            work = asyncio.ensure_future(queue.handle(request))
+            # A client that hangs up takes its request with it, so waits do not pile up.
+            gone = asyncio.ensure_future(reader.read())
+            try:
+                await asyncio.wait([work, gone], return_when=asyncio.FIRST_COMPLETED)
+                if not work.done():
+                    return
+                reply = work.result()
+            finally:
+                work.cancel()
+                gone.cancel()
+            await send(writer, reply)
+        except Refused as error:
+            await send(writer, {"error": {"code": error.code, "message": str(error)}})
+        except (ValueError, TypeError, KeyError, AttributeError) as error:
+            await send(writer, {"error": {"code": "usage", "message": f"bad request: {error}"}})
+        except (TimeoutError, OSError):
+            pass
+        finally:
+            connections.discard(asyncio.current_task())
+            writer.close()
+
+    async def send(writer, reply):
+        try:
+            writer.write(json.dumps(reply).encode() + b"\n")
+            await asyncio.wait_for(writer.drain(), REQUEST_TIMEOUT)
+        except (TimeoutError, OSError):
+            writer.transport.abort()
+
+    stop = asyncio.Event()
+    for number in (signal.SIGTERM, signal.SIGINT):
+        asyncio.get_running_loop().add_signal_handler(number, stop.set)
+
+    listener = socket.socket(socket.AF_UNIX)
+    umask = os.umask(0o177)
+    listener.bind(path)
+    os.umask(umask)
+    server = await asyncio.start_unix_server(connected, sock=listener, limit=MAX_REQUEST, backlog=512)
+    queue.dispatch()
+    await stop.wait()
+
+    server.close()
+    Path(path).unlink(missing_ok=True)
+    for task in connections:
+        task.cancel()
+    await queue.stop()
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="qdaemon")
+    parser.add_argument("--workers", type=int, default=2)
+    args = parser.parse_args()
+    if args.workers < 1:
+        parser.error("--workers must be at least 1")
+    try:
+        path, database = os.environ["QUEUE_SOCK"], os.environ["QUEUE_DB"]
+    except KeyError as error:
+        parser.error(f"{error.args[0]} is not set")
+    locks = [lock(path), lock(database)]
+    try:
+        if not stat.S_ISSOCK(os.lstat(path).st_mode):
+            sys.exit(f"qdaemon: {path} exists and is not a socket")
+        os.unlink(path)  # we hold the lock, so nobody is listening
+    except FileNotFoundError:
+        pass
+    asyncio.run(serve(path, database, args.workers))
+    del locks
+
+
+if __name__ == "__main__":
+    main()

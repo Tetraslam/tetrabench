@@ -1,0 +1,8 @@
+#!/bin/bash
+set -eu
+cd /workspace
+python3 -IB bootstrap.py --isolated
+chown -R developer:developer app
+chown developer:developer .client
+export HOME=/home/developer
+exec setpriv --reuid=developer --regid=developer --clear-groups "$@"

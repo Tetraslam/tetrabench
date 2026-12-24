@@ -1,0 +1,57 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Recover stalled HTTP streams and pool capacity after partial events, cancellation and backpressure."
+difficulty = "hard"
+category = "debugging"
+tags = ["python", "asyncio", "http", "sse", "backpressure"]
+
+[agent]
+timeout_sec = 1800
+
+[verifier]
+timeout_sec = 25
+
+[environment]
+network_mode = "no-network"
+workdir = "/workspace"
+cpus = 1
+memory_mb = 512
+storage_mb = 1024
+
+[local_ns]
+enabled = true
+requires = ["python3", "timeout"]
+
+[[mutants]]
+id = "event-batching"
+file = "proxy.py"
+old = '''    async for data in chunks(reader):
+        await queue.put(data)'''
+new = '''    pending = b''
+    async for data in chunks(reader):
+        pending += data
+        if pending.endswith(b'\n\n'):
+            await queue.put(pending)
+            pending = b''
+    if pending:
+        await queue.put(pending)'''
+
+[[mutants]]
+id = "dirty-lease"
+file = "proxy.py"
+old = "if complete and self.healthy(reader, writer):"
+new = "if self.healthy(reader, writer):"
+
+[[mutants]]
+id = "blocked-finalizer"
+file = "proxy.py"
+old = '''    async for data in chunks(reader):
+        await queue.put(data)
+    # TaskGroup cancels the consumer on error. Only normal EOF needs a sentinel.
+    await queue.put(None)'''
+new = '''    try:
+        async for data in chunks(reader):
+            await queue.put(data)
+    finally:
+        await queue.put(None)'''

@@ -1,0 +1,2168 @@
+//! The bridge to `tbd`: a background thread that owns the HTTP client and the SSE stream, and
+//! the mapping from wire messages onto the cockpit's dataset.
+
+use std::error::Error as StdError;
+use std::io::ErrorKind;
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use chrono::{DateTime, Utc};
+use futures_util::future::join_all;
+use reqwest::{Client, RequestBuilder, Response, StatusCode};
+use rune::{Tx, Waker};
+use rune_ui::Toast;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+use tb_core::{
+    AtifStep, CheckTasksRequest, CreateRunResponse, DaemonEvent, EngineStatusResponse,
+    HealthResponse, LogStream, MineDraftRequest, MineDraftResponse, MineSessionDetail,
+    MineSessionSummary, PoolStats, RunDetail, RunSpec, RunStatus, RunSummary, SearchHit,
+    TaskCheckResult, TaskSpec, TasksResponse, TrajectoryResponse, TrialRecord, TrialStatus,
+};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+
+use crate::app::{App, Conn};
+use crate::data::{Dataset, EngineRow, MineSession, Run, Slot, TaskInfo, Trial};
+use crate::views::trajectory;
+
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Opening the event stream and health checks: a daemon this slow counts as down.
+const HELLO_TIMEOUT: Duration = Duration::from_secs(4);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
+const DRAFT_TIMEOUT: Duration = Duration::from_secs(120);
+/// Notices a peer that vanished without closing the event stream.
+const KEEPALIVE: Duration = Duration::from_secs(15);
+/// Runs whose trials are fetched up front, so the matrix opens populated.
+const EAGER_RUNS: usize = 8;
+const STEP_PAGE: usize = 1000;
+const STEP_CAP: usize = 50_000;
+/// Most warm-pool squares worth drawing, whatever capacity the daemon claims.
+const POOL_CAP: u64 = 1024;
+
+/// What the window asks of the daemon.
+#[derive(Debug)]
+pub enum Req {
+    /// Reconnect if offline, then fetch everything again.
+    Refresh,
+    /// A run's detail and trials.
+    LoadRun(String),
+    /// A trial's trajectory, diff and verifier log.
+    LoadTrial(String),
+    Cancel(String),
+    Launch(Box<RunSpec>),
+    CheckTasks {
+        tasks: Vec<String>,
+        oracle: bool,
+        noop: bool,
+    },
+    LoadSession(String),
+    Draft {
+        session_id: String,
+    },
+    Search {
+        q: String,
+        run_id: Option<String>,
+    },
+}
+
+/// What the daemon thread reports back.
+#[derive(Debug)]
+pub enum Msg {
+    Online(HealthResponse),
+    Offline {
+        attempt: u32,
+        error: String,
+        retry_secs: f64,
+    },
+    Runs(Vec<RunSummary>),
+    Run(Box<RunDetail>, Vec<TrialRecord>),
+    Trajectory {
+        trial_id: String,
+        steps: Vec<AtifStep>,
+    },
+    TrialDiff {
+        trial_id: String,
+        diff: String,
+    },
+    VerifierLog {
+        trial_id: String,
+        log: String,
+    },
+    Tasks(TasksResponse),
+    Checked(Vec<TaskCheckResult>),
+    /// A check never produced results, so nothing is being checked any more.
+    CheckFailed(String),
+    Sessions(Vec<MineSessionSummary>),
+    Session(Box<MineSessionDetail>),
+    Drafted {
+        session_id: String,
+        result: MineDraftResponse,
+    },
+    Engines(EngineStatusResponse),
+    Launched(String),
+    SearchHits {
+        q: String,
+        hits: Vec<SearchHit>,
+    },
+    Event(Box<DaemonEvent>),
+    /// A request failed; say so and carry on.
+    Failed(String),
+}
+
+pub struct Bridge {
+    rx: Receiver<Msg>,
+    tx: UnboundedSender<Req>,
+}
+
+impl Bridge {
+    pub fn spawn(base: String, waker: Waker) -> Self {
+        Self::spawn_with(base, waker, Backoff::default())
+    }
+
+    fn spawn_with(base: String, waker: Waker, backoff: Backoff) -> Self {
+        let (msg_tx, rx) = channel();
+        let (tx, reqs) = unbounded_channel();
+        let out = Out { tx: msg_tx, waker };
+        let failed = out.clone();
+        let spawned = std::thread::Builder::new()
+            .name("tbd-client".into())
+            .spawn(move || run_thread(&base, out, reqs, backoff));
+        if let Err(e) = spawned {
+            failed.dead(&e);
+        }
+        Self { rx, tx }
+    }
+
+    pub fn send(&self, req: Req) {
+        let _ = self.tx.send(req);
+    }
+
+    pub fn try_recv(&self) -> Option<Msg> {
+        self.rx.try_recv().ok()
+    }
+}
+
+/// Messages to the window, each followed by a wake so it draws within a frame.
+#[derive(Clone)]
+struct Out {
+    tx: Sender<Msg>,
+    waker: Waker,
+}
+
+impl Out {
+    fn send(&self, msg: Msg) {
+        if self.tx.send(msg).is_ok() {
+            (self.waker)();
+        }
+    }
+
+    /// The client itself could not start; there will be no retry.
+    fn dead(&self, error: &dyn StdError) {
+        tracing::error!(%error, "daemon client did not start");
+        self.send(Msg::Offline {
+            attempt: 1,
+            error: format!("client did not start: {error}"),
+            retry_secs: 0.0,
+        });
+    }
+}
+
+fn run_thread(base: &str, out: Out, reqs: UnboundedReceiver<Req>, backoff: Backoff) {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_name("tbd-client-io")
+        .enable_all()
+        .build();
+    let runtime = match runtime {
+        Ok(rt) => rt,
+        Err(e) => return out.dead(&e),
+    };
+    match Api::new(base, out.clone()) {
+        Ok(api) => runtime.block_on(serve(api, reqs, backoff)),
+        Err(e) => out.dead(&e),
+    }
+    runtime.shutdown_background();
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Backoff {
+    first: Duration,
+    max: Duration,
+}
+
+impl Default for Backoff {
+    fn default() -> Self {
+        Self {
+            first: Duration::from_secs(1),
+            max: Duration::from_secs(10),
+        }
+    }
+}
+
+impl Backoff {
+    /// Doubles per attempt up to `max`, less as much as a tenth so clients do not retry in step.
+    fn delay(self, attempt: u32, jitter: f64) -> Duration {
+        let doubled = self
+            .first
+            .saturating_mul(1 << attempt.saturating_sub(1).min(16));
+        doubled
+            .min(self.max)
+            .mul_f64(1.0 - 0.1 * jitter.clamp(0.0, 1.0))
+    }
+}
+
+fn jitter() -> f64 {
+    f64::from(Utc::now().timestamp_subsec_micros() % 1000) / 1000.0
+}
+
+/// Connects, serves the window until the connection drops, waits, and tries again. Returns once
+/// the window lets go of its `Bridge`.
+async fn serve(api: Api, mut reqs: UnboundedReceiver<Req>, backoff: Backoff) {
+    let mut attempt = 0;
+    while let Err(error) = session(&api, &mut reqs, &mut attempt).await {
+        attempt += 1;
+        let wait = backoff.delay(attempt, jitter());
+        api.out.send(Msg::Offline {
+            attempt,
+            error,
+            retry_secs: wait.as_secs_f64(),
+        });
+        if !rest(&api, &mut reqs, wait).await {
+            return;
+        }
+    }
+}
+
+/// Sleeps out the backoff; `Refresh` cuts it short. False when the window is gone.
+async fn rest(api: &Api, reqs: &mut UnboundedReceiver<Req>, wait: Duration) -> bool {
+    let sleep = tokio::time::sleep(wait);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = &mut sleep => return true,
+            req = reqs.recv() => match req {
+                None => return false,
+                Some(Req::Refresh) => return true,
+                Some(req) => api.reject(&req),
+            },
+        }
+    }
+}
+
+/// One connection's lifetime. `Err` says why it ended; `Ok` means the window is gone.
+async fn session(
+    api: &Api,
+    reqs: &mut UnboundedReceiver<Req>,
+    attempt: &mut u32,
+) -> Result<(), String> {
+    let health = api.health().await.map_err(Fault::into_text)?;
+    api.out.send(Msg::Online(health));
+    // Subscribed before the snapshot is read, so nothing falls between the two.
+    let events = api.events().await;
+    spawn(api, |api| async move { api.snapshot().await });
+    let mut events = events.map_err(Fault::into_text)?;
+    *attempt = 0;
+
+    let mut parser = SseParser::default();
+    loop {
+        tokio::select! {
+            req = reqs.recv() => match req {
+                None => return Ok(()),
+                Some(req) => spawn(api, |api| async move { api.handle(req).await }),
+            },
+            chunk = events.chunk() => match chunk {
+                Ok(Some(bytes)) => {
+                    for frame in parser.feed(&bytes) {
+                        match frame.decode() {
+                            Ok(ev) => api.out.send(Msg::Event(Box::new(ev))),
+                            Err(error) => {
+                                tracing::warn!(event = %frame.event, %error, "skipped a daemon event");
+                            }
+                        }
+                    }
+                }
+                Ok(None) => return Err("event stream closed".into()),
+                Err(e) => return Err(cause(&e)),
+            },
+        }
+    }
+}
+
+fn spawn<F>(api: &Api, task: impl FnOnce(Api) -> F)
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(task(api.clone()));
+}
+
+/// Why a request came to nothing.
+#[derive(Debug)]
+enum Fault {
+    /// The daemon could not be reached; the connection loop reports that on its own.
+    Down(String),
+    /// It answered with something other than what was asked for.
+    Answer { status: StatusCode, text: String },
+}
+
+impl Fault {
+    fn into_text(self) -> String {
+        match self {
+            Self::Down(text) | Self::Answer { text, .. } => text,
+        }
+    }
+
+    fn not_found(&self) -> bool {
+        matches!(self, Self::Answer { status, .. } if *status == StatusCode::NOT_FOUND)
+    }
+}
+
+impl From<reqwest::Error> for Fault {
+    fn from(e: reqwest::Error) -> Self {
+        Self::Down(cause(&e))
+    }
+}
+
+/// The innermost reason a request failed, in a few words and without the URL.
+fn cause(e: &reqwest::Error) -> String {
+    if e.is_timeout() {
+        return "timed out".into();
+    }
+    if e.is_builder() {
+        return "invalid daemon address".into();
+    }
+    let mut deepest: &(dyn StdError + 'static) = e;
+    while let Some(next) = deepest.source() {
+        deepest = next;
+        if let Some(io) = deepest.downcast_ref::<std::io::Error>() {
+            match io.kind() {
+                ErrorKind::ConnectionRefused => return "connection refused".into(),
+                ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted
+                | ErrorKind::BrokenPipe
+                | ErrorKind::UnexpectedEof => return "connection lost".into(),
+                ErrorKind::TimedOut => return "timed out".into(),
+                ErrorKind::HostUnreachable | ErrorKind::NetworkUnreachable => {
+                    return "host unreachable".into();
+                }
+                _ => {}
+            }
+        }
+    }
+    if e.is_body() || e.is_decode() {
+        return "connection lost".into();
+    }
+    brief(&deepest.to_string())
+}
+
+/// The first line of `text`, short enough for a toast.
+fn brief(text: &str) -> String {
+    const MAX: usize = 160;
+    let line = text.trim().lines().next().unwrap_or_default();
+    match line.char_indices().nth(MAX) {
+        Some((end, _)) => format!("{}\u{2026}", &line[..end]),
+        None => line.to_owned(),
+    }
+}
+
+/// `409 run already finished`, from a JSON error body, a text one, or the status alone.
+fn status_text(status: StatusCode, body: &str) -> String {
+    let parsed: Option<Value> = serde_json::from_str(body).ok();
+    let said = parsed.as_ref().and_then(|v| {
+        let e = v.get("error").or_else(|| v.get("message")).unwrap_or(v);
+        e.as_str().or_else(|| e.get("message")?.as_str())
+    });
+    let html = body.trim_start().starts_with('<');
+    let said = said.or_else(|| (parsed.is_none() && !html).then_some(body));
+    let said = said
+        .map(brief)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            status
+                .canonical_reason()
+                .unwrap_or("error")
+                .to_ascii_lowercase()
+        });
+    format!("{} {said}", status.as_u16())
+}
+
+fn enc(s: &str) -> std::borrow::Cow<'_, str> {
+    urlencoding::encode(s)
+}
+
+#[derive(Clone)]
+struct Api {
+    http: Client,
+    base: Arc<str>,
+    out: Out,
+}
+
+impl Api {
+    fn new(base: &str, out: Out) -> reqwest::Result<Self> {
+        let base = base.trim_end_matches('/');
+        let base = if base.contains("://") {
+            base.to_owned()
+        } else {
+            format!("http://{base}")
+        };
+        // The daemon is on loopback or the tailnet: a proxy from the environment is never right.
+        let http = Client::builder()
+            .no_proxy()
+            .connect_timeout(CONNECT_TIMEOUT)
+            .tcp_keepalive(KEEPALIVE)
+            .build()?;
+        Ok(Self {
+            http,
+            base: base.into(),
+            out,
+        })
+    }
+
+    fn get(&self, path: &str) -> RequestBuilder {
+        self.http
+            .get(format!("{}{path}", self.base))
+            .timeout(FETCH_TIMEOUT)
+    }
+
+    fn post(&self, path: &str) -> RequestBuilder {
+        self.http.post(format!("{}{path}", self.base))
+    }
+
+    async fn call(&self, req: RequestBuilder) -> Result<Response, Fault> {
+        let resp = req.send().await?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        Err(Fault::Answer {
+            status,
+            text: status_text(status, &body),
+        })
+    }
+
+    async fn json<T: DeserializeOwned>(&self, req: RequestBuilder) -> Result<T, Fault> {
+        let resp = self.call(req).await?;
+        let status = resp.status();
+        let body = resp.bytes().await?;
+        serde_json::from_slice(&body).map_err(|e| Fault::Answer {
+            status,
+            text: brief(&format!("unexpected response: {e}")),
+        })
+    }
+
+    async fn text(&self, req: RequestBuilder) -> Result<String, Fault> {
+        Ok(self.call(req).await?.text().await?)
+    }
+
+    async fn health(&self) -> Result<HealthResponse, Fault> {
+        self.json(self.get("/api/health").timeout(HELLO_TIMEOUT))
+            .await
+    }
+
+    /// Opens the event stream. Only the opening is timed: the stream itself may idle for hours.
+    async fn events(&self) -> Result<Response, Fault> {
+        let req = self
+            .http
+            .get(format!("{}/api/events", self.base))
+            .header(reqwest::header::ACCEPT, "text/event-stream");
+        tokio::time::timeout(HELLO_TIMEOUT, self.call(req))
+            .await
+            .unwrap_or_else(|_| Err(Fault::Down("event stream timed out".into())))
+    }
+
+    /// Reports a fetch, staying quiet when the daemon is simply gone.
+    fn deliver<T>(&self, what: &str, got: Result<T, Fault>, msg: impl FnOnce(T) -> Msg) {
+        match got {
+            Ok(v) => self.out.send(msg(v)),
+            Err(Fault::Down(error)) => tracing::debug!(what, error, "fetch dropped"),
+            Err(Fault::Answer { text, .. }) => {
+                self.out.send(Msg::Failed(format!("{what}: {text}")));
+            }
+        }
+    }
+
+    /// Reports something the user asked to change: every failure is said out loud.
+    fn settle<T>(&self, what: &str, got: Result<T, Fault>, msg: impl FnOnce(T) -> Msg) {
+        self.out.send(match got {
+            Ok(v) => msg(v),
+            Err(e) => Msg::Failed(format!("{what}: {}", e.into_text())),
+        });
+    }
+
+    async fn snapshot(&self) {
+        let runs = async {
+            let got = self
+                .json::<Vec<RunSummary>>(self.get("/api/runs?limit=200"))
+                .await;
+            let mut newest: Vec<(i64, String)> = got
+                .iter()
+                .flatten()
+                .map(|r| (started(r, i64::MAX), r.run_id.clone()))
+                .collect();
+            newest.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+            self.deliver("runs", got, Msg::Runs);
+            join_all(
+                newest
+                    .iter()
+                    .take(EAGER_RUNS)
+                    .map(|(_, id)| self.load_run(id)),
+            )
+            .await;
+        };
+        let tasks = async {
+            let got = self.json(self.get("/api/tasks")).await;
+            self.deliver("tasks", got, Msg::Tasks);
+        };
+        let engines = async {
+            let got = self.json(self.get("/api/engines")).await;
+            self.deliver("engines", got, Msg::Engines);
+        };
+        let sessions = async {
+            let got = self.json(self.get("/api/mine/sessions?limit=50")).await;
+            self.deliver("sessions", got, Msg::Sessions);
+        };
+        tokio::join!(runs, tasks, engines, sessions);
+    }
+
+    async fn load_run(&self, id: &str) {
+        let path = format!("/api/runs/{}", enc(id));
+        let got = tokio::try_join!(
+            self.json::<RunDetail>(self.get(&path)),
+            self.json::<Vec<TrialRecord>>(self.get(&format!("{path}/trials"))),
+        );
+        self.deliver(&format!("run {id}"), got, |(detail, trials)| {
+            Msg::Run(Box::new(detail), trials)
+        });
+    }
+
+    async fn trajectory(&self, path: &str) -> Result<Vec<AtifStep>, Fault> {
+        let mut steps = Vec::new();
+        let mut offset = 0;
+        loop {
+            let limit = STEP_PAGE.min(STEP_CAP - steps.len());
+            let url = format!("{path}/trajectory?offset={offset}&limit={limit}");
+            let page: TrajectoryResponse = self.json(self.get(&url)).await?;
+            steps.extend(page.steps);
+            match page.next_offset {
+                // A cursor that does not advance would never end.
+                Some(next) if next > offset && steps.len() < STEP_CAP => offset = next,
+                _ => break,
+            }
+        }
+        steps.truncate(STEP_CAP);
+        Ok(steps)
+    }
+
+    async fn load_trial(&self, id: &str) {
+        // A trial that has not got that far yet has nothing there, which is not a failure.
+        fn or_empty<T: Default>(got: Result<T, Fault>) -> Result<T, Fault> {
+            match got {
+                Err(e) if e.not_found() => Ok(T::default()),
+                got => got,
+            }
+        }
+        let path = format!("/api/trials/{}", enc(id));
+        let steps = async {
+            let got = or_empty(self.trajectory(&path).await);
+            self.deliver(&format!("trajectory {id}"), got, |steps| Msg::Trajectory {
+                trial_id: id.to_owned(),
+                steps,
+            });
+        };
+        let diff = async {
+            let got = or_empty(self.text(self.get(&format!("{path}/diff"))).await);
+            self.deliver(&format!("diff {id}"), got, |diff| Msg::TrialDiff {
+                trial_id: id.to_owned(),
+                diff,
+            });
+        };
+        let log = async {
+            let url = format!("{path}/logs?stream=verifier&tail=400");
+            let got = or_empty(self.text(self.get(&url)).await);
+            self.deliver(&format!("verifier log {id}"), got, |log| Msg::VerifierLog {
+                trial_id: id.to_owned(),
+                log,
+            });
+        };
+        tokio::join!(steps, diff, log);
+    }
+
+    async fn handle(&self, req: Req) {
+        match req {
+            Req::Refresh => {
+                if let Ok(health) = self.health().await {
+                    self.out.send(Msg::Online(health));
+                }
+                self.snapshot().await;
+            }
+            Req::LoadRun(id) => self.load_run(&id).await,
+            Req::LoadTrial(id) => self.load_trial(&id).await,
+            Req::Cancel(id) => {
+                let post = self
+                    .post(&format!("/api/runs/{}/cancel", enc(&id)))
+                    .timeout(FETCH_TIMEOUT);
+                if let Err(e) = self.call(post).await {
+                    self.out
+                        .send(Msg::Failed(format!("cancel {id}: {}", e.into_text())));
+                    // The window already shows it cancelled; put the truth back.
+                    self.load_run(&id).await;
+                }
+            }
+            Req::Launch(spec) => {
+                let post = self.post("/api/runs").timeout(FETCH_TIMEOUT).json(&spec);
+                let got = self.json::<CreateRunResponse>(post).await;
+                self.settle("launch", got, |r| Msg::Launched(r.run_id));
+            }
+            Req::CheckTasks {
+                tasks,
+                oracle,
+                noop,
+            } => {
+                let body = CheckTasksRequest {
+                    tasks,
+                    oracle,
+                    noop,
+                    engine: None,
+                };
+                // Oracles run for as long as they run, so there is no deadline.
+                let post = self.post("/api/tasks/check").json(&body);
+                self.out.send(match self.json(post).await {
+                    Ok(results) => Msg::Checked(results),
+                    Err(e) => Msg::CheckFailed(format!("check: {}", e.into_text())),
+                });
+            }
+            Req::LoadSession(id) => {
+                let got = self
+                    .json(self.get(&format!("/api/mine/sessions/{}", enc(&id))))
+                    .await;
+                self.deliver(&format!("session {id}"), got, |s| Msg::Session(Box::new(s)));
+            }
+            Req::Draft { session_id } => {
+                let body = MineDraftRequest {
+                    session_id: session_id.clone(),
+                    output_dir: "benchmarks/mined".into(),
+                    name: None,
+                };
+                let post = self
+                    .post("/api/mine/draft")
+                    .timeout(DRAFT_TIMEOUT)
+                    .json(&body);
+                let got = self.json(post).await;
+                self.settle(&format!("draft {session_id}"), got, |result| Msg::Drafted {
+                    session_id: session_id.clone(),
+                    result,
+                });
+            }
+            Req::Search { q, run_id } => {
+                let mut path = format!("/api/search?q={}&limit=200", enc(&q));
+                if let Some(run) = &run_id {
+                    path.push_str(&format!("&run_id={}", enc(run)));
+                }
+                let got = self.json(self.get(&path)).await;
+                self.deliver("search", got, |hits| Msg::SearchHits { q, hits });
+            }
+        }
+    }
+
+    /// Offline: fetches are dropped, but a change the user asked for is never lost silently.
+    fn reject(&self, req: &Req) {
+        const WHY: &str = "tbd is offline";
+        self.out.send(match req {
+            Req::Cancel(id) => Msg::Failed(format!("cancel {id}: {WHY}")),
+            Req::Launch(_) => Msg::Failed(format!("launch: {WHY}")),
+            Req::Draft { session_id } => Msg::Failed(format!("draft {session_id}: {WHY}")),
+            Req::CheckTasks { .. } => Msg::CheckFailed(format!("check: {WHY}")),
+            Req::Refresh
+            | Req::LoadRun(_)
+            | Req::LoadTrial(_)
+            | Req::LoadSession(_)
+            | Req::Search { .. } => return,
+        });
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct SseFrame {
+    event: String,
+    data: String,
+}
+
+impl SseFrame {
+    /// The self-describing envelope, or a bare payload named by the frame's `event:` field.
+    fn decode(&self) -> serde_json::Result<DaemonEvent> {
+        let body: Value = serde_json::from_str(&self.data)?;
+        let enveloped = body.get("event").is_some_and(Value::is_string);
+        serde_json::from_value(if enveloped {
+            body
+        } else {
+            json!({ "event": self.event, "data": body })
+        })
+    }
+}
+
+/// An incremental `text/event-stream` parser: feed it bytes cut anywhere.
+#[derive(Debug, Default)]
+struct SseParser {
+    line: Vec<u8>,
+    /// The last byte was a `\r`, so a `\n` next belongs to the same line ending.
+    after_cr: bool,
+    event: String,
+    data: Option<String>,
+}
+
+impl SseParser {
+    fn feed(&mut self, mut bytes: &[u8]) -> Vec<SseFrame> {
+        let mut frames = Vec::new();
+        if bytes.is_empty() {
+            return frames;
+        }
+        if std::mem::take(&mut self.after_cr) {
+            bytes = bytes.strip_prefix(b"\n").unwrap_or(bytes);
+        }
+        while let Some(end) = bytes.iter().position(|b| matches!(b, b'\n' | b'\r')) {
+            self.line.extend_from_slice(&bytes[..end]);
+            let cr = bytes[end] == b'\r';
+            bytes = &bytes[end + 1..];
+            if cr {
+                self.after_cr = bytes.is_empty();
+                bytes = bytes.strip_prefix(b"\n").unwrap_or(bytes);
+            }
+            let line = std::mem::take(&mut self.line);
+            frames.extend(self.end_line(&String::from_utf8_lossy(&line)));
+        }
+        self.line.extend_from_slice(bytes);
+        frames
+    }
+
+    fn end_line(&mut self, line: &str) -> Option<SseFrame> {
+        if line.is_empty() {
+            let event = std::mem::take(&mut self.event);
+            return self.data.take().map(|data| SseFrame { event, data });
+        }
+        let (field, value) = line.split_once(':').unwrap_or((line, ""));
+        let value = value.strip_prefix(' ').unwrap_or(value);
+        match field {
+            "event" => value.clone_into(&mut self.event),
+            "data" => match &mut self.data {
+                Some(data) => {
+                    data.push('\n');
+                    data.push_str(value);
+                }
+                None => self.data = Some(value.to_owned()),
+            },
+            // Comments have an empty field name; `id` and `retry` mean nothing here.
+            _ => {}
+        }
+        None
+    }
+}
+
+/// Folds one daemon message into the app.
+pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
+    app.data.now_unix = Utc::now().timestamp();
+    match msg {
+        Msg::Online(health) => online(app, health),
+        Msg::Offline {
+            attempt,
+            error,
+            retry_secs,
+        } => {
+            app.conn = Conn::Offline {
+                attempt,
+                error,
+                retry_secs,
+            };
+        }
+        Msg::Runs(summaries) => {
+            reshape(app, |data| {
+                // Oldest first: each new run goes in front of the last.
+                for s in summaries.iter().rev() {
+                    upsert_summary(data, s);
+                }
+            });
+            // The newest runs arrive with the snapshot; an older one on screen needs asking for.
+            if app.runs.run >= EAGER_RUNS
+                && let Some(run) = app.data.runs.get(app.runs.run)
+            {
+                app.send(Req::LoadRun(run.id.clone()));
+            }
+        }
+        Msg::Run(detail, trials) => reshape(app, |data| fold_run(data, *detail, trials)),
+        Msg::Trajectory { trial_id, steps } => {
+            if let Some(t) = trial_mut(&mut app.data, &trial_id) {
+                let last = steps.last().map_or(0, |s| s.step_id);
+                let streamed = std::mem::replace(&mut t.steps, steps);
+                // Steps that streamed in while the fetch was in flight.
+                t.steps
+                    .extend(streamed.into_iter().filter(|s| s.step_id > last));
+                t.steps_loaded = true;
+            }
+        }
+        Msg::TrialDiff { trial_id, diff } => {
+            if let Some(t) = trial_mut(&mut app.data, &trial_id) {
+                t.diff = diff;
+            }
+        }
+        Msg::VerifierLog { trial_id, log } => {
+            if let Some(t) = trial_mut(&mut app.data, &trial_id) {
+                t.verifier_log = log;
+            }
+        }
+        Msg::Tasks(resp) => {
+            let old = std::mem::take(&mut app.data.tasks);
+            app.data.tasks = resp
+                .tasks
+                .into_iter()
+                .map(|spec| {
+                    let known = old.iter().find(|t| t.id == spec.id);
+                    task_info(spec, known)
+                })
+                .collect();
+        }
+        Msg::Checked(results) => {
+            let now = app.data.now_unix;
+            for r in results {
+                let Some(t) = app.data.tasks.iter_mut().find(|t| t.id == r.task_id) else {
+                    continue;
+                };
+                // A check of one kind says nothing about the other.
+                t.oracle = r.oracle_reward.or(t.oracle);
+                t.noop = r.noop_reward.or(t.noop);
+                if !r.mutant_rewards.is_empty() {
+                    let dead = r.mutant_rewards.values().filter(|v| **v == 0.0).count();
+                    t.mutants = (count(dead), count(r.mutant_rewards.len()));
+                }
+                let engines = &r.validation.supported_engines;
+                if !engines.is_empty() {
+                    t.engines = engines.iter().map(|e| e.as_str().to_owned()).collect();
+                }
+                t.checked_unix = Some(now);
+                t.checking = false;
+            }
+        }
+        Msg::CheckFailed(error) => {
+            for t in &mut app.data.tasks {
+                t.checking = false;
+            }
+            app.toast(Toast::danger(error), tx);
+        }
+        Msg::Sessions(summaries) => {
+            let mut old = std::mem::take(&mut app.data.sessions);
+            for summary in summaries {
+                let at = old
+                    .iter()
+                    .position(|s| s.summary.session_id == summary.session_id);
+                let mut s = at.map(|i| old.remove(i)).unwrap_or_default();
+                set_summary(&mut s, summary);
+                app.data.sessions.push(s);
+            }
+            app.data.sessions.append(&mut old);
+        }
+        Msg::Session(detail) => {
+            let s = session_mut(&mut app.data, &detail.session.session_id);
+            set_summary(s, detail.session);
+            s.errors = detail.errors;
+            s.diffs = detail.diffs;
+            s.draft = detail.draft_preview.unwrap_or_default();
+        }
+        Msg::Drafted { session_id, result } => {
+            let dir = result.task_dir.display().to_string();
+            session_mut(&mut app.data, &session_id).drafted = Some(dir.clone());
+            let toast = match result.warnings.len() {
+                0 => Toast::success("Task drafted").description(dir),
+                1 => Toast::warning("Task drafted, 1 warning").description(dir),
+                n => Toast::warning(format!("Task drafted, {n} warnings")).description(dir),
+            };
+            app.toast(toast, tx);
+        }
+        Msg::Engines(resp) => fold_engines(&mut app.data, resp),
+        Msg::Launched(id) => {
+            app.toast(Toast::success(format!("Launched {id}")), tx);
+            app.send(Req::LoadRun(id));
+        }
+        Msg::SearchHits { q, hits } => {
+            tracing::debug!(q, hits = hits.len(), "search hits have nowhere to go yet");
+        }
+        Msg::Event(ev) => on_event(app, *ev, tx),
+        Msg::Failed(error) => app.toast(Toast::danger(error), tx),
+    }
+}
+
+fn online(app: &mut App, health: HealthResponse) {
+    let e = &mut app.data.engines;
+    e.version.clone_from(&health.version);
+    e.uptime_secs = health.uptime_secs;
+    e.active_runs = health.active_runs;
+    e.db = health.db;
+    for pool in &health.pools {
+        set_pool(&mut app.data, pool);
+    }
+    app.conn = Conn::Online {
+        version: health.version,
+    };
+    // Whatever a live attempt did while nobody was listening has to be fetched again.
+    for t in app.data.runs.iter_mut().flat_map(|r| &mut r.trials) {
+        t.steps_loaded &= !t.live();
+    }
+    load_open_trial(app);
+}
+
+fn on_event(app: &mut App, ev: DaemonEvent, tx: &mut Tx) {
+    match ev {
+        DaemonEvent::RunStarted(s) | DaemonEvent::RunUpdated(s) => {
+            let new = app.data.run_index(&s.run_id).is_none();
+            reshape(app, |data| {
+                upsert_summary(data, &s);
+            });
+            if new {
+                app.send(Req::LoadRun(s.run_id));
+            }
+        }
+        DaemonEvent::RunFinished(s) => {
+            reshape(app, |data| {
+                upsert_summary(data, &s);
+            });
+            let score = format!("{}/{}", s.passed, s.total);
+            app.toast(
+                match s.status {
+                    RunStatus::Failed => Toast::danger(format!("{} failed {score}", s.run_id)),
+                    RunStatus::Cancelled => Toast::new(format!("{} cancelled {score}", s.run_id)),
+                    _ => Toast::new(format!("{} finished {score}", s.run_id)),
+                },
+                tx,
+            );
+            app.send(Req::LoadRun(s.run_id));
+        }
+        DaemonEvent::TrialStarted(rec) => on_trial(app, *rec),
+        DaemonEvent::TrialFinished(rec) => {
+            let id = rec.trial_id.clone();
+            on_trial(app, *rec);
+            // The diff and the verifier's last word only exist now.
+            if open_trial_id(app) == Some(&id) {
+                app.send(Req::LoadTrial(id));
+            }
+        }
+        DaemonEvent::TrialStep {
+            run_id,
+            trial_id,
+            step,
+        } => {
+            let Some(at) = locate(&app.data, &run_id, &trial_id) else {
+                return;
+            };
+            let steps = &mut app.data.runs[at.0].trials[at.1].steps;
+            if steps.iter().rev().any(|s| s.step_id == step.step_id) {
+                return;
+            }
+            let after = steps.iter().rposition(|s| s.step_id < step.step_id);
+            steps.insert(after.map_or(0, |i| i + 1), *step);
+            if app.traj.trial == Some(at) {
+                trajectory::on_stream(app, tx);
+            }
+        }
+        DaemonEvent::TrialLog {
+            run_id,
+            trial_id,
+            stream: LogStream::Verifier,
+            line,
+        } => {
+            if let Some((r, t)) = locate(&app.data, &run_id, &trial_id) {
+                let log = &mut app.data.runs[r].trials[t].verifier_log;
+                if !log.is_empty() && !log.ends_with('\n') {
+                    log.push('\n');
+                }
+                log.push_str(&line);
+            }
+        }
+        DaemonEvent::TrialLog { .. } => {}
+        DaemonEvent::PoolUpdated(stats) => set_pool(&mut app.data, &stats),
+    }
+}
+
+/// A trial record from the stream. A run with no trials yet was never fetched, so fetch it.
+fn on_trial(app: &mut App, rec: TrialRecord) {
+    let run_id = rec.run_id.clone();
+    let unfetched = app
+        .data
+        .run_index(&run_id)
+        .is_none_or(|i| app.data.runs[i].trials.is_empty());
+    reshape(app, |data| {
+        let now = data.now_unix;
+        let i = run_or_insert(data, &rec.run_id, now);
+        let trials = &mut data.runs[i].trials;
+        match trials.iter_mut().find(|t| t.rec.trial_id == rec.trial_id) {
+            Some(t) => {
+                let old = std::mem::take(t);
+                *t = carry(old, rec);
+            }
+            None => trials.push(carry(Trial::default(), rec)),
+        }
+    });
+    if unfetched {
+        app.send(Req::LoadRun(run_id));
+    }
+}
+
+/// Changes the runs while every selection stays on the run or trial it was on: selections are
+/// positions, and a new run at the top moves them all.
+fn reshape(app: &mut App, change: impl FnOnce(&mut Dataset)) {
+    let id_at = |i: usize| app.data.runs.get(i).map(|r| r.id.clone());
+    let (run, a, b) = (id_at(app.runs.run), id_at(app.diff.a), id_at(app.diff.b));
+    let trial = open_trial_id(app).cloned();
+
+    change(&mut app.data);
+    app.data
+        .runs
+        .sort_by_key(|r| std::cmp::Reverse(r.started_unix));
+
+    let find = |id: Option<String>| id.and_then(|id| app.data.run_index(&id));
+    let (run, a, b) = (find(run), find(a), find(b));
+    app.runs.run = run.unwrap_or(app.runs.run);
+    app.diff.a = a.unwrap_or(app.diff.a);
+    app.diff.b = b.unwrap_or(app.diff.b);
+    app.traj.trial = trial.as_ref().and_then(|id| locate_any(&app.data, id));
+    app.settle();
+    // `settle` may open on a trial nobody has pressed, whose steps nobody has asked for.
+    if open_trial_id(app) != trial.as_ref() {
+        load_open_trial(app);
+    }
+}
+
+fn open_trial(app: &App) -> Option<&Trial> {
+    let (run, trial) = app.traj.trial?;
+    app.data.runs.get(run)?.trials.get(trial)
+}
+
+fn open_trial_id(app: &App) -> Option<&String> {
+    open_trial(app).map(|t| &t.rec.trial_id)
+}
+
+fn load_open_trial(app: &App) {
+    if let Some(t) = open_trial(app).filter(|t| !t.steps_loaded) {
+        app.send(Req::LoadTrial(t.rec.trial_id.clone()));
+    }
+}
+
+fn locate(data: &Dataset, run_id: &str, trial_id: &str) -> Option<(usize, usize)> {
+    let run = data.run_index(run_id)?;
+    let trials = &data.runs[run].trials;
+    let trial = trials.iter().position(|t| t.rec.trial_id == trial_id)?;
+    Some((run, trial))
+}
+
+fn locate_any(data: &Dataset, trial_id: &str) -> Option<(usize, usize)> {
+    data.runs.iter().enumerate().find_map(|(i, r)| {
+        let t = r.trials.iter().position(|t| t.rec.trial_id == trial_id)?;
+        Some((i, t))
+    })
+}
+
+fn trial_mut<'a>(data: &'a mut Dataset, trial_id: &str) -> Option<&'a mut Trial> {
+    let (run, trial) = locate_any(data, trial_id)?;
+    data.runs.get_mut(run)?.trials.get_mut(trial)
+}
+
+fn unix(at: Option<&str>) -> Option<i64> {
+    let at = DateTime::parse_from_rfc3339(at?).ok()?;
+    Some(at.timestamp())
+}
+
+/// When a run started. One still waiting to is the newest thing there is, so it counts as `now`;
+/// one that ended without saying when it began falls back to when it ended.
+fn started(s: &RunSummary, now: i64) -> i64 {
+    unix(s.started_at.as_deref())
+        .or_else(|| unix(s.ended_at.as_deref()))
+        .unwrap_or(if s.status.is_terminal() { 0 } else { now })
+}
+
+/// The run's position, adding an empty one at the front if it is new.
+fn run_or_insert(data: &mut Dataset, id: &str, started_unix: i64) -> usize {
+    data.run_index(id).unwrap_or_else(|| {
+        let run = Run {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            started_unix,
+            ..Run::default()
+        };
+        data.runs.insert(0, run);
+        0
+    })
+}
+
+fn upsert_summary(data: &mut Dataset, s: &RunSummary) -> usize {
+    let at = started(s, data.now_unix);
+    let i = run_or_insert(data, &s.run_id, at);
+    let run = &mut data.runs[i];
+    if !s.name.is_empty() {
+        run.name.clone_from(&s.name);
+    }
+    run.status = s.status;
+    run.tags.clone_from(&s.tags);
+    if s.started_at.is_some() {
+        run.started_unix = at;
+    }
+    i
+}
+
+fn fold_run(data: &mut Dataset, detail: RunDetail, trials: Vec<TrialRecord>) {
+    let RunDetail { run: rec, .. } = detail;
+    let spec = rec.spec;
+    let i = upsert_summary(
+        data,
+        &RunSummary {
+            run_id: rec.run_id,
+            name: spec.name,
+            status: rec.status,
+            tags: spec.tags,
+            started_at: rec.started_at,
+            ended_at: rec.ended_at,
+            ..RunSummary::default()
+        },
+    );
+    let run = &mut data.runs[i];
+    let first = |v: Vec<String>| v.into_iter().next().unwrap_or_default();
+    run.model = first(spec.models);
+    run.harness = first(spec.harnesses);
+    run.mod_name = first(spec.mods);
+    run.engine = spec.engine;
+    run.k = spec.k;
+    run.git_sha = rec.git_sha.unwrap_or_default();
+    let mut old = std::mem::take(&mut run.trials);
+    run.trials = trials
+        .into_iter()
+        .map(|rec| {
+            let known = old.iter_mut().find(|t| t.rec.trial_id == rec.trial_id);
+            match known.map(std::mem::take) {
+                // The stream already said how this attempt ended; the fetch was overtaken. A
+                // local cancel is only a hope, so the daemon's word replaces that one.
+                Some(t)
+                    if t.scored()
+                        && !rec.status.is_terminal()
+                        && t.rec.started_at == rec.started_at =>
+                {
+                    t
+                }
+                known => carry(known.unwrap_or_default(), rec),
+            }
+        })
+        .collect();
+}
+
+/// Gives a trial its new record, keeping what was fetched unless this is a fresh attempt.
+fn carry(old: Trial, rec: TrialRecord) -> Trial {
+    let restarted = match (&old.rec.started_at, &rec.started_at) {
+        (Some(a), Some(b)) => a != b,
+        _ => old.rec.status.is_terminal() && !rec.status.is_terminal(),
+    } && old.rec.status != TrialStatus::Queued;
+    if restarted {
+        return Trial {
+            rec,
+            ..Trial::default()
+        };
+    }
+    Trial { rec, ..old }
+}
+
+fn count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
+fn task_info(spec: TaskSpec, known: Option<&TaskInfo>) -> TaskInfo {
+    let suite = spec
+        .path
+        .parent()
+        .and_then(|p| p.file_name())
+        .map_or_else(|| "other".into(), |n| n.to_string_lossy().into_owned());
+    let gates = spec.config.effective_grader().perf_gates;
+    let mut info = TaskInfo {
+        id: spec.id,
+        suite,
+        description: spec.description,
+        tags: spec.tags,
+        difficulty: spec.difficulty.unwrap_or_default(),
+        timeout_secs: spec.config.agent.timeout_sec.unwrap_or(0.0) as u64,
+        instruction: spec.instruction,
+        gates: gates
+            .into_iter()
+            .map(|g| g.name.unwrap_or(g.metric))
+            .collect(),
+        mutants: (0, count(spec.config.mutants.len())),
+        ..TaskInfo::default()
+    };
+    if let Some(t) = known {
+        info.engines.clone_from(&t.engines);
+        info.oracle = t.oracle;
+        info.noop = t.noop;
+        info.checked_unix = t.checked_unix;
+        info.checking = t.checking;
+        if t.checked_unix.is_some() {
+            info.mutants = t.mutants;
+        }
+    }
+    info
+}
+
+fn set_summary(s: &mut MineSession, summary: MineSessionSummary) {
+    // The wire has no domain of its own; the miner lists domains first, then `subagents`.
+    let domain = summary.tags.first().filter(|t| *t != "subagents");
+    s.domain = domain.cloned().unwrap_or_default();
+    s.summary = summary;
+}
+
+fn session_mut<'a>(data: &'a mut Dataset, id: &str) -> &'a mut MineSession {
+    let known = data
+        .sessions
+        .iter()
+        .position(|s| s.summary.session_id == id);
+    let i = known.unwrap_or_else(|| {
+        let mut s = MineSession::default();
+        id.clone_into(&mut s.summary.session_id);
+        data.sessions.push(s);
+        data.sessions.len() - 1
+    });
+    &mut data.sessions[i]
+}
+
+fn fold_engines(data: &mut Dataset, resp: EngineStatusResponse) {
+    let old = std::mem::take(&mut data.engines.rows);
+    for e in resp.engines {
+        if let Some(mut pool) = e.pool {
+            pool.engine.clone_from(&e.kind);
+            set_pool(data, &pool);
+        }
+        data.engines.rows.push(EngineRow {
+            p50_ms: old
+                .iter()
+                .find(|r| r.kind == e.kind)
+                .map_or(0.0, |r| r.p50_ms),
+            kind: e.kind,
+            available: e.available,
+            note: e.error.unwrap_or_default(),
+            active: e.active,
+        });
+    }
+    data.engines.tigris_healthy = resp.tigris_healthy;
+    data.engines.pending_uploads = resp.pending_uploads;
+}
+
+/// The cockpit draws one warm pool, Docker's. Capacity that is neither busy nor idle reads as
+/// idle: the wire does not say whether it is booting.
+fn set_pool(data: &mut Dataset, stats: &PoolStats) {
+    if stats.engine != "docker" {
+        return;
+    }
+    let busy = stats.busy.min(POOL_CAP);
+    let total = stats
+        .busy
+        .saturating_add(stats.idle)
+        .max(stats.capacity)
+        .min(POOL_CAP);
+    data.engines.pool = (0..total)
+        .map(|i| if i < busy { Slot::Busy } else { Slot::Idle })
+        .collect();
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Instant;
+
+    use tb_core::{EngineStatus, RunRecord, StepKind};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::app::Launch;
+
+    const T0: &str = "2026-07-01T10:00:00Z";
+    const T1: &str = "2026-07-01T11:00:00Z";
+
+    fn summary(id: &str, at: &str, status: RunStatus) -> RunSummary {
+        RunSummary {
+            run_id: id.into(),
+            name: format!("name {id}"),
+            status,
+            started_at: Some(at.into()),
+            total: 17,
+            passed: 14,
+            ..Default::default()
+        }
+    }
+
+    fn record(run: &str, id: &str, status: TrialStatus) -> TrialRecord {
+        TrialRecord {
+            trial_id: id.into(),
+            run_id: run.into(),
+            task_id: format!("task-{id}"),
+            started_at: Some(T0.into()),
+            status,
+            ..Default::default()
+        }
+    }
+
+    fn step(id: u64) -> AtifStep {
+        AtifStep::new(id, StepKind::Assistant, format!("step {id}"))
+    }
+
+    fn step_event(run: &str, trial: &str, id: u64) -> Msg {
+        event(DaemonEvent::TrialStep {
+            run_id: run.into(),
+            trial_id: trial.into(),
+            step: Box::new(step(id)),
+        })
+    }
+
+    fn event(ev: DaemonEvent) -> Msg {
+        Msg::Event(Box::new(ev))
+    }
+
+    fn detail(id: &str, at: &str, status: RunStatus) -> Box<RunDetail> {
+        Box::new(RunDetail {
+            run: RunRecord {
+                run_id: id.into(),
+                spec: RunSpec {
+                    models: vec!["m1".into(), "m2".into()],
+                    harnesses: vec!["opencode".into()],
+                    engine: "docker".into(),
+                    k: 3,
+                    ..Default::default()
+                },
+                status,
+                started_at: Some(at.into()),
+                git_sha: Some("abc123".into()),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+    }
+
+    fn app() -> App {
+        App::with(Launch::default())
+    }
+
+    fn fold(app: &mut App, msgs: impl IntoIterator<Item = Msg>) {
+        let mut tx = Tx::default();
+        for msg in msgs {
+            apply(app, msg, &mut tx);
+        }
+    }
+
+    fn step_ids(app: &App, trial: &str) -> Vec<u64> {
+        let (r, t) = locate_any(&app.data, trial).unwrap();
+        let steps = &app.data.runs[r].trials[t].steps;
+        steps.iter().map(|s| s.step_id).collect()
+    }
+
+    // --- SSE -----------------------------------------------------------------------------
+
+    #[test]
+    fn sse_frames_survive_any_split() {
+        let text = ": hello\r\n\r\nevent: a\r\ndata: one\r\ndata: tw\u{f6}\r\nid: 7\r\n\r\n\
+                    event:b\ndata:{\"x\": 1}\n\n:ping\n\nevent: dropped\n\ndata\n\ndata: cr\r\revent: half\ndata: x";
+        let frame = |event: &str, data: &str| SseFrame {
+            event: event.into(),
+            data: data.into(),
+        };
+        let want = [
+            frame("a", "one\ntw\u{f6}"),
+            frame("b", "{\"x\": 1}"),
+            frame("", ""),
+            frame("", "cr"),
+        ];
+        let bytes = text.as_bytes();
+        for i in 0..=bytes.len() {
+            for j in i..=bytes.len() {
+                let mut p = SseParser::default();
+                let mut got = p.feed(&bytes[..i]);
+                got.extend(p.feed(&bytes[i..j]));
+                got.extend(p.feed(&bytes[j..]));
+                assert_eq!(got, want, "split at {i}, {j}");
+            }
+        }
+        let mut p = SseParser::default();
+        let got: Vec<_> = bytes.iter().flat_map(|b| p.feed(&[*b])).collect();
+        assert_eq!(got, want);
+    }
+
+    #[test]
+    fn every_event_decodes_enveloped_and_bare() {
+        for ev in [
+            DaemonEvent::RunStarted(Default::default()),
+            DaemonEvent::RunUpdated(Default::default()),
+            DaemonEvent::RunFinished(Default::default()),
+            DaemonEvent::TrialStarted(Default::default()),
+            DaemonEvent::TrialStep {
+                run_id: "r".into(),
+                trial_id: "t".into(),
+                step: Box::new(step(1)),
+            },
+            DaemonEvent::TrialLog {
+                run_id: "r".into(),
+                trial_id: "t".into(),
+                stream: LogStream::Verifier,
+                line: "ok".into(),
+            },
+            DaemonEvent::TrialFinished(Default::default()),
+            DaemonEvent::PoolUpdated(Default::default()),
+        ] {
+            let name = ev.event_name();
+            let envelope = serde_json::to_value(&ev).unwrap();
+            for body in [&envelope, &envelope["data"]] {
+                let frames = SseParser::default()
+                    .feed(format!("event: {name}\ndata: {body}\n\n").as_bytes());
+                assert_eq!(frames.len(), 1);
+                let got = frames[0].decode().unwrap();
+                assert_eq!(serde_json::to_value(&got).unwrap(), envelope);
+            }
+        }
+        let bad = |event: &str, data: &str| SseFrame {
+            event: event.into(),
+            data: data.into(),
+        };
+        assert!(bad("run.started", "not json").decode().is_err());
+        assert!(bad("run.exploded", "{}").decode().is_err());
+        assert!(bad("trial.step", "[]").decode().is_err());
+    }
+
+    // --- The bridge against a real socket ------------------------------------------------
+
+    /// Every request line and body the fake daemon saw.
+    type Seen = Arc<Mutex<Vec<(String, String)>>>;
+
+    /// A hand-written `tbd`: canned answers, and an event stream that says two things.
+    struct Fake {
+        seen: Seen,
+        rt: tokio::runtime::Runtime,
+    }
+
+    impl Fake {
+        fn start(listener: std::net::TcpListener, keep_events_open: bool) -> Self {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            let seen = Seen::default();
+            let log = seen.clone();
+            listener.set_nonblocking(true).unwrap();
+            rt.spawn(async move {
+                let listener = TcpListener::from_std(listener).unwrap();
+                while let Ok((sock, _)) = listener.accept().await {
+                    tokio::spawn(answer(sock, log.clone(), keep_events_open));
+                }
+            });
+            Self { seen, rt }
+        }
+
+        fn saw(&self, line: &str) -> Option<String> {
+            let seen = self.seen.lock().unwrap();
+            seen.iter().find(|(l, _)| l == line).map(|(_, b)| b.clone())
+        }
+
+        fn stop(self) {
+            self.rt.shutdown_background();
+        }
+    }
+
+    async fn answer(mut sock: tokio::net::TcpStream, seen: Seen, keep_events_open: bool) {
+        let mut buf = Vec::new();
+        let (head, body_at, len) = loop {
+            let mut chunk = [0; 4096];
+            let n = sock.read(&mut chunk).await.unwrap_or(0);
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+                let len = head
+                    .lines()
+                    .filter_map(|l| l.split_once(':'))
+                    .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                    .map_or(0, |(_, v)| v.trim().parse().unwrap());
+                break (head, end + 4, len);
+            }
+        };
+        while buf.len() < body_at + len {
+            if sock.read_buf(&mut buf).await.unwrap_or(0) == 0 {
+                return;
+            }
+        }
+        let line = head.lines().next().unwrap().replace(" HTTP/1.1", "");
+        let body = String::from_utf8_lossy(&buf[body_at..]).into_owned();
+        seen.lock().unwrap().push((line.clone(), body));
+
+        if line == "GET /api/events" {
+            let head =
+                "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+            let _ = sock.write_all(head.as_bytes()).await;
+            let Msg::Event(second) = step_event("r-2", "t-1", 1) else {
+                return;
+            };
+            let first = DaemonEvent::RunStarted(summary("r-2", T1, RunStatus::Running));
+            for ev in [first, *second] {
+                let data = serde_json::to_string(&ev).unwrap();
+                let frame = format!("event: {}\r\ndata: {data}\r\n\r\n", ev.event_name());
+                // In two writes, so the client sees a frame cut in half.
+                let (a, b) = frame.split_at(frame.len() / 2);
+                let _ = sock.write_all(a.as_bytes()).await;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let _ = sock.write_all(b.as_bytes()).await;
+            }
+            if keep_events_open {
+                std::future::pending::<()>().await;
+            }
+            return;
+        }
+        let (status, body) = canned(&line);
+        let reply = format!(
+            "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = sock.write_all(reply.as_bytes()).await;
+    }
+
+    fn canned(line: &str) -> (&'static str, String) {
+        let ok = |v: Value| ("200 OK", v.to_string());
+        let to = |v: &dyn erased::Json| ("200 OK", v.text());
+        match line {
+            "GET /api/health" => to(&HealthResponse {
+                version: "2.0.0".into(),
+                ..Default::default()
+            }),
+            "GET /api/runs?limit=200" => to(&vec![summary("r-1", T0, RunStatus::Completed)]),
+            "GET /api/runs/r-1" => to(&*detail("r-1", T0, RunStatus::Completed)),
+            "GET /api/runs/r-1/trials" => to(&vec![record("r-1", "t/1", TrialStatus::Passed)]),
+            "GET /api/tasks" => to(&TasksResponse::default()),
+            "GET /api/engines" => to(&EngineStatusResponse::default()),
+            "GET /api/mine/sessions?limit=50" => ok(json!([])),
+            "GET /api/trials/t%2F1/trajectory?offset=0&limit=1000" => to(&TrajectoryResponse {
+                steps: vec![step(1), step(2)],
+                next_offset: Some(2),
+            }),
+            "GET /api/trials/t%2F1/trajectory?offset=2&limit=1000" => to(&TrajectoryResponse {
+                steps: vec![step(3)],
+                next_offset: None,
+            }),
+            "GET /api/trials/t%2F1/diff" => ("200 OK", "+one".into()),
+            "POST /api/runs/r-1/cancel" => {
+                ("409 Conflict", r#"{"error":"run already finished"}"#.into())
+            }
+            "POST /api/runs" => ok(json!({ "run_id": "r-9" })),
+            "POST /api/tasks/check" => ok(json!([])),
+            "POST /api/mine/draft" => {
+                ok(json!({ "task_dir": "benchmarks/mined/x", "warnings": [] }))
+            }
+            "GET /api/search?q=a%20%26b&limit=200&run_id=r-1" => ok(json!([])),
+            _ => ("404 Not Found", String::new()),
+        }
+    }
+
+    /// `Serialize` behind a reference, so `canned` can take any wire type.
+    mod erased {
+        pub trait Json {
+            fn text(&self) -> String;
+        }
+        impl<T: serde::Serialize> Json for T {
+            fn text(&self) -> String {
+                serde_json::to_string(self).unwrap()
+            }
+        }
+    }
+
+    fn quick() -> Backoff {
+        Backoff {
+            first: Duration::from_millis(60),
+            max: Duration::from_millis(200),
+        }
+    }
+
+    fn bridge(port: u16, backoff: Backoff) -> (Bridge, Arc<AtomicUsize>) {
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let count = wakes.clone();
+        let waker: Waker = Arc::new(move || {
+            count.fetch_add(1, Ordering::SeqCst);
+        });
+        let base = format!("http://127.0.0.1:{port}/");
+        (Bridge::spawn_with(base, waker, backoff), wakes)
+    }
+
+    /// Collects messages until `done` says so.
+    fn until(bridge: &Bridge, done: impl Fn(&[Msg]) -> bool) -> Vec<Msg> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut got = Vec::new();
+        while !done(&got) {
+            assert!(Instant::now() < deadline, "timed out with {got:#?}");
+            match bridge.try_recv() {
+                Some(msg) => got.push(msg),
+                None => std::thread::sleep(Duration::from_millis(2)),
+            }
+        }
+        got
+    }
+
+    fn has(msgs: &[Msg], f: impl Fn(&Msg) -> bool) -> bool {
+        msgs.iter().any(f)
+    }
+
+    fn listen() -> (std::net::TcpListener, u16) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        (l, port)
+    }
+
+    #[test]
+    fn bridge_connects_snapshots_streams_and_answers() {
+        let (listener, port) = listen();
+        let fake = Fake::start(listener, true);
+        let (bridge, wakes) = bridge(port, quick());
+
+        let got = until(&bridge, |m| {
+            has(m, |m| matches!(m, Msg::Run(..)))
+                && has(m, |m| matches!(m, Msg::Tasks(_)))
+                && has(m, |m| matches!(m, Msg::Engines(_)))
+                && has(m, |m| matches!(m, Msg::Sessions(_)))
+                && m.iter().filter(|m| matches!(m, Msg::Event(_))).count() == 2
+        });
+        assert!(matches!(&got[0], Msg::Online(h) if h.version == "2.0.0"));
+        assert!(has(
+            &got,
+            |m| matches!(m, Msg::Runs(r) if r[0].run_id == "r-1")
+        ));
+        let events: Vec<_> = got
+            .iter()
+            .filter_map(|m| match m {
+                Msg::Event(e) => Some(e.event_name()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(events, ["run.started", "trial.step"]);
+        assert!(!has(&got, |m| matches!(
+            m,
+            Msg::Failed(_) | Msg::Offline { .. }
+        )));
+        // The wake follows the message, so the last one may still be on its way.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while wakes.load(Ordering::SeqCst) < got.len() {
+            assert!(
+                Instant::now() < deadline,
+                "a message arrived without a wake"
+            );
+            std::thread::yield_now();
+        }
+
+        // Pages are followed, ids are escaped, and a log that is not there yet is empty.
+        bridge.send(Req::LoadTrial("t/1".into()));
+        let got = until(&bridge, |m| m.len() == 3);
+        assert!(has(
+            &got,
+            |m| matches!(m, Msg::Trajectory { steps, .. } if steps.len() == 3)
+        ));
+        assert!(has(
+            &got,
+            |m| matches!(m, Msg::TrialDiff { diff, .. } if diff == "+one")
+        ));
+        assert!(has(
+            &got,
+            |m| matches!(m, Msg::VerifierLog { log, .. } if log.is_empty())
+        ));
+
+        bridge.send(Req::Cancel("r-1".into()));
+        let got = until(&bridge, |m| m.len() == 2);
+        assert!(
+            matches!(&got[0], Msg::Failed(e) if e == "cancel r-1: 409 run already finished"),
+            "{got:?}"
+        );
+        assert!(matches!(&got[1], Msg::Run(..)));
+
+        let spec = RunSpec {
+            tasks: vec!["@x".into()],
+            ..Default::default()
+        };
+        bridge.send(Req::Launch(Box::new(spec.clone())));
+        let got = until(&bridge, |m| m.len() == 1);
+        assert!(matches!(&got[0], Msg::Launched(id) if id == "r-9"));
+        let sent: RunSpec = serde_json::from_str(&fake.saw("POST /api/runs").unwrap()).unwrap();
+        assert_eq!(sent, spec);
+
+        bridge.send(Req::CheckTasks {
+            tasks: vec!["a".into()],
+            oracle: true,
+            noop: false,
+        });
+        assert!(matches!(
+            until(&bridge, |m| m.len() == 1)[0],
+            Msg::Checked(_)
+        ));
+
+        bridge.send(Req::Draft {
+            session_id: "s1".into(),
+        });
+        let got = until(&bridge, |m| m.len() == 1);
+        assert!(matches!(&got[0], Msg::Drafted { session_id, .. } if session_id == "s1"));
+        let sent: Value = serde_json::from_str(&fake.saw("POST /api/mine/draft").unwrap()).unwrap();
+        assert_eq!(sent["output_dir"], "benchmarks/mined");
+
+        bridge.send(Req::Search {
+            q: "a &b".into(),
+            run_id: Some("r-1".into()),
+        });
+        let got = until(&bridge, |m| m.len() == 1);
+        assert!(
+            matches!(&got[0], Msg::SearchHits { q, .. } if q == "a &b"),
+            "{got:?}"
+        );
+
+        bridge.send(Req::LoadSession("gone".into()));
+        let got = until(&bridge, |m| m.len() == 1);
+        assert!(matches!(&got[0], Msg::Failed(e) if e == "session gone: 404 not found"));
+
+        bridge.send(Req::Refresh);
+        until(&bridge, |m| {
+            has(m, |m| matches!(m, Msg::Online(_))) && has(m, |m| matches!(m, Msg::Runs(_)))
+        });
+        fake.stop();
+        let got = until(&bridge, |m| has(m, |m| matches!(m, Msg::Offline { .. })));
+        assert!(has(&got, |m| matches!(m, Msg::Offline { attempt: 1, .. })));
+    }
+
+    #[test]
+    fn bridge_reports_offline_then_reconnects() {
+        // Held only long enough to learn a port nobody else has.
+        let (listener, port) = listen();
+        drop(listener);
+        let (bridge, _) = bridge(port, quick());
+        let got = until(&bridge, |m| !m.is_empty());
+        let Msg::Offline {
+            attempt: 1,
+            error,
+            retry_secs,
+        } = &got[0]
+        else {
+            panic!("{got:?}");
+        };
+        assert_eq!(error, "connection refused");
+        assert!(*retry_secs > 0.0 && *retry_secs <= 0.06);
+
+        let fake = Fake::start(
+            std::net::TcpListener::bind(("127.0.0.1", port)).unwrap(),
+            false,
+        );
+        // Its stream ends at once, so the count starts over at 1.
+        let got = until(&bridge, |m| {
+            has(m, |m| matches!(m, Msg::Online(_)))
+                && matches!(m.last(), Some(Msg::Offline { .. }))
+                && has(m, |m| matches!(m, Msg::Event(_)))
+        });
+        assert!(
+            matches!(got.last(), Some(Msg::Offline { attempt: 1, error, .. }) if error == "event stream closed"),
+            "{got:?}"
+        );
+        fake.stop();
+    }
+
+    #[test]
+    fn offline_refresh_cuts_the_wait_and_mutations_say_so() {
+        let (listener, port) = listen();
+        drop(listener);
+        let hour = Backoff {
+            first: Duration::from_secs(3600),
+            max: Duration::from_secs(3600),
+        };
+        let (bridge, _) = bridge(port, hour);
+        until(&bridge, |m| {
+            has(m, |m| matches!(m, Msg::Offline { attempt: 1, .. }))
+        });
+
+        bridge.send(Req::LoadRun("r".into()));
+        bridge.send(Req::Cancel("r".into()));
+        bridge.send(Req::CheckTasks {
+            tasks: vec![],
+            oracle: true,
+            noop: true,
+        });
+        let got = until(&bridge, |m| m.len() == 2);
+        assert!(matches!(&got[0], Msg::Failed(e) if e == "cancel r: tbd is offline"));
+        assert!(matches!(&got[1], Msg::CheckFailed(_)));
+
+        bridge.send(Req::Refresh);
+        let got = until(&bridge, |m| !m.is_empty());
+        assert!(
+            matches!(&got[0], Msg::Offline { attempt: 2, .. }),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn backoff_doubles_to_ten_seconds() {
+        let b = Backoff::default();
+        let secs: Vec<f64> = (1..=6).map(|n| b.delay(n, 0.0).as_secs_f64()).collect();
+        assert_eq!(secs, [1.0, 2.0, 4.0, 8.0, 10.0, 10.0]);
+        assert_eq!(b.delay(u32::MAX, 0.0).as_secs(), 10);
+        assert!(b.delay(1, 1.0) >= Duration::from_millis(899));
+        assert!((0.0..1.0).contains(&jitter()));
+    }
+
+    #[test]
+    fn refusals_read_well() {
+        let s = StatusCode::CONFLICT;
+        assert_eq!(status_text(s, r#"{"error":"busy"}"#), "409 busy");
+        assert_eq!(
+            status_text(s, r#"{"error":{"message":"busy"}}"#),
+            "409 busy"
+        );
+        assert_eq!(status_text(s, "busy\ntrace"), "409 busy");
+        for empty in ["", "<html>", "{}", "[1]"] {
+            assert_eq!(status_text(s, empty), "409 conflict", "{empty}");
+        }
+        assert_eq!(brief(&"\u{e9}".repeat(200)).chars().count(), 161);
+    }
+
+    // --- Folding -------------------------------------------------------------------------
+
+    #[test]
+    fn folds_runs_trials_and_steps() {
+        let mut app = app();
+        fold(
+            &mut app,
+            [
+                Msg::Online(HealthResponse {
+                    version: "2.0.0".into(),
+                    uptime_secs: 9,
+                    ..Default::default()
+                }),
+                Msg::Runs(vec![
+                    summary("old", T0, RunStatus::Completed),
+                    summary("new", T1, RunStatus::Running),
+                ]),
+            ],
+        );
+        assert!(matches!(&app.conn, Conn::Online { version } if version == "2.0.0"));
+        assert_eq!(app.data.engines.uptime_secs, 9);
+        assert!(app.data.now_unix > 1_700_000_000);
+        assert_eq!(app.data.runs[0].id, "new");
+        assert_eq!(app.data.runs[1].started_unix, unix(Some(T0)).unwrap());
+
+        fold(
+            &mut app,
+            [
+                Msg::Run(
+                    detail("new", T1, RunStatus::Running),
+                    vec![
+                        record("new", "a", TrialStatus::RunningAgent),
+                        record("new", "b", TrialStatus::Failed),
+                    ],
+                ),
+                step_event("new", "a", 3),
+                Msg::Trajectory {
+                    trial_id: "a".into(),
+                    steps: vec![step(1), step(2)],
+                },
+                step_event("new", "a", 3),
+                step_event("new", "a", 4),
+                step_event("new", "nobody", 1),
+                step_event("nowhere", "a", 9),
+            ],
+        );
+        let run = &app.data.runs[0];
+        assert_eq!((run.model.as_str(), run.k), ("m1", 3));
+        assert_eq!(
+            (run.engine.as_str(), run.git_sha.as_str()),
+            ("docker", "abc123")
+        );
+        assert_eq!(run.name, "name new", "an unnamed spec keeps the known name");
+        assert!(run.trials[0].steps_loaded);
+        assert_eq!(step_ids(&app, "a"), [1, 2, 3, 4]);
+
+        // Fetching the run again keeps what was loaded.
+        fold(
+            &mut app,
+            [
+                Msg::TrialDiff {
+                    trial_id: "a".into(),
+                    diff: "+x".into(),
+                },
+                Msg::Run(
+                    detail("new", T1, RunStatus::Completed),
+                    vec![record("new", "a", TrialStatus::Passed)],
+                ),
+            ],
+        );
+        assert_eq!(app.data.runs[0].trials.len(), 1);
+        assert_eq!(app.data.runs[0].trials[0].diff, "+x");
+        assert_eq!(step_ids(&app, "a"), [1, 2, 3, 4]);
+
+        // Going offline keeps the snapshot.
+        fold(
+            &mut app,
+            [Msg::Offline {
+                attempt: 2,
+                error: "timed out".into(),
+                retry_secs: 2.0,
+            }],
+        );
+        assert!(matches!(app.conn, Conn::Offline { attempt: 2, .. }));
+        assert_eq!(app.data.runs.len(), 2);
+    }
+
+    #[test]
+    fn selections_follow_their_run_when_a_new_one_lands() {
+        let mut app = app();
+        fold(
+            &mut app,
+            [
+                Msg::Runs(vec![summary("r1", T0, RunStatus::Completed)]),
+                Msg::Run(
+                    detail("r1", T0, RunStatus::Completed),
+                    vec![record("r1", "t1", TrialStatus::Failed)],
+                ),
+            ],
+        );
+        assert_eq!((app.runs.run, app.traj.trial), (0, Some((0, 0))));
+        fold(
+            &mut app,
+            [event(DaemonEvent::RunStarted(summary(
+                "r2",
+                T1,
+                RunStatus::Running,
+            )))],
+        );
+        assert_eq!(app.data.runs[0].id, "r2");
+        assert_eq!((app.runs.run, app.traj.trial), (1, Some((1, 0))));
+        // A queued run has no start yet and still belongs on top.
+        let queued = RunSummary {
+            started_at: None,
+            ..summary("r3", T1, RunStatus::Queued)
+        };
+        fold(&mut app, [event(DaemonEvent::RunUpdated(queued))]);
+        assert_eq!(app.data.runs[0].id, "r3");
+        assert_eq!(app.runs.run, 2);
+    }
+
+    #[test]
+    fn trial_events_update_and_never_go_backwards() {
+        let mut app = app();
+        let started = record("r", "t", TrialStatus::RunningAgent);
+        fold(
+            &mut app,
+            [
+                event(DaemonEvent::TrialStarted(Box::new(started.clone()))),
+                step_event("r", "t", 1),
+                event(DaemonEvent::TrialLog {
+                    run_id: "r".into(),
+                    trial_id: "t".into(),
+                    stream: LogStream::Agent,
+                    line: "noise".into(),
+                }),
+            ],
+        );
+        for line in ["one", "two"] {
+            fold(
+                &mut app,
+                [event(DaemonEvent::TrialLog {
+                    run_id: "r".into(),
+                    trial_id: "t".into(),
+                    stream: LogStream::Verifier,
+                    line: line.into(),
+                })],
+            );
+        }
+        fold(
+            &mut app,
+            [
+                event(DaemonEvent::TrialFinished(Box::new(record(
+                    "r",
+                    "t",
+                    TrialStatus::Passed,
+                )))),
+                // Read before the trial finished, delivered after.
+                Msg::Run(detail("r", T0, RunStatus::Running), vec![started]),
+            ],
+        );
+        let t = &app.data.runs[0].trials[0];
+        assert_eq!(t.rec.status, TrialStatus::Passed);
+        assert_eq!(t.verifier_log, "one\ntwo");
+        assert_eq!(t.steps.len(), 1);
+
+        // A second attempt under the same id starts clean.
+        let again = TrialRecord {
+            started_at: Some(T1.into()),
+            ..record("r", "t", TrialStatus::Preparing)
+        };
+        fold(
+            &mut app,
+            [event(DaemonEvent::TrialStarted(Box::new(again)))],
+        );
+        let t = &app.data.runs[0].trials[0];
+        assert!(t.steps.is_empty() && t.verifier_log.is_empty() && t.live());
+    }
+
+    #[test]
+    fn a_failed_cancel_is_put_right() {
+        let mut app = app();
+        let running = || {
+            Msg::Run(
+                detail("r", T0, RunStatus::Running),
+                vec![record("r", "t", TrialStatus::RunningAgent)],
+            )
+        };
+        fold(&mut app, [running()]);
+        app.data.runs[0].status = RunStatus::Cancelled;
+        app.data.runs[0].trials[0].rec.status = TrialStatus::Cancelled;
+        fold(&mut app, [running()]);
+        assert!(app.data.runs[0].live() && app.data.runs[0].trials[0].live());
+    }
+
+    #[test]
+    fn folds_tasks_checks_sessions_and_engines() {
+        let mut app = app();
+        let tasks = || {
+            let spec = TaskSpec {
+                id: "wal".into(),
+                path: "/b/systems-hard/wal".into(),
+                ..Default::default()
+            };
+            Msg::Tasks(TasksResponse {
+                tasks: vec![spec, TaskSpec::default()],
+                suites: vec![],
+            })
+        };
+        fold(&mut app, [tasks()]);
+        assert_eq!(app.data.tasks[0].suite, "systems-hard");
+        assert_eq!(app.data.tasks[1].suite, "other");
+        app.data.tasks[0].checking = true;
+        let result = |oracle, noop, mutants: &[(&str, f64)]| {
+            Msg::Checked(vec![TaskCheckResult {
+                task_id: "wal".into(),
+                validation: Default::default(),
+                oracle_reward: oracle,
+                noop_reward: noop,
+                mutant_rewards: mutants.iter().map(|(k, v)| ((*k).into(), *v)).collect(),
+            }])
+        };
+        fold(
+            &mut app,
+            [
+                result(Some(1.0), None, &[("a", 0.0), ("b", 1.0)]),
+                result(None, Some(0.0), &[]),
+                tasks(),
+            ],
+        );
+        let t = &app.data.tasks[0];
+        assert_eq!(
+            (t.oracle, t.noop, t.mutants),
+            (Some(1.0), Some(0.0), (1, 2))
+        );
+        assert!(t.checked_unix.is_some() && !t.checking);
+
+        let session = |id: &str| MineSessionSummary {
+            session_id: id.into(),
+            tags: vec!["ml-infra".into()],
+            ..Default::default()
+        };
+        fold(
+            &mut app,
+            [
+                Msg::Sessions(vec![session("s1"), session("s2")]),
+                Msg::Session(Box::new(MineSessionDetail {
+                    session: session("s2"),
+                    errors: vec!["boom".into()],
+                    diffs: vec![],
+                    draft_preview: Some("do it".into()),
+                })),
+                Msg::Drafted {
+                    session_id: "s2".into(),
+                    result: MineDraftResponse {
+                        task_dir: "benchmarks/mined/x".into(),
+                        warnings: vec![],
+                    },
+                },
+                Msg::Sessions(vec![session("s2"), session("s1")]),
+            ],
+        );
+        assert_eq!(app.data.sessions.len(), 2);
+        let s = &app.data.sessions[0];
+        assert_eq!((s.domain.as_str(), s.draft.as_str()), ("ml-infra", "do it"));
+        assert_eq!(s.drafted.as_deref(), Some("benchmarks/mined/x"));
+        assert_eq!(app.toasts.len(), 1);
+
+        let pool = |busy, idle, capacity| PoolStats {
+            engine: "docker".into(),
+            idle,
+            busy,
+            capacity,
+        };
+        fold(
+            &mut app,
+            [
+                Msg::Engines(EngineStatusResponse {
+                    engines: vec![EngineStatus {
+                        kind: "docker".into(),
+                        available: false,
+                        error: Some("no socket".into()),
+                        active: 2,
+                        pool: Some(pool(2, 1, 4)),
+                    }],
+                    tigris_healthy: Some(true),
+                    pending_uploads: 3,
+                }),
+                event(DaemonEvent::PoolUpdated(PoolStats {
+                    engine: "modal".into(),
+                    ..pool(9, 9, 9)
+                })),
+            ],
+        );
+        let e = &app.data.engines;
+        assert_eq!((e.busy(), e.pool.len()), (2, 4));
+        assert_eq!(
+            (e.rows[0].note.as_str(), e.rows[0].active),
+            ("no socket", 2)
+        );
+        assert_eq!((e.tigris_healthy, e.pending_uploads), (Some(true), 3));
+        fold(
+            &mut app,
+            [event(DaemonEvent::PoolUpdated(pool(u64::MAX, 5, u64::MAX)))],
+        );
+        assert_eq!(app.data.engines.pool.len(), POOL_CAP as usize);
+    }
+
+    #[test]
+    fn malformed_data_does_not_panic() {
+        let mut app = app();
+        let bad_time = RunSummary {
+            started_at: Some("yesterday".into()),
+            ..summary("", T0, RunStatus::Completed)
+        };
+        fold(
+            &mut app,
+            [
+                Msg::Trajectory {
+                    trial_id: "?".into(),
+                    steps: vec![],
+                },
+                Msg::VerifierLog {
+                    trial_id: "?".into(),
+                    log: String::new(),
+                },
+                Msg::Runs(vec![]),
+                Msg::Runs(vec![bad_time, RunSummary::default()]),
+                Msg::Run(Default::default(), vec![TrialRecord::default(); 2]),
+                Msg::Run(Default::default(), vec![]),
+                event(DaemonEvent::TrialFinished(Default::default())),
+                event(DaemonEvent::RunFinished(Default::default())),
+                Msg::Checked(vec![]),
+                Msg::CheckFailed("check: 500 oops".into()),
+                Msg::Engines(Default::default()),
+                Msg::Launched(String::new()),
+                Msg::SearchHits {
+                    q: String::new(),
+                    hits: vec![],
+                },
+                Msg::Failed("x".into()),
+            ],
+        );
+        assert_eq!(app.data.runs.len(), 1);
+    }
+}

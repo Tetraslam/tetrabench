@@ -1,0 +1,42 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Repair replay positions, shared page ownership and sampling drift in a packed speculative decoder."
+category = "debugging"
+difficulty = "hard"
+tags = ["python", "inference", "speculative-decoding", "kv-cache"]
+
+[agent]
+timeout_sec = 1800.0
+
+[verifier]
+timeout_sec = 5.0
+
+[environment]
+cpus = 1
+memory_mb = 512
+network_mode = "no-network"
+workdir = "/workspace"
+
+[local_ns]
+enabled = true
+requires = ["python3", "timeout"]
+workdir = "/workspace"
+
+[[mutants]]
+id = "packed-replay-position"
+file = "engine.py"
+old = "start = ends[slot - 1] if slot else 0"
+new = "start = ends[slot - 1] - 1 if slot else 0"
+
+[[mutants]]
+id = "shared-boundary-release"
+file = "cache.py"
+old = "for i in self.ids[keep:]:"
+new = "for i in self.ids[keep - 1 if keep and self.pool.live[self.ids[keep - 1]].refs > 1 else keep:]:"
+
+[[mutants]]
+id = "bonus-reuses-draw"
+file = "engine.py"
+old = "sample(scores[-1], r.draws[cursor + len(draft)])"
+new = "sample(scores[-1], r.draws[cursor + j])"

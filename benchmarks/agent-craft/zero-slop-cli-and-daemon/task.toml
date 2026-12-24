@@ -1,0 +1,103 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Build a small job-queue daemon and CLI from a terse request, and make it survive crashes, races and bad clients."
+category = "craft"
+difficulty = "hard"
+tags = ["craft", "python", "daemon", "cli", "sqlite", "crash-recovery", "concurrency"]
+
+[agent]
+timeout_sec = 3600
+
+[verifier]
+network_mode = "no-network"
+timeout_sec = 60
+
+[environment]
+network_mode = "public"
+build_timeout_sec = 300
+cpus = 4
+memory_mb = 1024
+workdir = "/workspace"
+
+[local_ns]
+enabled = true
+requires = ["python3"]
+
+# Each mutant is the reference solution with one shortcut a hurried implementation takes.
+
+[mutants.running-jobs-stay-running]
+gate = "crash_recovery"
+file = "bin/qdaemon"
+old = """        self.db.execute("UPDATE jobs SET state = 'queued', started_at = NULL WHERE state = 'running'")\n"""
+new = ""
+
+[mutants.old-copy-keeps-running]
+gate = "crash_recovery"
+file = "bin/qdaemon"
+old = 'kill_leftover(json.loads(row["process"]))'
+new = "pass"
+
+[mutants.finished-jobs-run-again]
+gate = "crash_recovery"
+file = "bin/qdaemon"
+old = "started_at = NULL WHERE state = 'running'\")"
+new = "started_at = NULL, finished_at = NULL, exit_code = NULL WHERE state IN ('running', 'done')\")"
+
+[mutants.commit-later]
+gate = "crash_recovery"
+file = "bin/qdaemon"
+old = """        self.db.execute("PRAGMA synchronous = FULL")
+        self.db.executescript(SCHEMA)
+"""
+new = """        self.db.executescript(SCHEMA)
+        self.db.isolation_level = "IMMEDIATE"
+"""
+
+[mutants.key-only-guards-active-jobs]
+gate = "idempotency"
+file = "bin/qdaemon"
+old = "WHERE key = ?\", (key,)"
+new = "WHERE key = ? AND finished_at IS NULL\", (key,)"
+
+[mutants.key-check-then-insert]
+gate = "idempotency"
+file = "bin/qdaemon"
+old = "        job_id = self.db.execute(\n"
+new = "        await asyncio.sleep(0.01)\n        job_id = self.db.execute(\n"
+
+[mutants.key-ignores-command]
+gate = "idempotency"
+file = "bin/qdaemon"
+old = """if row["command"] != text:"""
+new = "if False:"
+
+[mutants.cancel-kills-only-the-leader]
+gate = "jobs"
+file = "bin/qdaemon"
+old = "os.killpg(pid, signal.SIGKILL)"
+new = "os.kill(pid, signal.SIGKILL)"
+
+[mutants.second-daemon-steals-socket]
+gate = "shutdown"
+file = "bin/qdaemon"
+old = "locks = [lock(path), lock(database)]"
+new = "locks = []"
+
+[mutants.sigterm-leaves-socket]
+gate = "shutdown"
+file = "bin/qdaemon"
+old = "(signal.SIGTERM, signal.SIGINT)"
+new = "(signal.SIGINT,)"
+
+[mutants.errors-are-not-json]
+gate = "interface"
+file = "bin/qctl"
+old = "        if as_json:\n"
+new = "        if False:\n"
+
+[mutants.everything-exits-one]
+gate = "interface"
+file = "bin/qctl"
+old = "return EXIT[error.code]"
+new = "return 1"

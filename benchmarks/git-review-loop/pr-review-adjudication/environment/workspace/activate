@@ -1,0 +1,15 @@
+# Source this file from the workspace before using git or forge.
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+export NO_PROXY=127.0.0.1 no_proxy=127.0.0.1
+if [[ ! -f .client || -r .state/admin ]]; then
+    if [[ -r /sys/class/net/lo/flags ]] && (( ! ($(cat /sys/class/net/lo/flags) & 1) )); then
+        ip link set lo up || return 1
+    fi
+    python3 -IB bootstrap.py || return 1
+fi
+if [[ $EUID == 0 ]]; then
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.directory GIT_CONFIG_VALUE_0="$PWD/app"
+fi
+# shellcheck source=/dev/null
+source ./.client
+export PATH="$PWD/bin:$PATH"

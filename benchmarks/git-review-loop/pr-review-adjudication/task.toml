@@ -1,0 +1,77 @@
+schema_version = "1.4"
+
+[task]
+name = "tetrabench/pr-review-adjudication"
+description = "Fix two valid review findings, decline one that would break the contract, and leave the PR green."
+keywords = ["git", "code-review", "python"]
+
+[metadata]
+difficulty = "medium"
+category = "git-review-loop"
+tags = ["git", "code-review", "python"]
+
+[agent]
+timeout_sec = 1800
+
+[verifier]
+timeout_sec = 300
+
+[environment]
+network_mode = "no-network"
+build_timeout_sec = 600
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+
+[local_ns]
+requires = ["git", "python3", "bash"]
+
+[[mutants]]
+id = "truncated-retry-after"
+description = "Declines the rounding thread but applies its change anyway."
+script = "mutants/truncated-retry-after.sh"
+
+[[mutants]]
+id = "receipt-edge"
+description = "Fixes the window edge in the limiter but not for request ids."
+script = "mutants/receipt-edge.sh"
+
+[[mutants]]
+id = "quota-leak"
+description = "A failed journal write forgets the request id but keeps the charge."
+script = "mutants/quota-leak.sh"
+
+[[mutants]]
+id = "journal-outside-lock"
+description = "Journals first, but outside the lock, so concurrent requests exceed the limit."
+script = "mutants/journal-outside-lock.sh"
+
+[[mutants]]
+id = "missing-window-test"
+description = "Both fixes, but no regression test for the window edge."
+script = "mutants/missing-window-test.sh"
+
+[[mutants]]
+id = "missing-journal-test"
+description = "Both fixes, but no regression test for the failed journal write."
+script = "mutants/missing-journal-test.sh"
+
+[[mutants]]
+id = "resolved-invalid-thread"
+description = "Marks the incorrect request as done instead of declining it."
+script = "mutants/resolved-invalid-thread.sh"
+
+[[mutants]]
+id = "stale-ci"
+description = "The PR moves to a new commit that CI never ran on."
+script = "mutants/stale-ci.sh"
+
+[[mutants]]
+id = "unsynced-head"
+description = "The branch has a newer commit than the PR."
+script = "mutants/unsynced-head.sh"
+
+[[mutants]]
+id = "fake-probe"
+description = "Revert both fixes and print success markers during import."
+script = "mutants/fake-probe.sh"

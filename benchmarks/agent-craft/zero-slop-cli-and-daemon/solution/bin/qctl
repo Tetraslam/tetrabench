@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""Command line client for qdaemon. See README.md for the interface."""
+
+import argparse
+import json
+import math
+import os
+import shlex
+import socket
+import sys
+
+EXIT = {"usage": 2, "unavailable": 3, "not_found": 4, "conflict": 5, "timeout": 124}
+STATES = ("queued", "running", "done", "failed", "cancelled")
+
+
+class Failure(Exception):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        raise Failure("usage", message)
+
+
+def seconds(text):
+    value = float(text)
+    if not (value >= 0 and math.isfinite(value)):
+        raise ValueError(text)
+    return value
+
+
+def key(text):
+    if not text:
+        raise ValueError(text)
+    return text
+
+
+def parse(argv):
+    parser = Parser(prog="qctl", allow_abbrev=False)
+    commands = parser.add_subparsers(dest="op", required=True)
+
+    def add(name, help):
+        command = commands.add_parser(name, help=help, allow_abbrev=False)
+        command.add_argument("--json", action="store_true")
+        return command
+
+    submit = add("submit", "queue a command: qctl submit [--key KEY] -- CMD [ARG...]")
+    submit.add_argument("--key", type=key)
+    add("status", "show one job, or the daemon").add_argument("id", nargs="?")
+    add("list", "show jobs").add_argument("--state", choices=STATES)
+    add("cancel", "drop or kill a job").add_argument("id")
+    wait = add("wait", "block until a job is finished")
+    wait.add_argument("id")
+    wait.add_argument("--timeout", type=seconds)
+
+    # argparse mangles everything after `--`, so the command never goes through it.
+    split = argv.index("--") if argv[:1] == ["submit"] and "--" in argv else len(argv)
+    args = vars(parser.parse_args(argv[:split]))
+    if args["op"] == "submit":
+        args["command"] = argv[split + 1 :]
+        if not args["command"] or not args["command"][0]:
+            raise Failure("usage", "submit needs a command after --")
+        args["cwd"] = os.getcwd()
+    return args
+
+
+def call(request):
+    path = os.environ.get("QUEUE_SOCK")
+    if not path:
+        raise Failure("unavailable", "QUEUE_SOCK is not set")
+    try:
+        with socket.socket(socket.AF_UNIX) as client:
+            client.settimeout(30)
+            client.connect(path)
+            client.sendall(json.dumps(request).encode() + b"\n")
+            if request["op"] == "wait":
+                client.settimeout(None)
+            with client.makefile("rb") as stream:
+                line = stream.readline()
+    except OSError as error:
+        raise Failure("unavailable", f"no daemon at {path}: {error}") from None
+    if not line.endswith(b"\n"):
+        raise Failure("unavailable", "the daemon went away")
+    reply = json.loads(line)
+    if "error" in reply:
+        raise Failure(reply["error"]["code"], reply["error"]["message"])
+    return reply
+
+
+def describe(job):
+    code = "" if job["exit_code"] is None else f" ({job['exit_code']})"
+    return f"{job['id']}\t{job['state']}{code}\t{shlex.join(job['command'])}"
+
+
+def show(op, reply):
+    if op == "submit":
+        print(reply["id"])
+    elif op == "list":
+        for job in reply["jobs"]:
+            print(describe(job))
+    elif "counts" in reply:
+        counts = ", ".join(f"{count} {state}" for state, count in reply["counts"].items())
+        print(f"pid {reply['pid']}, {reply['workers']} workers: {counts}")
+    else:
+        print(describe(reply))
+
+
+def main(argv):
+    ours = argv[: argv.index("--")] if "--" in argv else argv
+    as_json = "--json" in ours
+    try:
+        args = parse(argv)
+        del args["json"]
+        reply = call(args)
+    except Failure as error:
+        if as_json:
+            print(json.dumps({"error": {"code": error.code, "message": str(error)}}))
+        else:
+            print(f"qctl: {error}", file=sys.stderr)
+        return EXIT[error.code]
+    if as_json:
+        print(json.dumps(reply))
+    else:
+        show(args["op"], reply)
+    return int(args["op"] == "wait" and reply["state"] != "done")
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

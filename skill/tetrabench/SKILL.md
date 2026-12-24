@@ -15,17 +15,17 @@ Pass `--json` (`tb --json ...`) on any command for machine-readable output.
 
 ```sh
 # Run a single task, suite, or model × harness matrix
-tb run ./benchmarks/systems/ringbuf --oracle
-tb run @systems --harness opencode --model anthropic/claude-sonnet-4-6
-tb run @systems --matrix "harness=opencode,codex;model=claude-sonnet-4-6,gpt-5.4" -k 3 --concurrency 8
+tb run ./benchmarks/systems-hard/authority-fencing-v2 --oracle
+tb run @systems-hard --harness opencode --model ~deepseek/deepseek-flash-latest
+tb run @systems-hard --matrix "harness=opencode,codex;model=openai/gpt-6.3-astra,~deepseek/deepseek-flash-latest" -k 3 -j 8
 
 # Harness mods & dotagents ablations (canonical mod_digest recorded in run.json without secrets)
-tb run @systems --harness opencode --mod ~/Programming/dotagents/opencode --mod-strip-missing-secrets
-tb run @systems --harness opencode --mod ~/Programming/dotagents/opencode \
+tb run @systems-hard --harness opencode --mod ~/Programming/dotagents --mod-strip-missing-secrets
+tb run @systems-hard --harness opencode --mod ~/Programming/dotagents \
   --mod-disable mcp:linear,mcp:baku,skill:critique \
   --mod-enable mcp:context7 \
   --mod-set experimental.sqlite_fts=false
-tb ablate @systems --vary "mod=none,~/Programming/dotagents/opencode,~/Programming/dotagents/opencode?disable=skill:critique"
+tb ablate @systems-hard --vary "mod=none,~/Programming/dotagents,~/Programming/dotagents?disable=skill:critique"
 
 # Manage runs
 tb ls --status running
@@ -38,7 +38,7 @@ tb diff <run-a> <run-b>                 # task flip table, paired bootstrap p-va
 tb failures <run-id>                    # clustered failure modes by verifier gate & error signature
 tb trace <trial-id>                     # ATIF v1 steps, tool calls, observations, verifier gates (--diff, --logs agent|verifier)
 tb search "panic" --run <run-id>        # sub-5ms SQLite FTS5 across trajectories, logs, instructions, diffs
-tb sql "SELECT id, status, pass_rate, cost_usd FROM runs ORDER BY started_at DESC LIMIT 10"
+tb sql "SELECT run_id, status, 1.0*passed/NULLIF(finished,0) AS pass_rate, cost_usd FROM runs ORDER BY started_at DESC LIMIT 10"
 
 # Author, verify, and debug tasks (proves oracle = 1.0, noop = 0.0, mutants = 0.0)
 tb task new ./benchmarks/systems/my-task --tags systems,rust

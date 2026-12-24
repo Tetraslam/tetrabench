@@ -1,0 +1,39 @@
+{
+  "items": [
+    {"id": "m01", "title": "Akira"},
+    {"id": "m02", "title": "Baccano!"},
+    {"id": "m03", "title": "Berserk"},
+    {"id": "m04", "title": "Cowboy Bebop"},
+    {"id": "m05", "title": "Dennou Coil"},
+    {"id": "m06", "title": "Ergo Proxy"},
+    {"id": "m07", "title": "FLCL"},
+    {"id": "m08", "title": "Ghost in the Shell"},
+    {"id": "m09", "title": "Haibane Renmei"},
+    {"id": "m10", "title": "Hyouka"},
+    {"id": "m11", "title": "Kaiba"},
+    {"id": "m12", "title": "Kino's Journey"},
+    {"id": "m13", "title": "Kaiji"},
+    {"id": "m14", "title": "Liz and the Blue Bird"},
+    {"id": "m15", "title": "Mononoke"},
+    {"id": "m16", "title": "Mushishi"},
+    {"id": "m17", "title": "Monster"},
+    {"id": "m18", "title": "Nana"},
+    {"id": "m19", "title": "Paprika"},
+    {"id": "m20", "title": "Perfect Blue"},
+    {"id": "m21", "title": "Ping Pong"},
+    {"id": "m22", "title": "Planetes"},
+    {"id": "m23", "title": "Redline"},
+    {"id": "m24", "title": "Serial Experiments Lain"},
+    {"id": "m25", "title": "Shirobako"},
+    {"id": "m26", "title": "Sonny Boy"},
+    {"id": "m27", "title": "Texhnolyze"},
+    {"id": "m28", "title": "The Tatami Galaxy"},
+    {"id": "m29", "title": "Trigun"},
+    {"id": "m30", "title": "Vinland Saga"}
+  ],
+  "shelves": [
+    {"title": "Continue watching", "items": ["m03", "m06", "m09", "m12", "m15", "m18", "m21", "m24"]},
+    {"title": "Films", "items": ["m01", "m07", "m08", "m14", "m19", "m20", "m23"]},
+    {"title": "Slow evenings", "items": ["m09", "m12", "m16", "m25"]}
+  ]
+}

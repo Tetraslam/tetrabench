@@ -1,0 +1,8 @@
+name = "systems-hard"
+description = "Recover distributed training, transactions, leases and scheduled work across process failures."
+tasks = [
+    "multinode-checkpoint-resume",
+    "wal-mvcc-crash-recovery",
+    "authority-fencing-v2",
+    "work-stealing-dag-scheduler",
+]

@@ -1,0 +1,47 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Implement a crash-recoverable work-stealing scheduler with DAG dependencies and fenced attempts."
+category = "systems"
+difficulty = "hard"
+tags = ["python", "concurrency", "scheduling", "dag", "persistence", "work-stealing"]
+
+[agent]
+timeout_sec = 1800
+
+[environment]
+network_mode = "no-network"
+cpus = 2
+memory_mb = 1024
+
+[verifier]
+network_mode = "no-network"
+timeout_sec = 20
+
+[local_ns]
+enabled = true
+requires = ["python3"]
+
+[mutants.thief_lifo]
+file = "scheduler.py"
+old = "local else min"
+new = "local else max"
+gate = "stealing"
+
+[mutants.late_reap]
+file = "scheduler.py"
+old = 'j["until"] <= r["now"]'
+new = 'j["until"] < r["now"]'
+gate = "recovery"
+
+[mutants.unfenced]
+file = "scheduler.py"
+old = ' or j["attempt"] != r["attempt"]'
+new = ""
+gate = "retry"
+
+[mutants.empty_reap]
+file = "scheduler.py"
+old = "reply = apply(s, r)"
+new = "reply = apply(s, r)\n        if reply == []: return reply"
+gate = "replay"

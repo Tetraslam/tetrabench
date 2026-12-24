@@ -1,3 +1,141 @@
-fn main() -> anyhow::Result<()> {
-    Ok(())
+//! `tb-app`: the native GPU cockpit for tetrabench, on Rune and rune-ui.
+//!
+//! ```text
+//! tb-app                      connect to tbd at $TB_DAEMON or 127.0.0.1:4740
+//! tb-app --demo               the built-in fixture, no daemon
+//! tb-app --scene pareto --light --width 1440 --height 900 --out DIR
+//!                             render headlessly to DIR/frame_*.png; no window opens
+//! ```
+
+mod app;
+mod client;
+mod commands;
+mod data;
+mod demo;
+mod overlays;
+mod theme;
+mod ui;
+mod views;
+
+use rune::{App as RuneApp, AppSpec, Tx, WindowOptions};
+use rune_ui::fonts;
+
+use app::{App, Conn, Dialog, LAUNCH, Launch, MIN, View, WINDOW};
+
+/// Flags of ours, translated into Rune's or kept for `App`. Returns Rune's argv.
+fn parse(args: Vec<String>) -> (Launch, Vec<String>) {
+    let mut launch = Launch::default();
+    let mut rest = Vec::new();
+    let (mut w, mut h) = (None, None);
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f.to_owned(), Some(v.to_owned())),
+            _ => (arg.clone(), None),
+        };
+        let value = |it: &mut std::vec::IntoIter<String>| inline.clone().or_else(|| it.next());
+        match flag.as_str() {
+            "--demo" => launch.demo = true,
+            "--dark" => launch.dark = Some(true),
+            "--light" => launch.dark = Some(false),
+            "--daemon" => launch.daemon = value(&mut it),
+            "--width" => w = value(&mut it).and_then(|v| v.parse::<f32>().ok()),
+            "--height" => h = value(&mut it).and_then(|v| v.parse::<f32>().ok()),
+            // A scene is a state of the fixture.
+            "--scene" => {
+                launch.demo = true;
+                rest.push(flag);
+                rest.extend(value(&mut it));
+            }
+            _ => rest.push(arg),
+        }
+    }
+    if w.is_some() || h.is_some() {
+        rest.push("--size".to_owned());
+        rest.push(format!(
+            "{}x{}",
+            w.unwrap_or(WINDOW.0),
+            h.unwrap_or(WINDOW.1)
+        ));
+    }
+    (launch, rest)
 }
+
+fn scene_view(s: &mut App, view: View) {
+    s.view = view;
+    s.back.clear();
+}
+
+fn spec() -> AppSpec<App> {
+    AppSpec {
+        min_size: Some(MIN),
+        scenes: &[
+            ("runs", |s| scene_view(s, View::Runs)),
+            ("trajectory", |s| scene_view(s, View::Trajectory)),
+            ("pareto", |s| scene_view(s, View::Pareto)),
+            ("diff", |s| scene_view(s, View::Diff)),
+            ("tasks", |s| scene_view(s, View::Tasks)),
+            ("mine", |s| {
+                scene_view(s, View::Tasks);
+                s.tasks.show_miner();
+            }),
+            ("engines", |s| scene_view(s, View::Engines)),
+            ("palette", |s| s.palette.open()),
+            ("shortcuts", |s| s.dialog = Some(Dialog::Shortcuts)),
+            ("new-run", |s| s.dialog = Some(Dialog::NewRun)),
+            ("search", |s| {
+                scene_view(s, View::Trajectory);
+                views::trajectory::scene_search(s, "fsync");
+            }),
+            ("live", |s| {
+                scene_view(s, View::Trajectory);
+                views::trajectory::scene_live(s);
+            }),
+            ("cancel", |s| {
+                scene_view(s, View::Runs);
+                let mut tx = Tx::default();
+                s.runs.run = 0;
+                s.press_cancel(&mut tx);
+            }),
+            ("empty", |s| {
+                s.data = data::Dataset::default();
+                s.conn = Conn::Online {
+                    version: "2.0.0".into(),
+                };
+                s.traj = views::trajectory::State::default();
+            }),
+            ("offline", |s| {
+                s.conn = Conn::Offline {
+                    attempt: 3,
+                    error: "connection refused".into(),
+                    retry_secs: 4.0,
+                };
+            }),
+        ],
+        fonts: theme::FONTS,
+        families: fonts::FAMILIES,
+        setup: Some(app::setup),
+        poll: Some(app::poll),
+        on_key: Some(app::on_key),
+        ..AppSpec::new("tetrabench", WINDOW, App::new, app::view)
+    }
+}
+
+fn main() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,tb_app=info")),
+        )
+        .init();
+    let (launch, argv) = parse(std::env::args().skip(1).collect());
+    let _ = LAUNCH.set(launch);
+    rune::set_app_id("dev.tetraslam.tetrabench");
+    RuneApp::new(spec())
+        .args(argv)
+        .window_options(WindowOptions::default().min_size(MIN).resizable(true))
+        .run();
+}
+
+#[cfg(test)]
+mod tests;

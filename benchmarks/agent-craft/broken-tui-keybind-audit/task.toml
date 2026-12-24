@@ -1,0 +1,101 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Find and fix every way a keyboard-only TUI breaks its README, by driving it headless."
+category = "craft"
+difficulty = "hard"
+tags = ["craft", "python", "tui", "ux", "debugging", "verification"]
+
+[agent]
+timeout_sec = 2400
+
+[verifier]
+network_mode = "no-network"
+timeout_sec = 60
+
+[environment]
+network_mode = "public"
+build_timeout_sec = 300
+cpus = 2
+memory_mb = 1024
+workdir = "/workspace"
+
+[local_ns]
+enabled = true
+requires = ["python3"]
+
+# Each mutant is the reference fix with one half of one bug left in.
+
+[mutants.search-esc-keeps-focus]
+gate = "search_focus"
+file = "marquee/app.py"
+old = """            self._set_query("")
+            self.focus = "list"
+"""
+new = """            self._set_query("")
+"""
+
+[mutants.shelf-lands-past-margin]
+gate = "shelf_origin"
+file = "marquee/viewport.py"
+old = "self.scroll = left - MARGIN"
+new = "self.scroll = left"
+
+[mutants.shelf-first-card-not-special]
+gate = "shelf_origin"
+file = "marquee/viewport.py"
+old = "if self.index == 0:"
+new = "if self.index == 0 and left < self.scroll:"
+
+[mutants.fullscreen-only-while-playing]
+gate = "fullscreen"
+file = "marquee/app.py"
+old = 'key == "f":'
+new = 'key == "f" and self.playback.mode is Mode.PLAYING:'
+
+[mutants.held-key-wraps]
+gate = "list_clamp"
+file = "marquee/viewport.py"
+old = "max(0, min(count - 1, self.cursor + delta))"
+new = "(self.cursor + delta) % count"
+
+[mutants.esc-closes-every-overlay]
+gate = "overlay_esc"
+file = "marquee/app.py"
+old = """        if key == "esc":
+            self._close()
+"""
+new = """        if key == "esc":
+            while self.overlays:
+                self._close()
+"""
+
+[mutants.esc-forgets-focus]
+gate = "overlay_esc"
+file = "marquee/app.py"
+old = "overlay.return_focus = self.focus"
+new = 'overlay.return_focus = "overlay" if self.overlays else "list"'
+
+[mutants.override-freezes-defaults]
+gate = "item_prefs"
+file = "marquee/prefs.py"
+old = "self.items.setdefault(item_id, {})"
+new = "self.items.setdefault(item_id, dict(self.default))"
+
+[mutants.filter-only-clamps-cursor]
+gate = "filter_reset"
+file = "marquee/app.py"
+old = "        self.list.cursor = self.list.scroll = 0\n"
+new = "        self.list.cursor = max(0, min(self.list.cursor, len(self.matches) - 1))\n        self.list.scroll = min(self.list.scroll, self.list.cursor)\n"
+
+[mutants.resize-leaves-blank-rows]
+gate = "resize"
+file = "marquee/viewport.py"
+old = "        self.scroll = min(self.scroll, max(0, count - rows))\n"
+new = ""
+
+[mutants.resize-forgets-shelves]
+gate = "resize"
+file = "marquee/viewport.py"
+old = "        self.scroll = min(self.scroll, max(0, end - width))\n"
+new = ""

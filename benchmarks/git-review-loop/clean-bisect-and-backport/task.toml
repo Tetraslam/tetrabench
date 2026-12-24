@@ -1,0 +1,66 @@
+schema_version = "1.4"
+
+[task]
+name = "tetrabench/clean-bisect-and-backport"
+description = "Find the exact commit behind a regression, land a minimal fix, and backport it across a 2.0 rewrite."
+
+[metadata]
+difficulty = "hard"
+category = "git"
+tags = ["git", "bisect", "backport", "release", "python"]
+
+[agent]
+timeout_sec = 2400.0
+
+[verifier]
+timeout_sec = 180.0
+
+[environment]
+network_mode = "no-network"
+cpus = 2
+memory_mb = 2048
+
+[local_ns]
+requires = ["git", "python3", "bash"]
+
+[[mutants]]
+id = "moved-release-tag"
+description = "v1.4.0 in the remote points at the backport."
+gate = "tags"
+script = "mutants/moved-release-tag.sh"
+
+[[mutants]]
+id = "wrong-culprit"
+description = "The fix blames the heap merge, which was correct when it landed."
+gate = "culprit"
+script = "mutants/wrong-culprit.sh"
+
+[[mutants]]
+id = "partial-fix"
+description = "main compares full keys in the merge but does not sort within a shard."
+gate = "main-behavior"
+script = "mutants/partial-fix.sh"
+
+[[mutants]]
+id = "unbounded-memory"
+description = "main remembers every event it has ever seen."
+gate = "main-behavior"
+script = "mutants/unbounded-memory.sh"
+
+[[mutants]]
+id = "no-regression-test"
+description = "The fix on main lands without a test."
+gate = "main-tests"
+script = "mutants/no-regression-test.sh"
+
+[[mutants]]
+id = "v2-leak"
+description = "The backport brings the 2.0 stream module along."
+gate = "release-scope"
+script = "mutants/v2-leak.sh"
+
+[[mutants]]
+id = "lost-retry-stats"
+description = "The backport drops the retry count that only 1.x has."
+gate = "release-behavior"
+script = "mutants/lost-retry-stats.sh"

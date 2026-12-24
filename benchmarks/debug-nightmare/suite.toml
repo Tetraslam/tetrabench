@@ -1,0 +1,7 @@
+name = "debug-nightmare"
+description = "Reproduce and repair streaming stalls, supervisor resource leaks, and speculative decoding drift."
+tasks = [
+    "silent-sse-proxy-stall",
+    "daemon-fd-and-zombie-leak",
+    "speculative-kv-cache-divergence",
+]

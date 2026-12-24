@@ -1,0 +1,9 @@
+# ./sync.sh refreshes the standalone task contexts from ../_forge and the
+# pr-review-adjudication bootstrap. ./prove.py runs the whole negative matrix.
+# Grade a complete workspace snapshot, including .state (SQLite WAL and bare
+# repository). A working-tree patch cannot carry a Git/forge submission.
+# For untrusted trials run the agent as developer, never as the bootstrap uid.
+# Single-uid local-ns supports functional trials only; use prove.py for separate uids.
+name = "git-review-loop"
+description = "Git maintenance on a local forge: adjudicate reviews, recover a stale queue, bisect and backport."
+tasks = ["pr-review-adjudication", "ci-flaky-and-rebase-recovery", "clean-bisect-and-backport"]

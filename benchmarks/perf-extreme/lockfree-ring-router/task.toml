@@ -1,0 +1,77 @@
+schema_version = "1.4"
+artifacts = ["/workspace/router.c"]
+
+[task]
+name = "tetrabench/lockfree-ring-router"
+description = "Replace a mutex-bound event topic router with one that is at least 10x faster and never drops or reorders an event."
+keywords = ["perf-extreme", "c", "concurrency", "lock-free", "event-bus"]
+
+[metadata]
+difficulty = "hard"
+category = "performance"
+tags = ["perf-extreme", "c", "concurrency", "lock-free", "event-bus"]
+
+[agent]
+timeout_sec = 3600
+
+[verifier]
+timeout_sec = 30
+network_mode = "no-network"
+
+[environment]
+network_mode = "no-network"
+build_timeout_sec = 600
+cpus = 4
+memory_mb = 2048
+storage_mb = 4096
+workdir = "/workspace"
+
+[local_ns]
+workdir = "/workspace"
+requires = ["gcc", "make", "nm", "objcopy", "objdump", "python3"]
+
+[grader]
+kind = "script"
+
+# Keep in step with PERF_GATES in tests/verify.py.
+[perf_gates]
+events_per_sec = { op = ">=", threshold = 1000000, unit = "events/s" }
+speedup = { op = ">=", threshold = 10, unit = "x" }
+setup_ms = { op = "<=", threshold = 500, unit = "ms" }
+p50_latency_us = { op = "<=", threshold = 300, unit = "us" }
+p99_latency_us = { op = "<=", threshold = 5000, unit = "us" }
+idle_cpu_pct = { op = "<=", threshold = 2, unit = "%" }
+rss_growth_mb = { op = "<=", threshold = 16, unit = "MiB" }
+
+[mutants.drop-when-full]
+description = "Fast but wrong: skips a full ring instead of waiting."
+gate = "backpressure"
+file = "router.c"
+old = "if (!wait_for_space(r, q, tail)) goto out;"
+new = "if (ring_full(r, q, tail)) continue;"
+
+[mutants.stale-unsubscribe]
+description = "Fast but wrong: unsubscribing does not refresh the index."
+gate = "matching"
+file = "router.c"
+old = "atomic_store(&r->stale, 1);"
+new = "if (add) atomic_store(&r->stale, 1);"
+
+[mutants.close-race]
+description = "Fast but wrong: ends the stream while an accepted publish is still storing."
+gate = "close"
+file = "router.c"
+old = "while (atomic_load(&r->producer[p].hazard)) sched_yield();"
+new = ";"
+
+[mutants.linear-scan]
+description = "Correct but slow: tests every pattern against every topic."
+gate = "events_per_sec"
+script = "mutants/linear_scan.sh"
+
+[mutants.sleep-poll]
+description = "Correct but slow: with large rings, consumers poll every 10 ms instead of being woken."
+gate = "p99_latency_us"
+file = "router.c"
+old = "platform_wait(&me->epoch, epoch);"
+new = "nanosleep(&(struct timespec){.tv_nsec = r->capacity < 128 ? 50000 : 10000000}, NULL);"

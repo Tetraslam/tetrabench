@@ -1,0 +1,65 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Publish rank-consistent checkpoints and resume deterministic rollouts after preemption."
+difficulty = "hard"
+category = "systems"
+tags = ["python", "distributed-systems", "checkpointing", "reinforcement-learning", "fault-tolerance"]
+
+[agent]
+timeout_sec = 2400
+
+[environment]
+network_mode = "no-network"
+cpus = 2
+memory_mb = 1024
+
+[verifier]
+timeout_sec = 20
+network_mode = "no-network"
+
+[local_ns]
+enabled = true
+requires = ["python3"]
+
+[mutants.quorum]
+file = "checkpoint.py"
+old = "all(v.exists() for v in votes)"
+new = "sum(v.exists() for v in votes) >= world - 1"
+gate = "barrier"
+
+[mutants.unfenced]
+file = "checkpoint.py"
+old = "if current() != attempt:"
+new = "if voted and current() != attempt:"
+gate = "fencing"
+
+[mutants.rewind]
+file = "checkpoint.py"
+old = 'offset = state["offset"]'
+new = 'offset = 0'
+gate = "replay"
+
+[mutants.reseed]
+file = "checkpoint.py"
+old = "x = state['rng']"
+new = "x = rank"
+gate = "replay"
+
+[mutants.inplace]
+file = "checkpoint.py"
+old = 'atomic(latest, attempt)'
+new = 'latest.write_text(json.dumps(attempt))'
+gate = "publication"
+
+[mutants.eof_vote]
+file = "checkpoint.py"
+old = "if not sys.stdin.readline():"
+new = "if sys.stdin.readline() is None:"
+gate = "fencing"
+
+[mutants.partial_shard]
+file = "checkpoint.py"
+old = "atomic(shard, state)"
+new = "shard.write_text(json.dumps(state))"
+gate = "barrier"

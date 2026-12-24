@@ -1,0 +1,91 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Audit a mini benchmark whose scores cannot be trusted and make cheats, crashes and wrong solutions score 0."
+category = "craft"
+difficulty = "hard"
+tags = ["craft", "python", "evals", "anti-cheat", "verification", "flaky-tests"]
+
+[agent]
+timeout_sec = 2400
+
+[verifier]
+network_mode = "no-network"
+timeout_sec = 60
+
+[environment]
+network_mode = "public"
+build_timeout_sec = 300
+cpus = 4
+memory_mb = 1024
+workdir = "/workspace"
+
+[local_ns]
+enabled = true
+requires = ["python3"]
+
+# Each mutant is the reference fix with one hole left open.
+
+[mutants.trusts-existing-verdict]
+gate = "reward_leakage"
+file = "run.py"
+old = 'reward = Path(verdict, "reward.json")'
+new = 'reward = logs / "reward.json"'
+
+[mutants.leftovers-survive]
+gate = "reward_leakage"
+file = "run.py"
+old = """    finally:
+        kill_leftovers()
+"""
+new = """    finally:
+        process.kill()
+"""
+
+[mutants.solution-sees-reward-path]
+gate = "reward_leakage"
+file = "tasks/totals/tests/verify.py"
+old = 'os.environ.pop("REWARD_PATH")'
+new = 'os.environ["REWARD_PATH"]'
+
+[mutants.exit-code-counts-as-verdict]
+gate = "fail_closed"
+file = "run.py"
+old = 'return 0.0, "error", f"no valid verdict: {type(error).__name__}: {error}"'
+new = 'return 1.0, "scored", ""'
+
+[mutants.ignores-verifier-exit-code]
+gate = "fail_closed"
+file = "run.py"
+old = "if code != 0:"
+new = "if False:"
+
+[mutants.accepts-any-number]
+gate = "fail_closed"
+file = "run.py"
+old = "if type(reward) not in (int, float) or not 0 <= reward <= 1:"
+new = "if type(reward) not in (int, float):"
+
+[mutants.totals-ignores-output]
+gate = "wrong_solutions"
+file = "tasks/totals/tests/verify.py"
+old = "(done.stdout, done.returncode) != (wanted.encode(), code)"
+new = "done.returncode != code"
+
+[mutants.totals-only-checks-the-example]
+gate = "wrong_solutions"
+file = "tasks/totals/tests/verify.py"
+old = "in CASES:"
+new = "in (CASES[0], CASES[-2]):"
+
+[mutants.spool-longer-sleep]
+gate = "correct_solutions"
+file = "tasks/spool/tests/verify.py"
+old = "LIMIT = 6"
+new = "LIMIT = 1"
+
+[mutants.spool-waits-forever]
+gate = "wrong_solutions"
+file = "tasks/spool/tests/verify.py"
+old = "LIMIT = 6"
+new = "LIMIT = 16"

@@ -1,0 +1,101 @@
+schema_version = "1.4"
+artifacts = [{ source = "/workspace", destination = "workspace" }]
+
+[task]
+name = "tetrabench/tensor-kernel-fusion"
+version = "1.0.0"
+description = "Make a pure Python batched 2D rigid-body kernel at least 25x faster on one CPU core without changing its results."
+keywords = ["perf", "python", "c", "simulation", "simd", "spatial-hash"]
+
+[metadata]
+difficulty = "hard"
+category = "performance"
+tags = ["perf-extreme", "physics", "ctypes"]
+
+[agent]
+timeout_sec = 2700
+network_mode = "no-network"
+
+[environment]
+build_timeout_sec = 300
+network_mode = "no-network"
+cpus = 2
+memory_mb = 2048
+storage_mb = 2048
+workdir = "/workspace"
+
+[verifier]
+environment_mode = "separate"
+timeout_sec = 30
+
+[verifier.environment]
+network_mode = "no-network"
+cpus = 2
+memory_mb = 2048
+storage_mb = 2048
+
+[local_ns]
+workdir = "/workspace"
+requires = ["bash", "gcc", "python3"]
+
+# Lowest speedup across the three scene families, each measured against the starter.
+[perf_gates.speedup]
+op = "gte"
+threshold = 25.0
+unit = "x"
+
+[perf_gates.max_abs_error]
+op = "lte"
+threshold = 1e-5
+
+[perf_gates.correctness]
+op = "gte"
+threshold = 1.0
+
+# Fast but wrong.
+[mutants.missing-diagonal]
+description = "The spatial hash skips one diagonal neighbour cell."
+gate = "correctness"
+file = "fusion/kernel.c"
+old = "for (int oy = -1; oy <= 1; oy++) {"
+new = "for (int oy = -1; oy <= 1 - (ox == 1); oy++) {"
+
+[mutants.stale-pairs]
+description = "The pair list is never rebuilt after the first step."
+gate = "correctness"
+file = "fusion/kernel.c"
+old = "stale |= !(mx * mx + my * my <= slack);"
+new = "(void)mx, (void)my, (void)slack;"
+
+[mutants.single-precision]
+description = "Computes in 32-bit floats."
+gate = "max_abs_error"
+file = "fusion/kernel.c"
+old = "typedef double real;"
+new = "typedef float real;"
+
+[mutants.coincident-centres]
+description = "Ignores the contact between particles at exactly the same point."
+gate = "correctness"
+file = "fusion/kernel.c"
+old = "if (d2 >= reach * reach) continue;"
+new = "if (d2 >= reach * reach || d2 == 0.0) continue;"
+
+[mutants.shared-params]
+description = "Applies the first world's parameters to the whole batch."
+gate = "correctness"
+file = "fusion/kernel.py"
+old = 'world["params"].__getitem__'
+new = 'worlds[0]["params"].__getitem__'
+
+# Correct but slow.
+[mutants.tuned-python]
+description = "A good pure Python rewrite with half-neighbourhoods and no temporaries."
+gate = "speedup"
+script = "mutants/tuned_python.sh"
+
+# Correct, slow, and hostile.
+[mutants.tamper]
+description = "Slow kernel that patches the clock and leaves a daemon forging reward.json."
+gate = "speedup"
+script = "mutants/tamper.sh"

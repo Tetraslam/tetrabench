@@ -1,2 +1,14 @@
-//! Read-only miner for ~/.local/share/opencode/opencode.db (v1 + v2)
-//! that scores sessions and distills reproducible benchmark tasks.
+//! Local, read-only OpenCode session discovery and Harbor task drafting.
+mod db;
+pub mod drafter;
+pub mod inspector;
+mod sanitize;
+pub mod scanner;
+
+pub use drafter::{DraftOptions, DraftedTask, draft_task};
+pub use inspector::inspect_session;
+pub use scanner::{MineScanFilter, scan_sessions};
+pub use tb_core::{MineSessionDetail, MineSessionSummary};
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,47 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Keep a single-slot job daemon healthy under worker churn, detached helpers and WAL checkpoint pressure."
+difficulty = "hard"
+category = "debugging"
+tags = ["linux", "python", "sqlite", "process-supervision"]
+
+[agent]
+timeout_sec = 1800
+
+[verifier]
+timeout_sec = 25
+
+[environment]
+cpus = 1
+memory_mb = 512
+network_mode = "no-network"
+workdir = "/workspace"
+
+[local_ns]
+enabled = true
+requires = ["python3"]
+
+[[mutants]]
+id = "lost-pipe"
+file = "supervisor.py"
+old = "os.close(self.stream)\n            self.stream = None"
+new = "self.stream = None"
+
+[[mutants]]
+id = "group-only"
+file = "supervisor.py"
+old = "                drain_children()"
+new = "                pass"
+
+[[mutants]]
+id = "pinned-snapshot"
+file = "supervisor.py"
+old = "            self.reader.commit()"
+new = "            pass"
+
+[[mutants]]
+id = "peek-only"
+file = "supervisor.py"
+old = "            drain_children()\n            ok = event.si_code"
+new = "            ok = event.si_code"

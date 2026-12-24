@@ -1,0 +1,97 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Take mail search from 80 ms to under 3 ms per keystroke while another process writes."
+category = "performance"
+difficulty = "hard"
+tags = ["perf-extreme", "python", "sqlite", "fts5", "latency", "incremental-aggregates"]
+
+[agent]
+timeout_sec = 2400
+
+[environment]
+network_mode = "no-network"
+build_timeout_sec = 120
+cpus = 2
+memory_mb = 2048
+storage_mb = 2048
+
+[verifier]
+network_mode = "no-network"
+timeout_sec = 30
+
+[local_ns]
+enabled = true
+requires = ["python3"]
+
+[perf_gates.keystroke_p99_ms]
+op = "lt"
+threshold = 3.0
+unit = "ms"
+
+[perf_gates.speedup]
+op = "gte"
+threshold = 25.0
+unit = "x"
+
+[perf_gates.max_round_read_s]
+op = "lte"
+threshold = 1.5
+unit = "s"
+
+[perf_gates.write_p95_ms]
+op = "lte"
+threshold = 50.0
+unit = "ms"
+
+[perf_gates.upgrade_s]
+op = "lte"
+threshold = 12.0
+unit = "s"
+
+[perf_gates.reopen_ms]
+op = "lte"
+threshold = 1000.0
+unit = "ms"
+
+[mutants.stale_folder]
+description = "Fast but wrong: archiving leaves the search index's mailbox token behind."
+file = "mailbox.py"
+old = "SELECT new.id, 'm' || id, new.search_text FROM mailboxes WHERE name = new.mailbox;\n    END\"\"\",\n    \"PRAGMA"
+new = "SELECT new.id, 'm' || id, new.search_text FROM mailboxes WHERE name = old.mailbox;\n    END\"\"\",\n    \"PRAGMA"
+gate = "exact"
+
+[mutants.stale_unread]
+description = "Fast but wrong: marking messages does not update thread counts."
+file = "mailbox.py"
+old = "UPDATE threads SET unread = unread + new.unread - old.unread WHERE id = new.thread_id;"
+new = ""
+gate = "exact"
+
+[mutants.empty_mailbox]
+description = "Fast but wrong: drained mailboxes stay in the sidebar."
+file = "mailbox.py"
+old = "FROM mailboxes WHERE total > 0 ORDER BY name"
+new = "FROM mailboxes ORDER BY name"
+gate = "exact"
+
+[mutants.recent_window]
+description = "Fast but wrong: filters by mailbox after taking only the newest matches."
+file = "mailbox.py"
+old = "ORDER BY rowid DESC LIMIT ?\","
+new = "AND rowid > (SELECT MAX(id) - 5000 FROM messages) ORDER BY rowid DESC LIMIT ?\","
+gate = "exact"
+
+[mutants.no_prefix_index]
+description = "Correct but slow: short prefixes merge thousands of posting lists."
+file = "mailbox.py"
+old = ", prefix='1 2 3 4 5'"
+new = ""
+gate = "keystroke_p99_ms"
+
+[mutants.counted_threads]
+description = "Correct but slow: thread counts are recounted for each result."
+file = "mailbox.py"
+old = "t.total, t.unread FROM"
+new = "(SELECT COUNT(*) FROM messages WHERE thread_id = m.thread_id), (SELECT COUNT(*) FROM messages WHERE thread_id = m.thread_id AND unread = 1) FROM"
+gate = "keystroke_p99_ms"

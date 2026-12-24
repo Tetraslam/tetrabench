@@ -1,0 +1,457 @@
+//! What the cockpit shows: runs and their trials, tasks, mined sessions and engine telemetry.
+//! Wire types come from `tb-core`; the few shapes here are the ones a view needs joined up.
+
+use std::collections::BTreeMap;
+
+use tb_core::{
+    AtifStep, DbStats, GateResult, MineSessionSummary, RunStatus, StepKind, TrialRecord,
+    TrialStatus, pass_at_k, pass_pow_k, wilson_ci_95,
+};
+
+#[derive(Clone, Debug, Default)]
+pub struct Dataset {
+    /// The moment ages are measured from. Fixed in the demo so renders are reproducible.
+    pub now_unix: i64,
+    pub runs: Vec<Run>,
+    pub tasks: Vec<TaskInfo>,
+    pub sessions: Vec<MineSession>,
+    pub engines: Engines,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Run {
+    pub id: String,
+    pub name: String,
+    pub model: String,
+    pub harness: String,
+    pub engine: String,
+    pub mod_name: String,
+    pub tags: Vec<String>,
+    pub status: RunStatus,
+    pub k: u32,
+    pub started_unix: i64,
+    pub git_sha: String,
+    pub trials: Vec<Trial>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Trial {
+    pub rec: TrialRecord,
+    /// Empty until fetched when talking to a daemon; always present in the demo.
+    pub steps: Vec<AtifStep>,
+    pub steps_loaded: bool,
+    pub diff: String,
+    pub verifier_log: String,
+}
+
+impl Trial {
+    pub fn wall_ms(&self) -> u64 {
+        self.rec.setup_ms + self.rec.agent_ms + self.rec.verify_ms
+    }
+
+    pub fn live(&self) -> bool {
+        matches!(
+            self.rec.status,
+            TrialStatus::Preparing | TrialStatus::RunningAgent | TrialStatus::Grading
+        )
+    }
+
+    pub fn scored(&self) -> bool {
+        matches!(
+            self.rec.status,
+            TrialStatus::Passed
+                | TrialStatus::Failed
+                | TrialStatus::Errored
+                | TrialStatus::TimedOut
+        )
+    }
+
+    pub fn passed(&self) -> bool {
+        self.rec.status == TrialStatus::Passed
+    }
+
+    /// Gates in a stable order: failures first, then by name.
+    pub fn gates(&self) -> Vec<(&str, &GateResult)> {
+        let mut gates: Vec<(&str, &GateResult)> = self
+            .rec
+            .reward
+            .iter()
+            .flat_map(|r| r.gates.iter().map(|(k, g)| (k.as_str(), g)))
+            .collect();
+        gates.sort_by_key(|(name, g)| (g.passed, *name));
+        gates
+    }
+}
+
+/// One square of the matrix: a run's attempts at one task.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Cell {
+    pub total: u32,
+    pub scored: u32,
+    pub passes: u32,
+    /// Steps taken so far by an attempt that is running now.
+    pub live_steps: Option<usize>,
+    pub cost_usd: f64,
+}
+
+impl Cell {
+    pub fn rate(&self) -> Option<f64> {
+        (self.scored > 0).then(|| f64::from(self.passes) / f64::from(self.scored))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RunStats {
+    pub trials: u64,
+    pub scored: u64,
+    pub passed: u64,
+    pub tasks: u64,
+    pub tasks_passed: u64,
+    /// Mean per-attempt pass rate.
+    pub pass_at_1: f64,
+    pub pass_at_k: f64,
+    pub pass_pow_k: f64,
+    pub wilson: [f64; 2],
+    pub cost_usd: f64,
+    pub cost_per_task: f64,
+    pub median_wall_ms: u64,
+}
+
+impl Run {
+    pub fn live(&self) -> bool {
+        self.status == RunStatus::Running
+    }
+
+    pub fn task_ids(&self) -> Vec<&str> {
+        let mut seen = Vec::new();
+        for t in &self.trials {
+            if !seen.contains(&t.rec.task_id.as_str()) {
+                seen.push(t.rec.task_id.as_str());
+            }
+        }
+        seen
+    }
+
+    pub fn trials_for<'a>(&'a self, task: &'a str) -> impl Iterator<Item = (usize, &'a Trial)> {
+        self.trials
+            .iter()
+            .enumerate()
+            .filter(move |(_, t)| t.rec.task_id == task)
+    }
+
+    pub fn cell(&self, task: &str) -> Cell {
+        let mut cell = Cell::default();
+        for (_, t) in self.trials_for(task) {
+            cell.total += 1;
+            cell.scored += u32::from(t.scored());
+            cell.passes += u32::from(t.passed());
+            cell.cost_usd += t.rec.cost_usd;
+            if t.live() {
+                cell.live_steps = Some(cell.live_steps.unwrap_or(0).max(t.steps.len()));
+            }
+        }
+        cell
+    }
+
+    /// The attempt a cell opens on: one running now, else the first failure, else the first.
+    pub fn representative(&self, task: &str) -> Option<usize> {
+        let of =
+            |f: &dyn Fn(&Trial) -> bool| self.trials_for(task).find(|(_, t)| f(t)).map(|(i, _)| i);
+        of(&|t| t.live())
+            .or_else(|| of(&|t| t.scored() && !t.passed()))
+            .or_else(|| of(&|_| true))
+    }
+
+    pub fn stats(&self) -> RunStats {
+        let mut per_task: BTreeMap<&str, (u64, u64)> = BTreeMap::new();
+        let mut walls = Vec::new();
+        let mut s = RunStats::default();
+        for t in &self.trials {
+            s.trials += 1;
+            s.cost_usd += t.rec.cost_usd;
+            if t.scored() {
+                s.scored += 1;
+                s.passed += u64::from(t.passed());
+                let e = per_task.entry(&t.rec.task_id).or_default();
+                e.0 += 1;
+                e.1 += u64::from(t.passed());
+                walls.push(t.wall_ms());
+            }
+        }
+        s.tasks = per_task.len() as u64;
+        if s.scored == 0 {
+            s.wilson = [0.0, 1.0];
+            return s;
+        }
+        let k = u64::from(self.k.max(1));
+        let (mut at_k, mut pow_k, mut counted) = (0.0, 0.0, 0u64);
+        for &(n, c) in per_task.values() {
+            s.tasks_passed += u64::from(c >= n.div_ceil(2));
+            let k = k.min(n);
+            if let (Some(a), Some(b)) = (pass_at_k(n, c, k), pass_pow_k(n, c, k)) {
+                at_k += a;
+                pow_k += b;
+                counted += 1;
+            }
+        }
+        s.pass_at_1 = s.passed as f64 / s.scored as f64;
+        if counted > 0 {
+            s.pass_at_k = at_k / counted as f64;
+            s.pass_pow_k = pow_k / counted as f64;
+        }
+        let ci = wilson_ci_95(s.passed, s.scored);
+        s.wilson = [ci.low, ci.high];
+        s.cost_per_task = s.cost_usd / s.tasks.max(1) as f64;
+        walls.sort_unstable();
+        s.median_wall_ms = walls[walls.len() / 2];
+        s
+    }
+
+    pub fn records(&self) -> Vec<TrialRecord> {
+        self.trials.iter().map(|t| t.rec.clone()).collect()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct TaskInfo {
+    pub id: String,
+    pub suite: String,
+    pub description: String,
+    pub tags: Vec<String>,
+    pub engines: Vec<String>,
+    pub difficulty: String,
+    pub timeout_secs: u64,
+    pub instruction: String,
+    pub gates: Vec<String>,
+    /// Reward of the last oracle and no-op checks; `None` when never run.
+    pub oracle: Option<f64>,
+    pub noop: Option<f64>,
+    /// Mutants scored 0.0 of those declared.
+    pub mutants: (u32, u32),
+    pub checked_unix: Option<i64>,
+    pub checking: bool,
+}
+
+impl TaskInfo {
+    /// Oracle 1.0, no-op 0.0 and every mutant dead: the task measures what it says.
+    pub fn sound(&self) -> bool {
+        self.oracle == Some(1.0) && self.noop == Some(0.0) && self.mutants.0 == self.mutants.1
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct MineSession {
+    pub summary: MineSessionSummary,
+    pub domain: String,
+    pub subagents: u32,
+    pub errors: Vec<String>,
+    pub diffs: Vec<String>,
+    /// The distilled prompt a drafted task would open with.
+    pub draft: String,
+    /// Where the task was written, once drafted.
+    pub drafted: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    Idle,
+    Busy,
+    Booting,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Sandbox {
+    pub id: String,
+    pub task: String,
+    pub state: String,
+    pub age_secs: u64,
+    pub cpu: f32,
+    pub region: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Layer {
+    pub harness: String,
+    pub version: String,
+    pub digest: String,
+    pub size_mib: f32,
+    pub hits: u64,
+    pub built_unix: i64,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct EngineRow {
+    pub kind: String,
+    pub available: bool,
+    pub note: String,
+    pub active: u64,
+    pub p50_ms: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Engines {
+    pub version: String,
+    pub uptime_secs: u64,
+    pub active_runs: u64,
+    pub db: DbStats,
+    pub events_per_sec: f32,
+    pub search_p99_ms: f32,
+    pub rows: Vec<EngineRow>,
+    pub pool: Vec<Slot>,
+    pub pool_hit_rate: f32,
+    /// Warm-pool hit rate over the last hour, oldest first.
+    pub pool_hits: Vec<f32>,
+    pub warm_trial_p50_ms: f32,
+    pub btrfs: bool,
+    pub ns_subvolume: String,
+    pub ns_snapshots: u64,
+    pub ns_spawn_p50_ms: f32,
+    /// Sandbox spawn latency samples, oldest first.
+    pub ns_spawns: Vec<f32>,
+    pub ns_free_gib: f32,
+    pub sandboxes: Vec<Sandbox>,
+    pub tigris_healthy: Option<bool>,
+    pub tigris_bucket: String,
+    pub pending_uploads: u64,
+    pub synced_mib: f32,
+    /// Upload queue depth, oldest first.
+    pub queue: Vec<f32>,
+    pub layers: Vec<Layer>,
+}
+
+impl Engines {
+    pub fn busy(&self) -> usize {
+        self.pool.iter().filter(|s| **s == Slot::Busy).count()
+    }
+}
+
+impl Dataset {
+    pub fn task(&self, id: &str) -> Option<&TaskInfo> {
+        self.tasks.iter().find(|t| t.id == id)
+    }
+
+    /// Suite names in first-seen order.
+    pub fn suites(&self) -> Vec<&str> {
+        let mut out: Vec<&str> = Vec::new();
+        for t in &self.tasks {
+            if !out.contains(&t.suite.as_str()) {
+                out.push(&t.suite);
+            }
+        }
+        out
+    }
+
+    /// Every task any run attempted, grouped by suite in catalogue order; tasks the catalogue
+    /// does not know come last.
+    pub fn matrix_tasks(&self) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .tasks
+            .iter()
+            .filter(|t| {
+                self.runs
+                    .iter()
+                    .any(|r| r.trials.iter().any(|x| x.rec.task_id == t.id))
+            })
+            .map(|t| t.id.clone())
+            .collect();
+        for r in &self.runs {
+            for id in r.task_ids() {
+                if !out.iter().any(|o| o == id) {
+                    out.push(id.to_owned());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn suite_of(&self, task: &str) -> &str {
+        self.task(task).map_or("other", |t| t.suite.as_str())
+    }
+
+    pub fn run_index(&self, id: &str) -> Option<usize> {
+        self.runs.iter().position(|r| r.id == id)
+    }
+
+    /// The most recent earlier run on the same model, else the run before this one.
+    pub fn previous_of(&self, run: usize) -> Option<usize> {
+        let r = self.runs.get(run)?;
+        let earlier = |same_model: bool| {
+            self.runs
+                .iter()
+                .enumerate()
+                .filter(|(i, o)| {
+                    *i != run
+                        && o.started_unix <= r.started_unix
+                        && (!same_model || o.model == r.model)
+                })
+                .max_by_key(|(_, o)| o.started_unix)
+                .map(|(i, _)| i)
+        };
+        earlier(true).or_else(|| earlier(false))
+    }
+}
+
+/// Text a search can match in a step: reasoning, message, calls and what came back.
+pub fn step_text(step: &AtifStep) -> String {
+    let mut out = String::new();
+    if let Some(r) = &step.reasoning_content {
+        out.push_str(r);
+        out.push('\n');
+    }
+    if let Some(m) = step.message.as_str() {
+        out.push_str(m);
+        out.push('\n');
+    }
+    for call in &step.tool_calls {
+        out.push_str(&call.function_name);
+        out.push(' ');
+        out.push_str(&call_args(&call.arguments));
+        out.push('\n');
+    }
+    for o in step.observation.iter().flat_map(|o| &o.results) {
+        out.push_str(&value_text(&o.content));
+        out.push('\n');
+    }
+    out
+}
+
+pub fn value_text(v: &serde_json::Value) -> String {
+    match v {
+        serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Null => String::new(),
+        other => serde_json::to_string_pretty(other).unwrap_or_default(),
+    }
+}
+
+/// A tool call's arguments as one readable block: a lone `command` or `patch` is shown bare.
+pub fn call_args(v: &serde_json::Value) -> String {
+    let Some(map) = v.as_object() else {
+        return value_text(v);
+    };
+    let mut lines = Vec::new();
+    for (k, val) in map {
+        let val = value_text(val);
+        if matches!(k.as_str(), "command" | "patch" | "content") {
+            lines.push(val);
+        } else {
+            lines.push(format!("{k}: {val}"));
+        }
+    }
+    lines.join("\n")
+}
+
+pub fn step_duration_ms(step: &AtifStep) -> Option<u64> {
+    step.extra.as_ref().and_then(|e| e.duration_ms)
+}
+
+pub fn kind_label(kind: StepKind) -> &'static str {
+    match kind {
+        StepKind::Thinking => "think",
+        StepKind::ToolCall => "call",
+        StepKind::ToolResult => "result",
+        StepKind::Assistant => "say",
+        StepKind::System => "system",
+        StepKind::User => "task",
+        StepKind::Error => "error",
+    }
+}

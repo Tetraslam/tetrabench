@@ -1,0 +1,55 @@
+schema_version = "1.4"
+
+[metadata]
+description = "Recover a framed transaction log while preserving snapshot isolation across compaction."
+category = "systems"
+difficulty = "hard"
+tags = ["systems", "python", "storage", "wal", "mvcc", "concurrency", "crash-recovery"]
+
+[agent]
+timeout_sec = 3600
+
+[environment]
+network_mode = "no-network"
+build_timeout_sec = 300
+cpus = 2
+memory_mb = 1024
+storage_mb = 1024
+
+[verifier]
+network_mode = "no-network"
+timeout_sec = 20
+
+[local_ns]
+enabled = true
+requires = ["python3"]
+
+[mutants.latest]
+file = "store.py"
+old = "if seq <= self.start:"
+new = "if True:"
+gate = "snapshots"
+
+[mutants.drop_suffix]
+file = "store.py"
+old = "suffix = source.read()"
+new = "suffix = b''"
+gate = "checkpoint"
+
+[mutants.ignore_crc]
+file = "store.py"
+old = "if crc != zlib.crc32(payload):"
+new = "if False:"
+gate = "repair"
+
+[mutants.unsynced]
+file = "store.py"
+old = "os.fsync(log.fileno())"
+new = "pass"
+gate = "crashes"
+
+[mutants.unlocked_suffix]
+file = "store.py"
+old = "with self.lock:\n            with self.wal.open('rb')"
+new = "if True:\n            with self.wal.open('rb')"
+gate = "concurrent"

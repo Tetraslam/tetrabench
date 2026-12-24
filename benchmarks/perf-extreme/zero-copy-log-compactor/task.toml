@@ -1,0 +1,104 @@
+schema_version = "1.4"
+artifacts = ["/workspace"]
+
+[task]
+name = "tetrabench/zero-copy-log-compactor"
+description = "Rewrite a naive metrics.jsonl compactor to stream 500k rows 15x faster in under 48 MiB."
+keywords = ["perf", "parsing", "streaming", "memory"]
+
+[metadata]
+category = "performance"
+difficulty = "hard"
+tags = ["perf-extreme", "perf", "c", "python"]
+
+[agent]
+timeout_sec = 2400.0
+
+[verifier]
+timeout_sec = 30.0
+environment_mode = "separate"
+network_mode = "no-network"
+
+[verifier.environment]
+cpus = 2
+memory_mb = 2048
+network_mode = "no-network"
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 2
+memory_mb = 2048
+network_mode = "no-network"
+workdir = "/workspace"
+
+[grader]
+kind = "script"
+
+[perf_gates.speedup]
+op = "gte"
+threshold = 15.0
+unit = "x"
+
+[perf_gates.peak_rss_mib]
+op = "lt"
+threshold = 48.0
+unit = "MiB"
+
+[local_ns]
+workspace = "environment/workspace"
+workdir = "/workspace"
+requires = ["gcc", "python3"]
+
+[[mutants]]
+id = "nonfinite-does-not-overwrite"
+description = "Fast, but NaN and infinities no longer replace an earlier value."
+gate = "correctness"
+file = "compact.c"
+old = "    size_t at = lower_bound(s, step);\n    if (at"
+new = "    if (!isfinite(value)) return;\n    size_t at = lower_bound(s, step);\n    if (at"
+
+[[mutants]]
+id = "restart-keeps-its-own-step"
+description = "Fast, but a restart keeps the point at the restart step."
+gate = "correctness"
+file = "compact.c"
+old = "lower_bound(&series[i], step);"
+new = "lower_bound(&series[i], step + 1);"
+
+[[mutants]]
+id = "torn-rows-apply"
+description = "Fast, but fields before the tear are written."
+gate = "correctness"
+file = "compact.c"
+old = "torn_row:\n    torn++;"
+new = "torn_row:\n    torn++;\n    for (size_t i = 0; i < count; i++) put(find(&fields[i], i), step, fields[i].value);"
+
+[[mutants]]
+id = "lttb-last-tie-wins"
+description = "Fast, but equal triangle areas pick the last point."
+gate = "correctness"
+file = "compact.c"
+old = "if (area > best_area)"
+new = "if (area >= best_area)"
+
+[[mutants]]
+id = "approximate-floats"
+description = "Fast, but numbers are printed to 15 digits."
+gate = "correctness"
+file = "compact.c"
+old = "%.17g]"
+new = "%.15g]"
+
+[[mutants]]
+id = "whole-file-buffer"
+description = "Correct and fast, but holds the whole log in memory."
+gate = "peak_rss_mib"
+file = "compact.c"
+old = "#define CHUNK (1u << 18)"
+new = "#define CHUNK (1u << 28)"
+
+[[mutants]]
+id = "streaming-python"
+description = "Correct and lean, but still an interpreter loop."
+gate = "speedup"
+script = "mutants/streaming_python.sh"

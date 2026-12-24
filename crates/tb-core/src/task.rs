@@ -713,7 +713,12 @@ pub struct GraderSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Shell command for `command` graders, and the benchmark command for `perf`.
-    #[serde(skip_serializing_if = "Option::is_none")]
+    /// Accepts either a shell command string or an argv array (shell-quoted on load).
+    #[serde(
+        default,
+        deserialize_with = "opt_string_or_argv",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub command: Option<String>,
     /// JSON file holding metrics. Without it, `perf` reads the command's stdout.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1008,6 +1013,48 @@ fn one_or_many<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>
         Repr::One(value) => vec![value],
         Repr::Many(values) => values,
     })
+}
+
+fn shell_quote_arg(arg: &str) -> String {
+    if !arg.is_empty()
+        && arg.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'/' | b'.' | b'_' | b'-' | b':' | b'=' | b'+' | b'@' | b','
+                )
+        })
+    {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', "'\"'\"'"))
+    }
+}
+
+fn opt_string_or_argv<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Repr {
+        Shell(String),
+        Argv(Vec<String>),
+    }
+    match Option::<Repr>::deserialize(deserializer)? {
+        None => Ok(None),
+        Some(Repr::Shell(cmd)) => Ok(Some(cmd)),
+        Some(Repr::Argv(argv)) => {
+            if argv.is_empty() {
+                return Err(D::Error::custom("grader command array must not be empty"));
+            }
+            let quoted = argv
+                .iter()
+                .map(|a| shell_quote_arg(a))
+                .collect::<Vec<_>>()
+                .join(" ");
+            Ok(Some(quoted))
+        }
+    }
 }
 
 /// Accepts `2048` and `2048.0`, as Harbor's integer fields do.

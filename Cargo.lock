@@ -3210,11 +3210,13 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-stream",
+ "tokio-util",
  "toml",
  "tower-http 0.7.1",
  "tracing",
  "tracing-subscriber",
  "url",
+ "urlencoding",
  "uuid",
 ]
 
@@ -3271,7 +3273,6 @@ name = "tb-harnesses"
 version = "2.0.0"
 dependencies = [
  "anyhow",
- "async-trait",
  "chrono",
  "dirs",
  "hex",
@@ -3279,9 +3280,9 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tb-core",
  "tempfile",
- "thiserror",
  "tokio",
  "toml",
  "tracing",
@@ -3312,9 +3313,11 @@ version = "2.0.0"
 dependencies = [
  "anyhow",
  "chrono",
+ "flate2",
  "futures-util",
  "opentui",
  "reqwest 0.12.28",
+ "rune-font",
  "serde",
  "serde_json",
  "tb-core",
@@ -3461,6 +3464,7 @@ dependencies = [
  "bytes",
  "futures-core",
  "futures-sink",
+ "futures-util",
  "libc",
  "pin-project-lite",
  "tokio",

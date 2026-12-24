@@ -1,0 +1,7 @@
+name = "agent-craft"
+description = "Engineering craft and verification discipline: finish a terse request properly, audit a broken TUI, make an eval impossible to cheat."
+tasks = [
+    "zero-slop-cli-and-daemon",
+    "broken-tui-keybind-audit",
+    "eval-self-check-anti-cheat",
+]

@@ -1,0 +1,8 @@
+name = "perf-extreme"
+description = "Optimize CPU workloads against measured baselines. Every performance gate and every correctness check must pass."
+tasks = [
+    "fts-keystroke-budget",
+    "zero-copy-log-compactor",
+    "lockfree-ring-router",
+    "tensor-kernel-fusion",
+]
