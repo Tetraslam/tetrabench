@@ -20,8 +20,8 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tb_core::{
-    AtifStep, GateResult, GraderKind, NetworkMode, RunSpec, StepKind, TaskSpec, TbConfig,
-    TrialLayout, TrialRecord, TrialStatus, atomic_write_json, read_json,
+    GateResult, GraderKind, NetworkMode, RunSpec, TaskSpec, TbConfig, TrialLayout, TrialRecord,
+    TrialStatus, atomic_write_json, read_json,
 };
 use tb_engines::{
     ModalBatch, ModalEngine, ModalHarness, ModalRunState, ModalStatus, ModalTrial, modal::MAX_BATCH,
@@ -355,8 +355,12 @@ impl Batches<'_> {
                 staging.display()
             );
         }
-        if let Some(error) = &status.error {
-            tracing::warn!(batch = batch.id, "the Modal worker reported {error}");
+        if status.status == ModalRunState::Failed
+            && let Some(error) = &status.error
+        {
+            // Imported trials are already closed. Preserve the worker's cause
+            // for the others instead of reporting a generic missing result.
+            self.fail(batch, &anyhow!("worker reported {error}")).await;
         }
         Ok(Outcome::Settled)
     }
@@ -421,13 +425,15 @@ fn import_trial(job: &Job, trial: &mut TrialRecord, task: &TaskSpec, dir: &Path)
     trial.cost_usd = usage.cost_usd;
     trial.cost_source = usage.cost_source;
     apply_verdict(trial, task, read_json(&dir.join("trial.json"))?)?;
-    if trial.status == TrialStatus::Failed && trial.tokens_out == 0 {
+    if trial.status == TrialStatus::Failed
+        && trial.tokens_out == 0
+        && lookup(&trial.harness)?.package().is_some()
+        && let Some(reason) = crate::trial::no_progress(&trajectory.steps)
+    {
         // Most often a missing key. That says nothing about the model.
-        if let Some(reason) = no_progress(&trial.harness, &trajectory.steps)? {
-            trial.status = TrialStatus::Errored;
-            trial.error = Some(format!("the agent did no work: {reason}"));
-            trial.reward = None;
-        }
+        trial.status = TrialStatus::Errored;
+        trial.error = Some(format!("the agent did no work: {reason}"));
+        trial.reward = None;
     }
 
     let db = &job.state.db;
@@ -442,25 +448,6 @@ fn import_trial(job: &Job, trial: &mut TrialRecord, task: &TaskSpec, dir: &Path)
         db.index_text(trial, source, &String::from_utf8_lossy(&fs::read(path)?))?;
     }
     Ok(())
-}
-
-/// Why an agent CLI ended without a single step of its own, if that is what happened.
-fn no_progress(harness: &str, steps: &[AtifStep]) -> Result<Option<String>> {
-    let idle = |step: &AtifStep| {
-        matches!(
-            step.kind(),
-            StepKind::Error | StepKind::System | StepKind::User
-        )
-    };
-    if lookup(harness)?.package().is_none() || !steps.iter().all(idle) {
-        return Ok(None);
-    }
-    let error = steps
-        .iter()
-        .rev()
-        .find(|step| step.kind() == StepKind::Error)
-        .and_then(AtifStep::output);
-    Ok(Some(error.unwrap_or("no output").to_owned()))
 }
 
 fn copy_artifacts(layout: &TrialLayout, dir: &Path) -> Result<()> {

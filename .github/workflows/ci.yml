@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+  pull_request:
+    branches: [master, main]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust workspace
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Fetch OpenTUI native library
+        run: ./scripts/fetch-opentui.sh
+
+      - name: Scope workspace when sibling rune-ui is absent
+        run: |
+          if [ -d ../rune-ui ]; then
+            echo "TB_CARGO_SCOPE=--workspace" >> "$GITHUB_ENV"
+          else
+            mkdir -p ../rune-ui/crates/rune-ui/src
+            printf '[package]\nname = "rune-ui"\nversion = "0.1.0"\nedition = "2024"\n' > ../rune-ui/crates/rune-ui/Cargo.toml
+            printf '// Stub crate for CI when sibling ../rune-ui checkout is absent.\n' > ../rune-ui/crates/rune-ui/src/lib.rs
+            echo "TB_CARGO_SCOPE=--workspace --exclude tb-app" >> "$GITHUB_ENV"
+          fi
+
+      - name: Allow unprivileged user namespaces for local-ns tests
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy ${{ env.TB_CARGO_SCOPE }} --all-targets -- -D warnings
+
+      - name: Test
+        run: cargo test ${{ env.TB_CARGO_SCOPE }}
+
+  python:
+    name: Python worker & forge
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Sync modal_worker environment
+        run: uv --directory modal_worker sync --frozen --group dev
+
+      - name: Test modal_worker
+        run: uv --directory modal_worker run pytest -v
+
+      - name: Test benchmarks/_forge
+        run: uv --directory modal_worker run pytest -v ../benchmarks/_forge/test_forge.py
+
+  plugin:
+    name: OpenCode plugin
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Test OpenCode plugin
+        working-directory: plugins/opencode
+        run: bun test

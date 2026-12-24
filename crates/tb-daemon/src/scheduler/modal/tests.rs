@@ -140,6 +140,7 @@ struct Worker {
     hang: bool,
     /// Reject submissions, as when the app is not deployed.
     down: bool,
+    build_failed: bool,
 }
 
 #[derive(Clone, Default)]
@@ -172,6 +173,7 @@ impl Fake {
         if arg(0) == "pull" {
             let root = Path::new(&args[2]).join(&id);
             if !worker.hang
+                && !worker.build_failed
                 && let Some(batch) = worker.batches.get(&id)
             {
                 for trial in &batch.trials {
@@ -179,6 +181,11 @@ impl Fake {
                 }
             }
             return serde_json::json!({"run_id": id, "path": root, "files": total});
+        }
+        if worker.build_failed {
+            return serde_json::json!({
+                "run_id": id, "status": "failed", "total": total, "error": "ImageBuildError"
+            });
         }
         let status = if worker.cancelled.contains(&id) {
             "cancelled"
@@ -333,6 +340,23 @@ async fn cancelling_reaches_the_worker() {
     assert!(drive(&job, &engine, pending).await.unwrap() == Outcome::Settled);
     assert_eq!(job.close().unwrap().status, RunStatus::Cancelled);
     assert!(locked(&fake.0).cancelled.contains("r1-m1"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn failed_build_reaches_trials_without_artifacts() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, job, pending) = open(dir.path());
+    let fake = Fake::default();
+    locked(&fake.0).build_failed = true;
+    let engine = ModalEngine::new(fake);
+    assert!(drive(&job, &engine, pending).await.unwrap() == Outcome::Settled);
+    assert_eq!(job.close().unwrap().status, RunStatus::Failed);
+    let trials = state.db.trials("r1", &Default::default()).unwrap();
+    assert_eq!(trials.len(), 3);
+    for trial in trials {
+        assert_eq!(trial.status, TrialStatus::Errored);
+        assert!(trial.error.unwrap().contains("ImageBuildError"));
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]

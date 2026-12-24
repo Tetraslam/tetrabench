@@ -45,6 +45,7 @@ def offline(monkeypatch):
     monkeypatch.setattr(cli, "s3", w.s3)
     monkeypatch.setenv("BUCKET_NAME", "bucket")
     monkeypatch.setattr(w, "base", Mock())
+    monkeypatch.setattr(w.modal.App, "lookup", Mock())
     monkeypatch.setattr(w.modal, "Sandbox", Mock())
     monkeypatch.setattr(w.modal, "Image", Mock())
     monkeypatch.setattr(w.modal.Secret, "from_name", Mock(return_value="agent-secret"))
@@ -92,6 +93,8 @@ def test_image_cache():
         if package:
             w.base.run_commands.assert_called_with(f"npm install -g {package}@{version}")
     assert w.base.run_commands.call_count == 4
+    w.modal.App.lookup.assert_called_with(w.APP)
+    w.base.build.assert_called_with(w.modal.App.lookup.return_value)
     with pytest.raises(ValueError):
         w.build_harness_layer("codex", "latest")
 

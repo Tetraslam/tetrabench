@@ -22,8 +22,8 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail, ensure};
 use tb_core::{
-    DaemonEvent, GraderKind, GraderSpec, LogStream, RunRecord, StepKind, TaskSpec, TrialLayout,
-    TrialRecord, TrialStatus,
+    AtifStep, DaemonEvent, GraderKind, GraderSpec, LogStream, RunRecord, StepKind, TaskSpec,
+    TrialLayout, TrialRecord, TrialStatus,
 };
 use tb_engines::{
     ExecRequest, NetworkPolicy, SandboxEngine, SandboxHandle, SandboxPhase, SandboxRequest,
@@ -42,6 +42,20 @@ const DEFAULT_AGENT_SECS: u64 = 900;
 const TEARDOWN_LIMIT: Duration = Duration::from_secs(60);
 /// Longest text handed to the search index per file.
 const INDEX_BYTES: usize = 4 << 20;
+
+/// OpenCode emits an empty pending turn before the provider accepts a request.
+pub(crate) fn no_progress(steps: &[AtifStep]) -> Option<&str> {
+    let mut reason = "no output";
+    for step in steps {
+        match step.kind() {
+            StepKind::System | StepKind::User => {}
+            StepKind::Error => reason = step.output().unwrap_or(reason),
+            StepKind::Assistant if step.message == "" => {}
+            _ => return None,
+        }
+    }
+    Some(reason)
+}
 
 /// Runs `trial` and leaves it in a terminal status with `ended_at` set.
 ///
@@ -193,26 +207,16 @@ impl Job<'_> {
         let recorded = live.finish(trial, self.layout, scratch.path()).await;
         let exit = worked?;
         let steps = recorded?;
-        if harness.package().is_some() && !exit.timed_out && trial.tokens_out == 0 {
-            let progress = steps.iter().any(|step| {
-                !matches!(
-                    step.kind(),
-                    StepKind::Error | StepKind::System | StepKind::User
-                )
-            });
-            if !progress {
-                let reason = steps
-                    .iter()
-                    .rev()
-                    .find(|step| step.kind() == StepKind::Error)
-                    .and_then(|step| step.output())
-                    .unwrap_or("no output");
-                bail!(
-                    "{} exited with {} before doing any work: {reason}",
-                    harness.name(),
-                    exit.code
-                );
-            }
+        if harness.package().is_some()
+            && !exit.timed_out
+            && trial.tokens_out == 0
+            && let Some(reason) = no_progress(&steps)
+        {
+            bail!(
+                "{} exited with {} before doing any work: {reason}",
+                harness.name(),
+                exit.code
+            );
         }
 
         self.phase(trial, TrialStatus::Grading).await;

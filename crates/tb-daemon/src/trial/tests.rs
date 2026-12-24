@@ -9,6 +9,19 @@ use tb_harnesses::{ModResolveOptions, ModStack};
 use super::*;
 use crate::Daemon;
 
+#[test]
+fn pending_opencode_turn_before_auth_error_is_not_progress() -> Result<()> {
+    let log = r#"{"type":"step_start","part":{"messageID":"msg_1"}}
+{"type":"error","error":{"type":"provider.auth","message":"User not found.","status":401}}"#;
+    let dir = tempfile::tempdir()?;
+    let (mut trace, usage) = lookup("opencode")?.finalize_trajectory(log, dir.path())?;
+    assert_eq!(usage.tokens_out, 0);
+    assert_eq!(no_progress(&trace.steps), Some("User not found."));
+    trace.steps[0].message = "working".into();
+    assert_eq!(no_progress(&trace.steps), None);
+    Ok(())
+}
+
 const TOKEN: &str = "tok-0123456789abcdef";
 const FILE_TOKEN: &str = "file-fedcba9876543210";
 

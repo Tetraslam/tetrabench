@@ -39,8 +39,8 @@ state = modal.Dict.from_name(APP, create_if_missing=True)
 storage = modal.Secret.from_name("tetrabench-tigris")
 controller = modal.Image.debian_slim(python_version="3.12").pip_install("boto3>=1.35")
 base = (
-    modal.Image.from_registry("node:22-bookworm-slim")
-    .apt_install("git", "python3", "ca-certificates")
+    modal.Image.from_registry("node:22-bookworm-slim", add_python="3.12")
+    .apt_install("git", "ca-certificates")
     .run_commands("useradd -m -U trial")
 )
 PHASE = Path(__file__).with_name("phase.py").read_text()
@@ -120,7 +120,9 @@ def build_harness_layer(harness, version):
     if version != pin:
         raise ValueError("Unsupported harness version")
     image = base.run_commands(f"npm install -g {package}@{pin}") if package else base
-    return image.build(app)
+    # The decorator app inside a deployed function lacks the image resolver's
+    # load context. Lookup binds the build to the live app and environment.
+    return image.build(modal.App.lookup(APP))
 
 
 @cache
