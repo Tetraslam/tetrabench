@@ -1,0 +1,17 @@
+[Unit]
+Description=tetrabench local agent evaluation daemon (tbd)
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/tbd
+Restart=on-failure
+RestartSec=2
+Nice=10
+MemoryHigh=512M
+MemoryMax=1G
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=RUST_LOG=info,tb_daemon=info,tbd=info
+
+[Install]
+WantedBy=default.target
