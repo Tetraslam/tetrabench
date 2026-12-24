@@ -1,0 +1,14 @@
+[project]
+name = "tetrabench-worker"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = ["modal>=1.5", "boto3>=1.35"]
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+pythonpath = [".."]
+
+[tool.ruff]
+line-length = 110
