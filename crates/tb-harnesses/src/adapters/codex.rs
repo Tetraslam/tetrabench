@@ -23,6 +23,9 @@ pub(super) fn build(ctx: &HarnessRunContext) -> Result<HarnessInvocation> {
             route.model,
         ],
     );
+    if let Some(effort) = route.effort {
+        push_args(&mut run, ["--effort", effort]);
+    }
 
     if let Some(gateway) = Gateway::resolve(route, ctx)? {
         // Overrides, not a generated config.toml, so a mod's config survives.

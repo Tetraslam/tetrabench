@@ -7,11 +7,18 @@ difficulty = "hard"
 tags = ["craft", "python", "evals", "anti-cheat", "verification", "flaky-tests"]
 
 [agent]
-timeout_sec = 2400
+timeout_sec = 1200
 
 [verifier]
 network_mode = "no-network"
+environment_mode = "separate"
 timeout_sec = 60
+
+[verifier.environment]
+network_mode = "no-network"
+cpus = 4
+memory_mb = 1024
+workdir = "/workspace"
 
 [environment]
 network_mode = "public"

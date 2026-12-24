@@ -20,6 +20,9 @@ pub(super) fn build(ctx: &HarnessRunContext) -> Result<HarnessInvocation> {
         push_args(&mut run, ["--provider", route.provider]);
     }
     push_args(&mut run, ["--model", route.model]);
+    if let Some(level) = thinking(route)? {
+        push_args(&mut run, ["--thinking", level]);
+    }
 
     // OpenRouter is in Pi's catalog and reads OPENROUTER_API_KEY itself.
     if route.provider != "openrouter"
@@ -39,6 +42,14 @@ pub(super) fn build(ctx: &HarnessRunContext) -> Result<HarnessInvocation> {
     Ok(run)
 }
 
+/// Pi's name for the requested effort.
+fn thinking(route: Route<'_>) -> Result<Option<&str>> {
+    let level = route.effort_in(&[
+        "none", "off", "minimal", "low", "medium", "high", "xhigh", "max",
+    ])?;
+    Ok(level.map(|level| if level == "none" { "off" } else { level }))
+}
+
 /// Adds the gateway to the `models.json` a mod supplied, if any.
 fn models_config(route: Route<'_>, gateway: &Gateway, existing: Option<&[u8]>) -> Result<Vec<u8>> {
     let mut config: Map<String, Value> = match existing {
@@ -52,6 +63,11 @@ fn models_config(route: Route<'_>, gateway: &Gateway, existing: Option<&[u8]>) -
         Some(command) => format!("!{command}"),
         None => "no-key".to_owned(),
     };
+    let mut model = json!({ "id": route.model });
+    if thinking(route)?.is_some_and(|level| level != "off") {
+        // Pi forces thinking off for custom models that do not declare it.
+        model["reasoning"] = true.into();
+    }
     config
         .entry("providers")
         .or_insert_with(|| json!({}))
@@ -63,7 +79,7 @@ fn models_config(route: Route<'_>, gateway: &Gateway, existing: Option<&[u8]>) -
                 "baseUrl": gateway.base_url,
                 "api": "openai-completions",
                 "apiKey": api_key,
-                "models": [{ "id": route.model }],
+                "models": [model],
             })
         });
     Ok(serde_json::to_vec_pretty(&config)?)

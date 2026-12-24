@@ -39,7 +39,7 @@ fn build_err(name: &str, ctx: &HarnessRunContext) -> String {
 #[test]
 fn opencode_argv() {
     let mut ctx = ctx("openai/gpt-6.3-astra");
-    ctx.extra_args = vec!["--thinking".into()];
+    ctx.extra_args = vec!["--archived".into()];
     ctx.config_root = Some("/cfg".into());
     let run = build("opencode", &ctx).unwrap();
     assert_eq!(
@@ -56,6 +56,7 @@ fn opencode_argv() {
             "--title",
             "tetrabench",
             "--thinking",
+            "--archived",
             "--",
             "--fix the bug",
         ]
@@ -154,7 +155,58 @@ fn openrouter_alias_routes_with_and_without_prefix() {
         );
         assert_eq!(run.env["ANTHROPIC_API_KEY"], "");
         assert_eq!(run.env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], FLASH);
+        assert_eq!(run.env["ANTHROPIC_DEFAULT_FABLE_MODEL"], FLASH);
     }
+}
+
+/// `opencode run` 2.6.7: "Invalid value for flag: 2 occurrences".
+#[test]
+fn opencode_never_repeats_thinking() {
+    let mut ctx = ctx(FLASH);
+    ctx.extra_args = vec!["--thinking".into()];
+    let run = build("opencode", &ctx).unwrap();
+    let count = run.argv.iter().filter(|arg| *arg == "--thinking").count();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn variant_becomes_each_cli_effort_flag() {
+    let ctx = ctx(&format!("{FLASH}#high"));
+    let run = build("opencode", &ctx).unwrap();
+    assert_eq!(
+        value_after(&run, "--model"),
+        format!("openrouter/{FLASH}#high")
+    );
+    for (name, flag) in [
+        ("claude", "--effort"),
+        ("codex", "--effort"),
+        ("pi", "--thinking"),
+    ] {
+        let run = build(name, &ctx).unwrap();
+        assert_eq!(value_after(&run, "--model"), FLASH, "{name}");
+        assert_eq!(value_after(&run, flag), "high", "{name}");
+    }
+    let run = build("claude", &ctx).unwrap();
+    assert_eq!(run.env["ANTHROPIC_DEFAULT_HAIKU_MODEL"], FLASH);
+}
+
+#[test]
+fn pi_translates_and_declares_thinking() {
+    let mut ctx = ctx("llama/qwen#high");
+    ctx.config_root = Some("/cfg".into());
+    let models = |ctx: &HarnessRunContext| {
+        let run = build("pi", ctx).unwrap();
+        let config: Value =
+            serde_json::from_slice(&run.files[Path::new("/cfg/models.json")]).unwrap();
+        config["providers"]["llama"]["models"].clone()
+    };
+    assert_eq!(models(&ctx), json!([{ "id": "qwen", "reasoning": true }]));
+    ctx.model = "llama/qwen#none".into();
+    assert_eq!(models(&ctx), json!([{ "id": "qwen" }]));
+    assert_eq!(
+        value_after(&build("pi", &ctx).unwrap(), "--thinking"),
+        "off"
+    );
 }
 
 #[test]
@@ -265,6 +317,10 @@ fn rejects_unusable_combinations() {
     assert!(build_err("pi", &ctx("llama/qwen")).contains("config root"));
     assert!(build_err("opencode", &ctx("")).contains("model is required"));
     assert!(build_err("custom", &ctx("")).contains("needs a command"));
+    // Both CLIs would only warn and run at their default level.
+    assert!(build_err("claude", &ctx("claude-opus-5-6#turbo")).contains("unknown effort"));
+    assert!(build_err("pi", &ctx("openai/gpt-6.3-astra#turbo")).contains("unknown effort"));
+    assert!(build_err("codex", &ctx("openai/gpt-6.3-astra#")).contains("variant"));
 }
 
 #[test]

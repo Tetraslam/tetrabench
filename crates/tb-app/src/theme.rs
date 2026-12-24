@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 
 use rune::{Color, Cx};
 use rune_kit::Kit;
-use rune_ui::color::{Role, StatusPalette, srgb};
+use rune_ui::color::{Role, StatusPalette, mix_srgb, srgb};
 use rune_ui::theme::{
     BadgeStyle, Density, DirectionTheme, Divider, Idiom, LabelInk, LabelStyle, Marker,
     MotionProfile, Paint, Radii, Selection, ShellLayout, SurfaceStyle, TabStyle, ThemeDraft,
@@ -140,7 +140,13 @@ fn draft(dark: bool) -> ThemeDraft {
 
 fn spec(dark: bool) -> &'static ThemeSpec {
     static SPECS: [OnceLock<ThemeSpec>; 2] = [const { OnceLock::new() }; 2];
-    SPECS[usize::from(dark)].get_or_init(|| draft(dark).build())
+    SPECS[usize::from(dark)].get_or_init(|| {
+        let mut s = draft(dark).build();
+        // The primary action is lit, not filled in: teal ink on a control barely washed with it.
+        s.primary_fill = mix_srgb(s.bg_control, s.accent, if dark { 0.14 } else { 0.08 });
+        s.primary_ink = s.accent;
+        s
+    })
 }
 
 fn kit(dark: bool, density: Density) -> &'static Kit {
@@ -238,6 +244,8 @@ mod tests {
                     assert!(wcag(ink, ground) >= 4.0, "verdict dark={dark}");
                 }
             }
+            let primary = wcag(p.spec.primary_ink, p.spec.primary_fill);
+            assert!(primary >= 4.5, "primary action dark={dark}: {primary}");
         }
     }
 

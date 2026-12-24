@@ -12,6 +12,7 @@ use futures_util::future::join_all;
 use reqwest::{Client, RequestBuilder, Response, StatusCode};
 use rune::{Tx, Waker};
 use rune_ui::Toast;
+use serde::Deserialize as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tb_core::{
@@ -23,8 +24,10 @@ use tb_core::{
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::app::{App, Conn};
-use crate::data::{Dataset, EngineRow, MineSession, Run, Slot, TaskInfo, Trial};
-use crate::views::trajectory;
+use crate::data::{
+    Dataset, EngineRow, Engines, Layer, MineSession, Reading, Run, Sandbox, Slot, TaskInfo, Trial,
+};
+use crate::views::trajectory::{self, find::Ask};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 /// Opening the event stream and health checks: a daemon this slow counts as down.
@@ -37,6 +40,8 @@ const KEEPALIVE: Duration = Duration::from_secs(15);
 const EAGER_RUNS: usize = 8;
 const STEP_PAGE: usize = 1000;
 const STEP_CAP: usize = 50_000;
+/// The most hits the daemon's index returns for one query.
+pub const SEARCH_LIMIT: usize = 200;
 /// Most warm-pool squares worth drawing, whatever capacity the daemon claims.
 const POOL_CAP: u64 = 1024;
 
@@ -57,6 +62,8 @@ pub enum Req {
         noop: bool,
     },
     LoadSession(String),
+    /// Health and engine telemetry alone. Always answered, by `Engines` or `EnginesFailed`.
+    LoadEngines,
     Draft {
         session_id: String,
     },
@@ -99,11 +106,23 @@ pub enum Msg {
         session_id: String,
         result: MineDraftResponse,
     },
-    Engines(EngineStatusResponse),
+    /// Readings only; `Online` is what announces a connection.
+    Health(HealthResponse),
+    /// Kept as JSON: only the core of it is frozen in `tb-core`.
+    Engines(Value),
+    EnginesFailed(String),
     Launched(String),
     SearchHits {
         q: String,
+        run_id: Option<String>,
         hits: Vec<SearchHit>,
+    },
+    /// A search came to nothing. Said beside the results, not in a toast: it may be one keystroke
+    /// of many.
+    SearchFailed {
+        q: String,
+        run_id: Option<String>,
+        error: String,
     },
     Event(Box<DaemonEvent>),
     /// A request failed; say so and carry on.
@@ -132,6 +151,14 @@ impl Bridge {
             failed.dead(&e);
         }
         Self { rx, tx }
+    }
+
+    /// A bridge to nothing, and what the window asked of it.
+    #[cfg(test)]
+    pub fn tap() -> (Self, UnboundedReceiver<Req>) {
+        let (tx, reqs) = unbounded_channel();
+        let (_, rx) = channel();
+        (Self { rx, tx }, reqs)
     }
 
     pub fn send(&self, req: Req) {
@@ -514,15 +541,20 @@ impl Api {
             let got = self.json(self.get("/api/tasks")).await;
             self.deliver("tasks", got, Msg::Tasks);
         };
-        let engines = async {
-            let got = self.json(self.get("/api/engines")).await;
-            self.deliver("engines", got, Msg::Engines);
-        };
         let sessions = async {
             let got = self.json(self.get("/api/mine/sessions?limit=50")).await;
             self.deliver("sessions", got, Msg::Sessions);
         };
-        tokio::join!(runs, tasks, engines, sessions);
+        tokio::join!(runs, tasks, self.load_engines(), sessions);
+    }
+
+    /// Polled, so a failure is a state of the workspace rather than a toast every time.
+    async fn load_engines(&self) {
+        let got = self.json(self.get("/api/engines")).await;
+        self.out.send(match got {
+            Ok(v) => Msg::Engines(v),
+            Err(e) => Msg::EnginesFailed(e.into_text()),
+        });
     }
 
     async fn load_run(&self, id: &str) {
@@ -638,6 +670,14 @@ impl Api {
                     .await;
                 self.deliver(&format!("session {id}"), got, |s| Msg::Session(Box::new(s)));
             }
+            Req::LoadEngines => {
+                let health = async {
+                    if let Ok(health) = self.health().await {
+                        self.out.send(Msg::Health(health));
+                    }
+                };
+                tokio::join!(health, self.load_engines());
+            }
             Req::Draft { session_id } => {
                 let body = MineDraftRequest {
                     session_id: session_id.clone(),
@@ -655,12 +695,19 @@ impl Api {
                 });
             }
             Req::Search { q, run_id } => {
-                let mut path = format!("/api/search?q={}&limit=200", enc(&q));
+                let mut path = format!("/api/search?q={}&limit={SEARCH_LIMIT}", enc(&q));
                 if let Some(run) = &run_id {
                     path.push_str(&format!("&run_id={}", enc(run)));
                 }
-                let got = self.json(self.get(&path)).await;
-                self.deliver("search", got, |hits| Msg::SearchHits { q, hits });
+                let got = self.json(self.get(&path).timeout(HELLO_TIMEOUT)).await;
+                self.out.send(match got {
+                    Ok(hits) => Msg::SearchHits { q, run_id, hits },
+                    Err(e) => Msg::SearchFailed {
+                        q,
+                        run_id,
+                        error: e.into_text(),
+                    },
+                });
             }
         }
     }
@@ -673,11 +720,13 @@ impl Api {
             Req::Launch(_) => Msg::Failed(format!("launch: {WHY}")),
             Req::Draft { session_id } => Msg::Failed(format!("draft {session_id}: {WHY}")),
             Req::CheckTasks { .. } => Msg::CheckFailed(format!("check: {WHY}")),
-            Req::Refresh
-            | Req::LoadRun(_)
-            | Req::LoadTrial(_)
-            | Req::LoadSession(_)
-            | Req::Search { .. } => return,
+            Req::Search { q, run_id } => Msg::SearchFailed {
+                q: q.clone(),
+                run_id: run_id.clone(),
+                error: WHY.into(),
+            },
+            Req::LoadEngines => Msg::EnginesFailed(WHY.into()),
+            Req::Refresh | Req::LoadRun(_) | Req::LoadTrial(_) | Req::LoadSession(_) => return,
         });
     }
 }
@@ -773,6 +822,7 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
                 error,
                 retry_secs,
             };
+            trajectory::find::offline(app);
         }
         Msg::Runs(summaries) => {
             reshape(app, |data| {
@@ -788,7 +838,10 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
                 app.send(Req::LoadRun(run.id.clone()));
             }
         }
-        Msg::Run(detail, trials) => reshape(app, |data| fold_run(data, *detail, trials)),
+        Msg::Run(detail, trials) => {
+            reshape(app, |data| fold_run(data, *detail, trials));
+            trajectory::find::arrived(app, tx);
+        }
         Msg::Trajectory { trial_id, steps } => {
             if let Some(t) = trial_mut(&mut app.data, &trial_id) {
                 let last = steps.last().map_or(0, |s| s.step_id);
@@ -798,6 +851,7 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
                     .extend(streamed.into_iter().filter(|s| s.step_id > last));
                 t.steps_loaded = true;
             }
+            trajectory::find::arrived(app, tx);
         }
         Msg::TrialDiff { trial_id, diff } => {
             if let Some(t) = trial_mut(&mut app.data, &trial_id) {
@@ -876,28 +930,43 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
             };
             app.toast(toast, tx);
         }
-        Msg::Engines(resp) => fold_engines(&mut app.data, resp),
+        Msg::Health(health) => fold_health(&mut app.data, &health),
+        Msg::Engines(body) => {
+            fold_engines(&mut app.data, &body);
+            app.engines.answered(app.now);
+        }
+        Msg::EnginesFailed(error) => {
+            app.data.engines.fault = Some(error);
+            app.engines.answered(app.now);
+        }
         Msg::Launched(id) => {
             app.toast(Toast::success(format!("Launched {id}")), tx);
             app.send(Req::LoadRun(id));
         }
-        Msg::SearchHits { q, hits } => {
-            tracing::debug!(q, hits = hits.len(), "search hits have nowhere to go yet");
+        Msg::SearchHits { q, run_id, hits } => {
+            trajectory::find::answer(app, Ask { q, run_id }, Ok(hits));
+        }
+        Msg::SearchFailed { q, run_id, error } => {
+            trajectory::find::answer(app, Ask { q, run_id }, Err(error));
         }
         Msg::Event(ev) => on_event(app, *ev, tx),
         Msg::Failed(error) => app.toast(Toast::danger(error), tx),
     }
 }
 
-fn online(app: &mut App, health: HealthResponse) {
-    let e = &mut app.data.engines;
+fn fold_health(data: &mut Dataset, health: &HealthResponse) {
+    let e = &mut data.engines;
     e.version.clone_from(&health.version);
     e.uptime_secs = health.uptime_secs;
     e.active_runs = health.active_runs;
-    e.db = health.db;
+    e.db = health.db.clone();
     for pool in &health.pools {
-        set_pool(&mut app.data, pool);
+        set_pool(data, pool);
     }
+}
+
+fn online(app: &mut App, health: HealthResponse) {
+    fold_health(&mut app.data, &health);
     app.conn = Conn::Online {
         version: health.version,
     };
@@ -906,6 +975,7 @@ fn online(app: &mut App, health: HealthResponse) {
         t.steps_loaded &= !t.live();
     }
     load_open_trial(app);
+    trajectory::find::sync(app);
 }
 
 fn on_event(app: &mut App, ev: DaemonEvent, tx: &mut Tx) {
@@ -1051,7 +1121,7 @@ fn locate(data: &Dataset, run_id: &str, trial_id: &str) -> Option<(usize, usize)
     Some((run, trial))
 }
 
-fn locate_any(data: &Dataset, trial_id: &str) -> Option<(usize, usize)> {
+pub fn locate_any(data: &Dataset, trial_id: &str) -> Option<(usize, usize)> {
     data.runs.iter().enumerate().find_map(|(i, r)| {
         let t = r.trials.iter().position(|t| t.rec.trial_id == trial_id)?;
         Some((i, t))
@@ -1224,43 +1294,177 @@ fn session_mut<'a>(data: &'a mut Dataset, id: &str) -> &'a mut MineSession {
     &mut data.sessions[i]
 }
 
-fn fold_engines(data: &mut Dataset, resp: EngineStatusResponse) {
-    let old = std::mem::take(&mut data.engines.rows);
-    for e in resp.engines {
+/// The frozen core of `/api/engines`, then whatever telemetry came with it. A body whose core
+/// does not parse leaves the last good one in place.
+pub fn fold_engines(data: &mut Dataset, body: &Value) {
+    match EngineStatusResponse::deserialize(body) {
+        Ok(core) => {
+            fold_core(data, core);
+            data.engines.fault = None;
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "unexpected /api/engines answer");
+            data.engines.fault = Some(brief(&format!("unexpected response: {e}")));
+        }
+    }
+    data.engines.polled = true;
+    fold_telemetry(&mut data.engines, body);
+}
+
+fn fold_core(data: &mut Dataset, core: EngineStatusResponse) {
+    data.engines.rows.clear();
+    for e in core.engines {
         if let Some(mut pool) = e.pool {
             pool.engine.clone_from(&e.kind);
             set_pool(data, &pool);
         }
         data.engines.rows.push(EngineRow {
-            p50_ms: old
-                .iter()
-                .find(|r| r.kind == e.kind)
-                .map_or(0.0, |r| r.p50_ms),
             kind: e.kind,
             available: e.available,
             note: e.error.unwrap_or_default(),
             active: e.active,
+            p50_ms: Reading::Absent,
+            p99_ms: Reading::Absent,
         });
     }
-    data.engines.tigris_healthy = resp.tigris_healthy;
-    data.engines.pending_uploads = resp.pending_uploads;
+    data.engines.tigris_healthy = core.tigris_healthy;
+    data.engines.pending_uploads = core.pending_uploads;
 }
 
-/// The cockpit draws one warm pool, Docker's. Capacity that is neither busy nor idle reads as
-/// idle: the wire does not say whether it is booting.
+/// Everything under `telemetry`: additive, so a field that is missing or of the wrong type is
+/// absent and nothing else is affected.
+fn fold_telemetry(e: &mut Engines, body: &Value) {
+    let t = body.get("telemetry").unwrap_or(&Value::Null);
+    let at = |path: &str| t.pointer(path);
+    e.telemetry = t.is_object();
+    e.events_per_sec = reading(at("/events_per_sec"), figure);
+    e.search_p99_ms = reading(at("/search_p99_ms"), figure);
+    // Both maps name only the engines that have run something.
+    let by_kind = |map: &str, path: &str| match at(map).filter(|m| m.is_object()) {
+        Some(m) => reading(Some(m.pointer(path).unwrap_or(&Value::Null)), figure),
+        None => Reading::Absent,
+    };
+    for row in &mut e.rows {
+        row.p50_ms = by_kind("/setup_p50_ms", &format!("/{}", row.kind));
+        row.p99_ms = by_kind("/latency", &format!("/{}/setup/p99_ms", row.kind));
+    }
+
+    e.oracle_p50_ms = reading(at("/docker/oracle_trial_p50_ms"), figure);
+    e.pool_hit_rate = reading(at("/docker/hit_rate"), figure);
+    let count = |path| at(path).and_then(Value::as_u64);
+    e.pool_checkouts = match (count("/docker/hits"), count("/docker/misses")) {
+        (Some(hits), Some(misses)) => (hits, hits.saturating_add(misses)).into(),
+        _ => Reading::Absent,
+    };
+    e.pool_hits.record(
+        series(at("/docker/hit_rates")),
+        e.pool_hit_rate.taken().copied(),
+    );
+    // Room in the pool until this says a container is on its way.
+    let booting = count("/docker/booting").unwrap_or(0);
+    let room = e.pool.iter_mut().filter(|s| **s == Slot::Empty);
+    for slot in room.take(usize::try_from(booting).unwrap_or(usize::MAX)) {
+        *slot = Slot::Booting;
+    }
+
+    e.ns_isolated = reading(at("/local_ns/namespaces"), Value::as_bool);
+    e.ns_reflink = at("/local_ns/reflink").and_then(Value::as_bool);
+    e.ns_filesystem = reading(at("/local_ns/filesystem"), words);
+    e.ns_base = reading(at("/local_ns/base"), words);
+    e.ns_snapshots = reading(at("/local_ns/snapshots"), Value::as_u64);
+    e.ns_free_bytes = reading(at("/local_ns/free_bytes"), Value::as_u64);
+    e.ns_spawn_p50_ms = reading(at("/local_ns/spawn_p50_ms"), figure);
+    e.ns_spawns.record(
+        series(at("/local_ns/spawns_ms")),
+        e.ns_spawn_p50_ms.taken().copied(),
+    );
+
+    e.sandboxes = list(at("/modal/in_flight"), sandbox);
+    e.tigris_configured = at("/storage/configured").and_then(Value::as_bool);
+    e.tigris_bucket = reading(at("/storage/bucket"), words);
+    e.synced_bytes = reading(at("/storage/synced_bytes"), Value::as_u64);
+    e.queue
+        .record(series(at("/storage/queue")), Some(e.pending_uploads as f32));
+    e.layers = list(at("/layers"), layer);
+}
+
+/// `null` is the daemon saying it has not measured one yet.
+fn reading<T>(v: Option<&Value>, read: impl FnOnce(&Value) -> Option<T>) -> Reading<T> {
+    match v {
+        Some(Value::Null) => Reading::Pending,
+        Some(v) => read(v).map_or(Reading::Absent, Reading::Taken),
+        None => Reading::Absent,
+    }
+}
+
+fn figure(v: &Value) -> Option<f32> {
+    let v = v.as_f64()? as f32;
+    (v.is_finite() && v >= 0.0).then_some(v)
+}
+
+fn words(v: &Value) -> Option<String> {
+    v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
+/// A sample that is `null` or unreadable stays in its place as a gap.
+fn series(v: Option<&Value>) -> Option<Vec<f32>> {
+    let samples = v?.as_array()?.iter();
+    Some(samples.map(|v| figure(v).unwrap_or(f32::NAN)).collect())
+}
+
+/// Entries that do not read are dropped; something that is no list at all is absent.
+fn list<T>(v: Option<&Value>, read: impl Fn(&Value) -> Option<T>) -> Option<Vec<T>> {
+    Some(v?.as_array()?.iter().filter_map(read).collect())
+}
+
+fn sandbox(v: &Value) -> Option<Sandbox> {
+    let word = |key: &str| v.get(key).and_then(words);
+    Some(Sandbox {
+        id: word("trial_id")?,
+        task: word("task_id").unwrap_or_default(),
+        run: word("run_id"),
+        state: word("state"),
+        age_secs: v.get("age_secs").and_then(Value::as_u64),
+        cpu: v.get("cpu").and_then(figure),
+        region: word("region"),
+    })
+}
+
+fn layer(v: &Value) -> Option<Layer> {
+    let word = |key: &str| v.get(key).and_then(words);
+    let when = |key: &str| unix(v.get(key).and_then(Value::as_str));
+    Some(Layer {
+        harness: word("harness")?,
+        version: word("version")?,
+        digest: word("digest").unwrap_or_default(),
+        bytes: v.get("disk_bytes").and_then(Value::as_u64),
+        hits: v.get("hits").and_then(Value::as_u64),
+        used_unix: when("last_used"),
+        in_use: v.get("in_use").and_then(Value::as_bool).unwrap_or(false),
+        built_unix: when("built_at"),
+    })
+}
+
+/// The cockpit draws one pool, Docker's. `capacity` bounds the warm containers alone; those
+/// checked out come on top.
 fn set_pool(data: &mut Dataset, stats: &PoolStats) {
     if stats.engine != "docker" {
         return;
     }
     let busy = stats.busy.min(POOL_CAP);
-    let total = stats
-        .busy
-        .saturating_add(stats.idle)
-        .max(stats.capacity)
-        .min(POOL_CAP);
-    data.engines.pool = (0..total)
-        .map(|i| if i < busy { Slot::Busy } else { Slot::Idle })
+    let idle = stats.idle.min(POOL_CAP - busy);
+    let empty = stats
+        .capacity
+        .saturating_sub(stats.idle)
+        .min(POOL_CAP - busy - idle);
+    data.engines.pool = [(Slot::Busy, busy), (Slot::Idle, idle), (Slot::Empty, empty)]
+        .into_iter()
+        .flat_map(|(slot, n)| std::iter::repeat_n(slot, n as usize))
         .collect();
+    let docker = data.engines.rows.iter_mut().find(|r| r.kind == "docker");
+    if let Some(row) = docker {
+        row.active = stats.busy;
+    }
 }
 
 #[cfg(test)]
@@ -1275,6 +1479,7 @@ mod tests {
 
     use super::*;
     use crate::app::Launch;
+    use crate::data::History;
 
     const T0: &str = "2026-07-01T10:00:00Z";
     const T1: &str = "2026-07-01T11:00:00Z";
@@ -1715,6 +1920,13 @@ mod tests {
             "{got:?}"
         );
 
+        bridge.send(Req::LoadEngines);
+        let got = until(&bridge, |m| m.len() == 2);
+        assert!(
+            has(&got, |m| matches!(m, Msg::Health(_)))
+                && has(&got, |m| matches!(m, Msg::Engines(_)))
+        );
+
         bridge.send(Req::LoadSession("gone".into()));
         let got = until(&bridge, |m| m.len() == 1);
         assert!(matches!(&got[0], Msg::Failed(e) if e == "session gone: 404 not found"));
@@ -1786,6 +1998,11 @@ mod tests {
         let got = until(&bridge, |m| m.len() == 2);
         assert!(matches!(&got[0], Msg::Failed(e) if e == "cancel r: tbd is offline"));
         assert!(matches!(&got[1], Msg::CheckFailed(_)));
+
+        // A poll is always answered, or the workspace would wait on it for good.
+        bridge.send(Req::LoadEngines);
+        let got = until(&bridge, |m| m.len() == 1);
+        assert!(matches!(&got[0], Msg::EnginesFailed(e) if e == "tbd is offline"));
 
         bridge.send(Req::Refresh);
         let got = until(&bridge, |m| !m.is_empty());
@@ -2097,7 +2314,7 @@ mod tests {
         fold(
             &mut app,
             [
-                Msg::Engines(EngineStatusResponse {
+                engines(EngineStatusResponse {
                     engines: vec![EngineStatus {
                         kind: "docker".into(),
                         available: false,
@@ -2115,7 +2332,8 @@ mod tests {
             ],
         );
         let e = &app.data.engines;
-        assert_eq!((e.busy(), e.pool.len()), (2, 4));
+        // Two checked out, on top of four warm slots of which one is filled.
+        assert_eq!((e.busy(), e.slots(Slot::Idle), e.pool.len()), (2, 1, 6));
         assert_eq!(
             (e.rows[0].note.as_str(), e.rows[0].active),
             ("no socket", 2)
@@ -2126,6 +2344,252 @@ mod tests {
             [event(DaemonEvent::PoolUpdated(pool(u64::MAX, 5, u64::MAX)))],
         );
         assert_eq!(app.data.engines.pool.len(), POOL_CAP as usize);
+    }
+
+    #[test]
+    fn search_hits_fold_into_the_open_trace_and_the_rest() {
+        let mut app = app();
+        let (tap, mut reqs) = Bridge::tap();
+        app.bridge = Some(tap);
+        app.view = crate::app::View::Trajectory;
+        fold(
+            &mut app,
+            [
+                Msg::Online(HealthResponse::default()),
+                Msg::Run(
+                    detail("r", T0, RunStatus::Completed),
+                    vec![
+                        record("r", "here", TrialStatus::Failed),
+                        record("r", "there", TrialStatus::Passed),
+                    ],
+                ),
+                Msg::Trajectory {
+                    trial_id: "here".into(),
+                    steps: vec![step(1), step(2), step(3)],
+                },
+            ],
+        );
+        assert_eq!(open_trial_id(&app).unwrap(), "here");
+        app.traj.find.everywhere = true;
+        trajectory::scene_search(&mut app, "zebra");
+        let hit = |run: &str, trial: &str, step_id| SearchHit {
+            run_id: Some(run.into()),
+            trial_id: Some(trial.into()),
+            step_id: Some(step_id),
+            source: "trajectory".into(),
+            ..Default::default()
+        };
+        let hits = || {
+            vec![
+                hit("r", "there", 2),
+                hit("r", "here", 3),
+                hit("older", "unknown", 7),
+                // A task's instruction, which no attempt owns.
+                SearchHit::default(),
+            ]
+        };
+        let answer = |q: &str, hits| Msg::SearchHits {
+            q: q.into(),
+            run_id: None,
+            hits,
+        };
+        fold(&mut app, [answer("zeb", hits())]);
+        assert!(app.traj.find.rows.is_empty(), "an older query's answer");
+
+        fold(&mut app, [answer("zebra", hits())]);
+        let rows: Vec<&str> = (app.traj.find.rows.iter())
+            .map(|r| r.trial_id.as_str())
+            .collect();
+        assert_eq!(rows, ["there", "unknown"]);
+        assert_eq!(app.traj.step, 2, "moved to the hit in the open trace");
+
+        // A run never fetched is fetched, and the result opens once it is here.
+        let mut tx = Tx::default();
+        trajectory::find::open(&mut app, 1, &mut tx);
+        assert_eq!(open_trial_id(&app).unwrap(), "here");
+        let asked: Vec<Req> = std::iter::from_fn(|| reqs.try_recv().ok()).collect();
+        assert!(matches!(asked.last(), Some(Req::LoadRun(id)) if id == "older"));
+        fold(
+            &mut app,
+            [
+                Msg::Run(
+                    detail("older", T0, RunStatus::Completed),
+                    vec![record("older", "unknown", TrialStatus::Failed)],
+                ),
+                Msg::Trajectory {
+                    trial_id: "unknown".into(),
+                    steps: (1..=9).map(step).collect(),
+                },
+            ],
+        );
+        assert_eq!(open_trial_id(&app).unwrap(), "unknown");
+        assert_eq!(app.traj.step, 6);
+    }
+
+    fn engines(resp: EngineStatusResponse) -> Msg {
+        Msg::Engines(serde_json::to_value(resp).unwrap())
+    }
+
+    fn fixture(name: &str) -> Value {
+        let body = match name {
+            "core" => include_str!("../fixtures/engines-core.json"),
+            _ => include_str!("../fixtures/engines-telemetry.json"),
+        };
+        serde_json::from_str(body).unwrap()
+    }
+
+    #[test]
+    fn a_daemon_without_telemetry_leaves_every_extra_absent() {
+        let mut app = app();
+        fold(&mut app, [Msg::Engines(fixture("core"))]);
+        let e = &app.data.engines;
+        assert!(e.polled && !e.telemetry && e.fault.is_none());
+        assert_eq!(e.rows.len(), 6);
+        for r in &e.rows {
+            assert_eq!((r.p50_ms, r.p99_ms), (Reading::Absent, Reading::Absent));
+        }
+        assert_eq!((e.slots(Slot::Empty), e.pool.len()), (16, 16));
+        for r in [
+            e.events_per_sec,
+            e.search_p99_ms,
+            e.pool_hit_rate,
+            e.oracle_p50_ms,
+            e.ns_spawn_p50_ms,
+        ] {
+            assert_eq!(r, Reading::Absent);
+        }
+        for r in [e.ns_snapshots, e.ns_free_bytes, e.synced_bytes] {
+            assert_eq!(r, Reading::Absent);
+        }
+        assert_eq!(e.pool_checkouts, Reading::Absent);
+        assert_eq!(e.ns_filesystem, Reading::Absent);
+        assert_eq!(e.tigris_bucket, Reading::Absent);
+        assert!(e.sandboxes.is_none() && e.layers.is_none());
+        assert_eq!(e.tigris_configured, None);
+        // The queue is in the core, so its history starts here.
+        assert_eq!(e.queue.samples, [0.0]);
+        assert!(e.pool_hits.samples.is_empty() && e.ns_spawns.samples.is_empty());
+    }
+
+    #[test]
+    fn telemetry_fills_every_reading() {
+        let mut app = app();
+        fold(&mut app, [Msg::Engines(fixture("telemetry"))]);
+        let e = &app.data.engines;
+        assert!(e.telemetry);
+        assert_eq!(e.events_per_sec, Reading::Taken(12.4));
+        assert_eq!(e.row("docker").unwrap().p50_ms, Reading::Taken(188.0));
+        assert_eq!(e.row("docker").unwrap().p99_ms, Reading::Taken(16_359.0));
+        assert_eq!(e.ns_isolated, Reading::Taken(true));
+        assert_eq!(e.ns_reflink, Some(true));
+        // Known to the daemon, and has not set anything up yet.
+        assert_eq!(e.row("ssh").unwrap().p50_ms, Reading::Pending);
+        let slots = [Slot::Busy, Slot::Idle, Slot::Booting, Slot::Empty].map(|s| e.slots(s));
+        assert_eq!(slots, [5, 4, 2, 10]);
+        assert_eq!(e.pool_checkouts, Reading::Taken((41, 47)));
+        assert_eq!(e.oracle_p50_ms, Reading::Taken(231.0));
+        // Windows with no checkouts keep their place as gaps.
+        assert_eq!(
+            (e.pool_hits.samples.len(), e.pool_hits.measured()),
+            (14, 10)
+        );
+        assert!(e.pool_hits.from_daemon && e.queue.from_daemon && e.ns_spawns.from_daemon);
+        assert_eq!(e.ns_filesystem.taken().unwrap(), "btrfs");
+        assert_eq!(e.ns_snapshots, Reading::Taken(3));
+        assert!(e.ns_free_bytes.taken().is_some() && e.ns_spawn_p50_ms.taken().is_some());
+        let out = e.sandboxes.as_ref().unwrap();
+        assert_eq!((out[0].age_secs, out[1].age_secs), (Some(412), None));
+        assert_eq!(out[0].task, "speculative-kv-cache-divergence");
+        assert_eq!(
+            (e.tigris_configured, e.tigris_healthy),
+            (Some(true), Some(true))
+        );
+        assert_eq!(e.tigris_bucket.taken().unwrap(), "tetrabench-artifacts");
+        assert_eq!(e.synced_bytes, Reading::Taken(734_003_200));
+        let layers = e.layers.as_ref().unwrap();
+        assert_eq!(layers.len(), 4);
+        assert!(layers[0].in_use && layers[0].built_unix.is_some() && layers[0].bytes.is_some());
+    }
+
+    #[test]
+    fn garbage_telemetry_is_absent_and_spares_the_core() {
+        let mut app = app();
+        let core = fixture("core");
+        let keys: Vec<String> = fixture("telemetry")["telemetry"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect();
+        for junk in [
+            json!(null),
+            json!("x"),
+            json!(-1),
+            json!([null, 7, "x", {}]),
+            json!({ "x": [] }),
+        ] {
+            let mut whole = core.clone();
+            whole["telemetry"] = junk.clone();
+            let mut each = core.clone();
+            each["telemetry"] = keys.iter().map(|k| (k.clone(), junk.clone())).collect();
+            // And one level down, inside the groups.
+            let mut deep = fixture("telemetry");
+            for group in deep["telemetry"].as_object_mut().unwrap().values_mut() {
+                for v in group
+                    .as_object_mut()
+                    .into_iter()
+                    .flat_map(|g| g.values_mut())
+                {
+                    *v = junk.clone();
+                }
+            }
+            for body in [whole, each, deep] {
+                fold(&mut app, [Msg::Engines(body)]);
+                let e = &app.data.engines;
+                assert!(e.fault.is_none());
+                assert_eq!(e.rows.len(), 6, "{junk}");
+                assert!(e.events_per_sec.taken().is_none_or(|v| *v >= 0.0));
+            }
+        }
+        // A core that does not parse is a fault, and the last good one stays.
+        fold(&mut app, [Msg::Engines(core)]);
+        for body in [json!([]), json!({ "engines": 7 }), json!(null)] {
+            fold(&mut app, [Msg::Engines(body)]);
+            let e = &app.data.engines;
+            assert!(
+                e.fault
+                    .as_deref()
+                    .unwrap()
+                    .starts_with("unexpected response")
+            );
+            assert_eq!((e.rows.len(), e.pool.len()), (6, 16));
+        }
+        fold(&mut app, [Msg::EnginesFailed("500 oops".into())]);
+        assert_eq!(app.data.engines.fault.as_deref(), Some("500 oops"));
+        assert_eq!(app.data.engines.rows.len(), 6);
+        assert!(app.toasts.is_empty(), "a failed poll is not a toast");
+    }
+
+    #[test]
+    fn histories_append_a_sample_per_poll_and_stay_bounded() {
+        let mut app = app();
+        for i in 0..History::CAP as u64 + 20 {
+            let mut body = fixture("core");
+            body["pending_uploads"] = json!(i);
+            body["telemetry"] = json!({ "docker": { "hit_rate": 0.5 } });
+            fold(&mut app, [Msg::Engines(body)]);
+        }
+        let e = &app.data.engines;
+        assert_eq!(e.queue.samples.len(), History::CAP);
+        assert_eq!(e.queue.samples.first(), Some(&20.0));
+        assert_eq!(e.queue.samples.last(), Some(&67.0));
+        assert_eq!(e.pool_hits.samples, vec![0.5; History::CAP]);
+        assert!(!e.queue.from_daemon);
+        // The daemon's own series replaces ours, and ours starts over if it goes away.
+        fold(&mut app, [Msg::Engines(fixture("telemetry"))]);
+        assert!(app.data.engines.queue.from_daemon);
+        fold(&mut app, [Msg::Engines(fixture("core"))]);
+        assert_eq!(app.data.engines.queue.samples, [0.0]);
     }
 
     #[test]
@@ -2154,11 +2618,12 @@ mod tests {
                 event(DaemonEvent::RunFinished(Default::default())),
                 Msg::Checked(vec![]),
                 Msg::CheckFailed("check: 500 oops".into()),
-                Msg::Engines(Default::default()),
+                engines(Default::default()),
                 Msg::Launched(String::new()),
                 Msg::SearchHits {
                     q: String::new(),
-                    hits: vec![],
+                    run_id: None,
+                    hits: vec![SearchHit::default()],
                 },
                 Msg::Failed("x".into()),
             ],

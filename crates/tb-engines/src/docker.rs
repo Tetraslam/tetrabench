@@ -5,6 +5,7 @@ mod api;
 mod archive;
 mod image;
 mod pool;
+mod reaper;
 #[cfg(test)]
 mod tests;
 
@@ -18,22 +19,26 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures_util::future::join_all;
 use http_body_util::BodyExt;
-use hyper::{Method, body::Incoming};
+use hyper::{Method, StatusCode, body::Incoming};
+use serde::Serialize;
 use serde_json::{Value, json};
 use tb_core::{HealthcheckConfig, PoolStats};
-use tokio::sync::{RwLock, mpsc, watch};
+use tokio::{
+    runtime::Handle,
+    sync::{RwLock, mpsc, oneshot, watch},
+};
 
 use crate::traits::{
     CancelReport, EngineHealth, ExecOutput, ExecRequest, ResourceLimits, SandboxEngine,
     SandboxHandle, SandboxPhase, SandboxRequest, StreamChunk,
 };
-use api::{Api, Demux, full};
-use pool::{Container, Key, WarmPool};
+use api::{Api, Demux, full, has_status};
+use pool::{Container, Key, Slot, WarmPool};
+use reaper::Reaper;
 
 const LABEL_MANAGED: &str = "tetrabench.managed";
 const LABEL_RUN: &str = "tetrabench.run_id";
@@ -45,24 +50,71 @@ const DEFAULT_WARM_CAPACITY: usize = 16;
 const MAX_OUTPUT: usize = 256 * 1024 * 1024;
 const KILL_GRACE: Duration = Duration::from_secs(5);
 const TIMEOUT_EXIT_CODE: i32 = 124;
+/// Beyond this many unfinished removals, `destroy` waits for its own.
+const MAX_REAPING: usize = 32;
+/// Agent settings that hold no credentials. Any other variable makes `destroy` wait.
+const PUBLIC_ENV: [&str; 14] = [
+    "HOME",
+    "LANG",
+    "LC_ALL",
+    "PATH",
+    "SHELL",
+    "TB_MODEL",
+    "TB_REASONING_EFFORT",
+    "TB_REWARD_DIR",
+    "TB_TASK_ID",
+    "TB_WORKSPACE",
+    "TERM",
+    "TMPDIR",
+    "USER",
+    "XDG_CONFIG_HOME",
+];
+
+fn may_hold_secrets(env: &BTreeMap<String, String>) -> bool {
+    env.keys().any(|name| !PUBLIC_ENV.contains(&name.as_str()))
+}
+
+/// Pool activity that [`PoolStats`] does not carry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct PoolCounters {
+    /// Checkouts served by a warm container since the engine started.
+    pub hits: u64,
+    /// Checkouts that had to boot one.
+    pub misses: u64,
+    /// Reserved slots with no container yet.
+    pub booting: u64,
+    /// Distinct images this engine has found or built since it started.
+    pub images: u64,
+    /// Containers whose removal has not finished, including failed removals.
+    pub reaping: u64,
+}
 
 /// Lets `cancel_run` interrupt preparation and wait out creations in flight.
 #[derive(Default)]
 struct RunGate {
     cancelled: watch::Sender<bool>,
-    boots: RwLock<()>,
+    boots: Arc<RwLock<()>>,
 }
 
 impl RunGate {
-    async fn boot(self: Arc<Self>, api: Api, key: Key) -> Result<Container> {
-        // Detached, so a dropped caller cannot orphan a half-created container:
-        // the unclaimed result is dropped, which removes it.
-        tokio::spawn(async move {
-            let _boot = self.boots.read().await;
-            ensure!(!*self.cancelled.borrow(), "run cancelled");
-            Container::boot(&api, &key).await
-        })
-        .await?
+    async fn boot(self: Arc<Self>, api: Api, reaper: Arc<Reaper>, key: Key) -> Result<Container> {
+        // Both held from before the spawn: a drain or cancel waits for queued boots too.
+        let permit = reaper.boot_permit().await?;
+        let boot = self.boots.clone().read_owned().await;
+        let (send, booted) = oneshot::channel();
+        let owner = reaper.clone();
+        // Detached, so a dropped caller cannot orphan a half-created container.
+        owner.spawn(&Handle::current(), async move {
+            let result = if *self.cancelled.borrow() {
+                Err(anyhow!("run cancelled"))
+            } else {
+                Container::boot(&api, &reaper, &key).await
+            };
+            // An unclaimed container reaches the reaper before the locks open.
+            drop(send.send(result));
+            drop((boot, permit));
+        });
+        booted.await.context("container boot died")?
     }
 
     async fn until_cancelled<T>(&self, work: impl Future<Output = Result<T>>) -> Result<T> {
@@ -79,8 +131,11 @@ struct Inner {
     api: Api,
     images: image::Images,
     pool: WarmPool,
+    reaper: Arc<Reaper>,
     runs: Mutex<HashMap<String, Arc<RunGate>>>,
     busy: AtomicU64,
+    hits: AtomicU64,
+    misses: AtomicU64,
 }
 
 impl Inner {
@@ -102,26 +157,41 @@ impl Inner {
         Key::new(req, image)
     }
 
-    async fn checkout(&self, gate: &Arc<RunGate>, key: Key) -> Result<Container> {
-        if let Some(slot) = self.pool.take(&key) {
-            let warm = slot.lock().await.take();
-            if let Some(container) = warm {
-                if container.is_running().await? {
-                    return Ok(container);
-                }
-                container.remove().await?;
-            }
+    async fn boot(&self, gate: &Arc<RunGate>, key: Key) -> Result<Container> {
+        let image = key.image.clone();
+        let booted = gate
+            .clone()
+            .boot(self.api.clone(), self.reaper.clone(), key)
+            .await;
+        if let Err(error) = &booted
+            && has_status(error, StatusCode::NOT_FOUND)
+        {
+            self.images.forget(&image);
         }
-        gate.clone().boot(self.api.clone(), key).await
+        booted
     }
 
-    async fn remove_all(&self, ids: &[String], report: &mut CancelReport) {
-        for result in join_all(ids.iter().map(|id| self.api.remove(id))).await {
-            match result {
-                Ok(()) => report.cancelled += 1,
-                Err(e) => report.errors.push(format!("{e:#}")),
+    async fn checkout(&self, gate: &Arc<RunGate>, req: &SandboxRequest) -> Result<Container> {
+        let key = self.key(req).await?;
+        if let Some(slot) = self.pool.take(&key) {
+            let warm = slot.lock().await.take();
+            // A dead one goes to the reaper.
+            if let Some(container) = warm
+                && container.is_running().await?
+            {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                return Ok(container);
             }
         }
+        let container = match self.boot(gate, key).await {
+            // The remembered image was deleted behind our back.
+            Err(error) if has_status(&error, StatusCode::NOT_FOUND) => {
+                self.boot(gate, self.key(req).await?).await?
+            }
+            booted => booted?,
+        };
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        Ok(container)
     }
 
     async fn containers_of(&self, run_id: &str) -> Result<Vec<String>> {
@@ -145,6 +215,7 @@ impl Inner {
 #[derive(Clone)]
 pub struct DockerEngine {
     inner: Arc<Inner>,
+    deferred: bool,
 }
 
 impl Default for DockerEngine {
@@ -162,14 +233,25 @@ impl DockerEngine {
     pub fn new(socket: impl Into<PathBuf>, warm_capacity: usize) -> Self {
         let api = Api::new(socket.into());
         Self {
+            deferred: true,
             inner: Arc::new(Inner {
                 images: image::Images::new(api.clone()),
+                reaper: Arc::new(Reaper::new(api.clone())),
                 api,
                 pool: WarmPool::new(warm_capacity),
                 runs: Mutex::default(),
                 busy: AtomicU64::new(0),
+                hits: AtomicU64::new(0),
+                misses: AtomicU64::new(0),
             }),
         }
+    }
+
+    /// Short-lived callers can exit immediately after `destroy`, before a
+    /// background task would have a chance to contact Docker.
+    pub(crate) fn wait_on_destroy(mut self) -> Self {
+        self.deferred = false;
+        self
     }
 
     /// Boots an idle container for exactly this request, so the matching
@@ -183,7 +265,7 @@ impl DockerEngine {
         let gate = inner.gate(&req.run_id);
         gate.until_cancelled(async {
             let key = inner.key(req).await?;
-            let Some(slot) = inner.pool.reserve(&key) else {
+            let Some((slot, mut idle)) = inner.pool.reserve(&key) else {
                 return Ok(false);
             };
             // Undoes the reservation on failure or if this future is dropped.
@@ -193,31 +275,62 @@ impl DockerEngine {
                 slot: &slot,
                 filled: false,
             };
-            let mut idle = slot.lock().await;
-            *idle = Some(gate.clone().boot(inner.api.clone(), key.clone()).await?);
+            *idle = Some(inner.boot(&gate, key.clone()).await?);
             reservation.filled = true;
             Ok(true)
         })
         .await
     }
 
-    /// Removes every idle container. Checked-out sandboxes are left alone.
+    /// Pool occupancy, without asking the daemon.
+    pub fn pool_stats(&self) -> PoolStats {
+        PoolStats {
+            engine: self.kind().into(),
+            idle: self.inner.pool.idle_and_booting().0,
+            busy: self.inner.busy.load(Ordering::Relaxed),
+            capacity: self.inner.pool.capacity as u64,
+        }
+    }
+
+    /// Pool activity, without asking the daemon.
+    pub fn pool_counters(&self) -> PoolCounters {
+        let inner = &self.inner;
+        PoolCounters {
+            hits: inner.hits.load(Ordering::Relaxed),
+            misses: inner.misses.load(Ordering::Relaxed),
+            booting: inner.pool.idle_and_booting().1,
+            images: inner.images.len() as u64,
+            reaping: inner.reaper.len() as u64,
+        }
+    }
+
+    /// Releases a completed run's unused warm containers without waiting for their
+    /// removal. Stop calling `warm` for the run first. Needs a Tokio runtime.
+    pub fn finish_run(&self, run_id: &str) {
+        drop(self.inner.pool.drain(|key| key.run_id == run_id));
+    }
+
+    /// Waits for every removal that is pending now, retrying failed ones once.
+    /// The error names each container that is left. Safe to cancel.
+    pub async fn drain_cleanup(&self) -> Result<()> {
+        self.inner.reaper.drain().await
+    }
+
+    /// Removes every idle container, waits for all pending removals and refuses to
+    /// boot more. Checked-out sandboxes are left alone and can still be destroyed.
     pub async fn shutdown(&self) -> Result<()> {
-        let slots = self.inner.pool.drain(|_| true);
-        let removals = slots.iter().map(|slot| async {
-            match slot.lock().await.take() {
-                Some(container) => container.remove().await,
-                None => Ok(()),
-            }
-        });
-        join_all(removals).await.into_iter().collect()
+        for slot in self.inner.pool.drain(|_| true) {
+            // Locked while it boots.
+            drop(slot.lock().await.take());
+        }
+        self.inner.reaper.close().await
     }
 }
 
 struct Reservation<'a> {
     pool: &'a WarmPool,
     key: &'a Key,
-    slot: &'a Arc<tokio::sync::Mutex<Option<Container>>>,
+    slot: &'a Slot,
     filled: bool,
 }
 
@@ -237,18 +350,13 @@ impl SandboxEngine for DockerEngine {
 
     async fn health(&self) -> Result<EngineHealth> {
         let version = self.inner.api.get("/version").await;
-        let busy = self.inner.busy.load(Ordering::Relaxed);
+        let pool = self.pool_stats();
         Ok(EngineHealth {
             kind: self.kind().into(),
             available: version.is_ok(),
             error: version.err().map(|e| format!("{e:#}")),
-            active: busy,
-            pool: Some(PoolStats {
-                engine: self.kind().into(),
-                idle: self.inner.pool.len() as u64,
-                busy,
-                capacity: self.inner.pool.capacity as u64,
-            }),
+            active: pool.busy,
+            pool: Some(pool),
             capabilities: [
                 "dockerfile",
                 "no-network",
@@ -268,13 +376,18 @@ impl SandboxEngine for DockerEngine {
         let gate = inner.gate(&req.run_id);
         let handle = gate
             .until_cancelled(async {
-                let key = inner.key(&req).await?;
-                let container = inner.checkout(&gate, key).await?;
+                let container = inner.checkout(&gate, &req).await?;
                 inner.busy.fetch_add(1, Ordering::Relaxed);
                 let handle = DockerSandbox {
                     engine: inner.clone(),
+                    deferred: self.deferred,
                     container,
                     released: AtomicBool::new(false),
+                    phase: req.phase,
+                    private: AtomicBool::new(
+                        req.phase == SandboxPhase::Agent
+                            && (req.mounts.iter().any(|m| m.secret) || may_hold_secrets(&req.env)),
+                    ),
                     workdir: image::environment(&req).workdir.clone(),
                     env: req.env.clone(),
                     limits: req.resources,
@@ -300,10 +413,24 @@ impl SandboxEngine for DockerEngine {
             gate.cancelled.send_replace(true);
             drop(gate.boots.write().await);
         }
+        let retired = inner.reaper.ids();
+        let found = inner.containers_of(run_id).await;
+        self.finish_run(run_id);
+        for id in found.iter().flatten() {
+            inner.reaper.bury(id);
+        }
+        // Also covers removals that Docker no longer lists. Failures are read per ID
+        // below, since this run does not answer for the others.
+        let _ = inner.reaper.drain().await;
         let mut report = CancelReport::default();
-        let found = inner.containers_of(run_id).await?;
-        inner.remove_all(&found, &mut report).await;
-        inner.pool.drain(|key| key.run_id == run_id);
+        for id in found? {
+            if inner.reaper.has_failed(&id) {
+                report.errors.push(format!("cannot remove container {id}"));
+            } else if !retired.contains(&id) {
+                // Others were destroyed by their owner already.
+                report.cancelled += 1;
+            }
+        }
         for id in inner.containers_of(run_id).await? {
             report
                 .errors
@@ -315,8 +442,12 @@ impl SandboxEngine for DockerEngine {
 
 struct DockerSandbox {
     engine: Arc<Inner>,
+    deferred: bool,
     container: Container,
     released: AtomicBool,
+    phase: SandboxPhase,
+    /// Whether an agent may have been given credentials.
+    private: AtomicBool,
     workdir: Option<String>,
     /// Applied per exec: container config would expose it to `docker inspect`.
     env: BTreeMap<String, String>,
@@ -353,7 +484,9 @@ impl DockerSandbox {
     }
 
     async fn exit_code(&self, exec: &str) -> Result<i32> {
-        for _ in 0..200 {
+        let mut pause = Duration::from_millis(1);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
             let state = self.api().get(&format!("/exec/{exec}/json")).await?;
             if state["Running"] == false
                 && let Some(code) = state["ExitCode"].as_i64()
@@ -361,7 +494,8 @@ impl DockerSandbox {
                 return Ok(code as i32);
             }
             // Output can close slightly before the exit is recorded.
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(pause).await;
+            pause = (pause * 2).min(Duration::from_millis(10));
         }
         bail!("exec {exec} closed its output but never exited")
     }
@@ -472,6 +606,9 @@ impl SandboxHandle for DockerSandbox {
         ensure!(!cmd.argv.is_empty(), "empty command");
         let started = Instant::now();
         let deadline = tokio::time::Instant::now() + cmd.timeout(self.limits);
+        if self.phase == SandboxPhase::Agent && may_hold_secrets(&cmd.env) {
+            self.private.store(true, Ordering::Release);
+        }
         let mut env = self.env.clone();
         env.extend(cmd.env);
         let env: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
@@ -560,7 +697,21 @@ impl SandboxHandle for DockerSandbox {
         Ok(status.code().unwrap_or(-1))
     }
 
+    /// Leaves the removal to the reaper, unless the agent may have held credentials
+    /// or too many removals are pending.
     async fn destroy(&self) -> Result<()> {
+        if !self.deferred || self.private.load(Ordering::Acquire) {
+            return self.destroy_and_wait().await;
+        }
+        let removal = self.container.bury();
+        if self.engine.reaper.len() > MAX_REAPING {
+            removal.wait().await?;
+        }
+        self.release();
+        Ok(())
+    }
+
+    async fn destroy_and_wait(&self) -> Result<()> {
         self.container.remove().await?;
         self.release();
         Ok(())

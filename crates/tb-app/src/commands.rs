@@ -1,10 +1,71 @@
 //! The command palette: every workspace, every run, and every action, by name.
 
-use rune::Tx;
-use rune_ui::{PaletteItem, icons};
+use rune::{El, Tx, el};
+use rune_ui::palette::row_key;
+use rune_ui::{CommandPalette, Paint, PaletteItem, icons, ornament};
 
 use crate::app::{App, Dialog, View};
 use crate::ui;
+
+/// Mounts the palette and dresses it as the rest of the instrument is: the leading bar on the
+/// selected row, ruled capitals over each group, and a thumb where the list runs on.
+pub fn mount(s: &App, p: Paint, layer: &mut Vec<El>) {
+    let items = items(s);
+    let hits = s.palette.hits(&items);
+    let selected = s
+        .palette
+        .selected(hits.len())
+        .and_then(|at| hits.get(at))
+        .and_then(|hit| items.get(hit.item))
+        .map(|item| row_key(&item.id));
+    let mut mounted = Vec::new();
+    CommandPalette::new(&s.palette, items, |s: &mut App| &mut s.palette, run)
+        .placeholder("Go to a workspace, open a run, or run a command")
+        .mount(p, &mut mounted);
+    layer.extend(
+        mounted
+            .into_iter()
+            .map(|e| dress(e, p, selected.as_deref())),
+    );
+}
+
+fn dress(mut e: El, p: Paint, selected: Option<&str>) -> El {
+    let key = e.key.as_deref().unwrap_or_default().to_owned();
+    if let Some(group) = key.strip_prefix("palette-heading-") {
+        e.children = vec![
+            ornament::section_label(p, "group", group, 3)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        ];
+        return e;
+    }
+    if key == "esc-hint" {
+        return ui::keys(p, "esc-hint", &["Esc"]);
+    }
+    if selected == Some(key.as_str()) {
+        return p.corner(e, p.m.radii.sm).child(
+            el().key("select-bar")
+                .absolute(0.0, 0.0)
+                .w(3.0)
+                .h_full()
+                .fill(p.accent())
+                .inert()
+                .a11y_hidden(),
+        );
+    }
+    if key == "count" {
+        return e.color(p.muted());
+    }
+    e.children = std::mem::take(&mut e.children)
+        .into_iter()
+        .map(|c| dress(c, p, selected))
+        .collect();
+    match key.as_str() {
+        "palette-scroll" => ui::scroller(p, e),
+        _ => e,
+    }
+}
 
 pub fn items(s: &App) -> Vec<PaletteItem> {
     let mut out: Vec<PaletteItem> = View::ALL
@@ -20,8 +81,16 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
                 .aliases(&[format!("g {chord}").as_str(), v.key()])
         })
         .collect();
+    // Offline these stay listed, and say what they are waiting on.
+    let needs_tbd = |item: PaletteItem| {
+        if s.offline() {
+            item.subtitle("needs tbd, which is offline")
+        } else {
+            item
+        }
+    };
     out.extend([
-        PaletteItem::new("new-run", "New run", "Bench")
+        needs_tbd(PaletteItem::new("new-run", "New run", "Bench"))
             .icon(&icons::PLUS)
             .keys(&["N"])
             .aliases(&["launch", "start", "tb run"]),
@@ -43,10 +112,14 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
     ]);
     if s.data.runs.get(s.runs.run).is_some_and(|r| r.live()) {
         out.push(
-            PaletteItem::new("cancel", "Cancel the selected run", "Bench")
-                .icon(&icons::POWER)
-                .keys(&["X"])
-                .aliases(&["stop", "kill"]),
+            needs_tbd(PaletteItem::new(
+                "cancel",
+                "Cancel the selected run",
+                "Bench",
+            ))
+            .icon(&icons::POWER)
+            .keys(&["X"])
+            .aliases(&["stop", "kill"]),
         );
     }
     out.extend([
@@ -110,7 +183,7 @@ pub fn run(s: &mut App, id: &str, tx: &mut Tx) {
         .strip_prefix("run:")
         .and_then(|v| v.parse::<usize>().ok())
     {
-        s.runs.run = i.min(s.data.runs.len().saturating_sub(1));
+        s.select_run(i.min(s.data.runs.len().saturating_sub(1)));
         s.go(View::Runs);
         return;
     }

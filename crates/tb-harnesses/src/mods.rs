@@ -4,6 +4,8 @@
 //! `patches` is a list of `path=value` overrides or a table of typed values.
 mod config;
 mod secrets;
+#[cfg(test)]
+mod tests;
 pub use secrets::SecretStaging;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -72,7 +74,7 @@ impl FromStr for ModSource {
                 "disable" => source.disable.push(value.into()),
                 "enable" => source.enable.push(value.into()),
                 "set" => source.set.push(value.into()),
-                _ => bail!("unknown mod parameter: {key}"),
+                _ => bail!("unknown mod parameter; expected disable, enable or set"),
             }
         }
         Ok(source)
@@ -146,10 +148,9 @@ impl ResolvedModBundle {
         relative(source)?;
         relative(dest)?;
         let path = root.join(source);
-        ensure!(
-            path.canonicalize()?.starts_with(root),
-            "mod file escapes source"
-        );
+        // `source` may be a mistyped manifest value, so it is not repeated here.
+        let real = path.canonicalize().context("mod file unavailable")?;
+        ensure!(real.starts_with(root), "mod file escapes source");
         let meta = path.symlink_metadata()?;
         ensure!(!meta.is_symlink(), "symlink in mod tree");
         if meta.is_dir() {
@@ -168,8 +169,15 @@ impl ResolvedModBundle {
             let name = path.file_name().unwrap().to_string_lossy();
             ensure!(
                 !name.starts_with(".env")
-                    && !matches!(name.as_ref(), "auth.json" | ".credentials.json" | ".npmrc")
-                    && !name.ends_with(".pem"),
+                    && !matches!(
+                        name.as_ref(),
+                        "auth.json" | ".credentials.json" | ".npmrc" | ".netrc"
+                    )
+                    && !name.starts_with("id_rsa")
+                    && !name.starts_with("id_ed25519")
+                    && ![".pem", ".p12", "-token", "-api-key"]
+                        .iter()
+                        .any(|suffix| name.ends_with(suffix)),
                 "credential file in mod tree"
             );
             self.executable.remove(dest);
@@ -258,12 +266,7 @@ impl ModStack {
                 root.join("mod.toml")
             };
             let layer = if manifest.try_exists()? {
-                ensure!(
-                    manifest.symlink_metadata()?.is_file(),
-                    "expected regular mod.toml"
-                );
-                toml::from_str::<HarnessMod>(&fs::read_to_string(&manifest)?)
-                    .map_err(|_| anyhow::anyhow!("invalid mod.toml"))?
+                config::parse_toml(&config::read_text(&manifest, "mod.toml")?, "mod.toml")?
             } else {
                 HarnessMod::default()
             };
@@ -274,8 +277,13 @@ impl ModStack {
                 .configs
                 .entry(primary.into())
                 .or_insert_with(|| json!({}));
-            if root.join(primary).try_exists()? {
-                config::merge(config, config::load(&root.join(primary))?);
+            // OpenCode reads both spellings, so apply both.
+            let jsonc = (harness == "opencode").then_some("opencode.jsonc");
+            for name in [primary].into_iter().chain(jsonc) {
+                let path = root.join(name);
+                if path.try_exists()? {
+                    config::merge(config, config::load(&path)?);
+                }
             }
             if !layer.config_overlay.is_null() {
                 ensure!(
@@ -390,13 +398,13 @@ impl ModStack {
             ] {
                 state.select(disabled, enabled)?;
             }
-            for key in layer.env.keys() {
+            for (key, value) in &layer.env {
                 SecretRef::Env(key.clone()).validate()?;
                 ensure!(
-                    !matches!(
-                        key.to_ascii_uppercase().rsplit('_').next(),
-                        Some("TOKEN" | "KEY" | "PASSWORD" | "SECRET")
-                    ),
+                    !key.to_ascii_uppercase().ends_with("_KEY")
+                        && !key.eq_ignore_ascii_case("key")
+                        && !config::is_credential(key)
+                        && !config::looks_like_token(value),
                     "use secrets for credentials"
                 );
             }

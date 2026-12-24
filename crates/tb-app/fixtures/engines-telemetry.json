@@ -1,0 +1,218 @@
+{
+  "engines": [
+    {
+      "kind": "local-ns",
+      "available": true,
+      "error": null,
+      "active": 0,
+      "pool": null
+    },
+    {
+      "kind": "docker",
+      "available": true,
+      "error": null,
+      "active": 5,
+      "pool": {
+        "engine": "docker",
+        "idle": 4,
+        "busy": 5,
+        "capacity": 16
+      }
+    },
+    {
+      "kind": "modal",
+      "available": true,
+      "error": null,
+      "active": 2,
+      "pool": null
+    },
+    {
+      "kind": "ssh",
+      "available": false,
+      "error": "invalid SSH host \"\"",
+      "active": 0,
+      "pool": null
+    },
+    {
+      "kind": "plugin",
+      "available": false,
+      "error": "could not start plugin tb-engine-plugin: No such file or directory (os error 2)",
+      "active": 0,
+      "pool": null
+    },
+    {
+      "kind": "harbor",
+      "available": true,
+      "error": null,
+      "active": 0,
+      "pool": null
+    }
+  ],
+  "tigris_healthy": true,
+  "pending_uploads": 2,
+  "telemetry": {
+    "events_per_sec": 12.4,
+    "search_p99_ms": 0.448283,
+    "setup_p50_ms": {
+      "docker": 188.0,
+      "local-ns": 4.0
+    },
+    "docker": {
+      "hits": 41,
+      "misses": 6,
+      "booting": 2,
+      "images": 1,
+      "reaping": 1,
+      "hit_rate": 0.8723404255319149,
+      "hit_rates": [
+        null,
+        null,
+        0.5,
+        0.75,
+        0.82,
+        null,
+        0.9,
+        0.94,
+        0.88,
+        1.0,
+        0.96,
+        null,
+        0.92,
+        0.95
+      ],
+      "oracle_trial_p50_ms": 231.0
+    },
+    "local_ns": {
+      "base": "/home/bench/.cache/tetrabench/local-ns",
+      "filesystem": "btrfs",
+      "free_bytes": 74163572736,
+      "snapshots": 3,
+      "spawn_p50_ms": 5.176075,
+      "spawns_ms": [
+        22.7,
+        5.2,
+        5.6,
+        5.1,
+        6.3,
+        5.0,
+        5.2,
+        7.9,
+        5.3,
+        5.1
+      ],
+      "namespaces": true,
+      "reflink": true
+    },
+    "modal": {
+      "in_flight": [
+        {
+          "trial_id": "61d4da2563c5aff1a0b619554ae40c42",
+          "run_id": "20261224-222048-b3817fc5",
+          "task_id": "speculative-kv-cache-divergence",
+          "age_secs": 412
+        },
+        {
+          "trial_id": "c03cfb1bd4b5dd69a55c5f737fb113b6",
+          "run_id": "20261224-222048-b3817fc5",
+          "task_id": "wal-mvcc-crash-recovery",
+          "age_secs": null
+        }
+      ]
+    },
+    "storage": {
+      "configured": true,
+      "bucket": "tetrabench-artifacts",
+      "synced_bytes": 734003200,
+      "queue": [
+        0,
+        0,
+        0,
+        1,
+        1,
+        2,
+        2,
+        1,
+        3,
+        3,
+        2,
+        2,
+        1,
+        2
+      ]
+    },
+    "layers": [
+      {
+        "harness": "claude-code",
+        "version": "2.1.358",
+        "digest": "1e6210d06f8e677ed5014f7baee6b175def7a9b6eced3637809e65c2f9cebf59",
+        "disk_bytes": 652923885,
+        "built_at": "2026-12-24T22:03:25.786260341Z",
+        "last_used": "2026-12-24T22:03:13.170864779Z",
+        "in_use": true
+      },
+      {
+        "harness": "codex",
+        "version": "0.180.0",
+        "digest": "95f09149bca900d370837ed79a7f3af843e8f6276b3fd4ed5896413f17cd9462",
+        "disk_bytes": 1032518706,
+        "built_at": "2026-12-24T22:03:04.759432292Z",
+        "last_used": "2026-12-24T22:02:49.620526100Z",
+        "in_use": false
+      },
+      {
+        "harness": "opencode",
+        "version": "2.6.7",
+        "digest": "42bfd3d67e85142829f8c5b7be1b7b89b432e29e42550ef9db08c46aaf305b1b",
+        "disk_bytes": 542600479,
+        "built_at": "2026-12-24T22:02:05.259971067Z",
+        "last_used": "2026-12-24T22:03:27.773836279Z",
+        "in_use": false
+      },
+      {
+        "harness": "pi",
+        "version": "1.11.0",
+        "digest": "c34ca078a53806b7c9df81f3131549bb69380715104f2e70231b7ac4dc1a31ac",
+        "disk_bytes": 263007552,
+        "built_at": "2026-12-24T22:02:48.503603506Z",
+        "last_used": "2026-12-24T22:02:39.669939642Z",
+        "in_use": false
+      }
+    ],
+    "latency": {
+      "docker": {
+        "setup": {
+          "samples": 47,
+          "p50_ms": 188.0,
+          "p99_ms": 16359.0
+        },
+        "agent": {
+          "samples": 47,
+          "p50_ms": 61000.0,
+          "p99_ms": 412000.0
+        },
+        "verify": {
+          "samples": 46,
+          "p50_ms": 96.0,
+          "p99_ms": 840.0
+        }
+      },
+      "local-ns": {
+        "setup": {
+          "samples": 3,
+          "p50_ms": 4.0,
+          "p99_ms": 6.0
+        },
+        "agent": {
+          "samples": 3,
+          "p50_ms": 3.0,
+          "p99_ms": 4.0
+        },
+        "verify": {
+          "samples": 3,
+          "p50_ms": 5.0,
+          "p99_ms": 7.0
+        }
+      }
+    }
+  }
+}

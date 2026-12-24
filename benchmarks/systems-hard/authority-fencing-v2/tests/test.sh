@@ -186,8 +186,9 @@ reward.mkdir(parents=True, exist_ok=True)
 cases = (expiry, skew, takeover, replay, contention)
 gates = {case.__name__: {"passed": False} for case in cases}
 signal.signal(signal.SIGALRM, timeout)
-signal.alarm(15)
-with TemporaryDirectory() as directory:
+signal.alarm(40)
+# Keep the SQLite file across worker exits without timing host disk flushes.
+with TemporaryDirectory(dir="/dev/shm") as directory:
     for case in cases:
         db = f"{directory}/{case.__name__}.db"
         try:

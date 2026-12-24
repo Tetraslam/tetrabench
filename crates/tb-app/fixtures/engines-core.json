@@ -1,0 +1,53 @@
+{
+  "engines": [
+    {
+      "kind": "local-ns",
+      "available": true,
+      "error": null,
+      "active": 0,
+      "pool": null
+    },
+    {
+      "kind": "docker",
+      "available": true,
+      "error": null,
+      "active": 0,
+      "pool": {
+        "engine": "docker",
+        "idle": 0,
+        "busy": 0,
+        "capacity": 16
+      }
+    },
+    {
+      "kind": "modal",
+      "available": true,
+      "error": null,
+      "active": 0,
+      "pool": null
+    },
+    {
+      "kind": "ssh",
+      "available": false,
+      "error": "invalid SSH host \"\"",
+      "active": 0,
+      "pool": null
+    },
+    {
+      "kind": "plugin",
+      "available": false,
+      "error": "could not start plugin tb-engine-plugin: No such file or directory (os error 2)",
+      "active": 0,
+      "pool": null
+    },
+    {
+      "kind": "harbor",
+      "available": false,
+      "error": "engine health check timed out",
+      "active": 0,
+      "pool": null
+    }
+  ],
+  "tigris_healthy": null,
+  "pending_uploads": 0
+}

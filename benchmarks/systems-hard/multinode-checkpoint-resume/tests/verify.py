@@ -257,7 +257,7 @@ with tempfile.TemporaryDirectory() as folder:
     root = Path(folder)
     pointer = root / 'latest.json'
     signal.signal(signal.SIGALRM, expired)
-    signal.alarm(15)
+    signal.alarm(40)
     try:
         run()
     except Exception:

@@ -1,22 +1,24 @@
 //! Trajectory Inspector: one attempt read top to bottom, as the agent lived it. The trace holds
 //! the page; the verifier's gates, timings and cost stand beside it as evidence.
 
+pub mod find;
+
 use rune::{
     Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Shape, Span, TextEdit, TextHighlight, Tx,
     canvas, col, el, rich, row, text,
 };
 use rune_ui::{
     EmptyState, Paint, SearchBar, SearchBarState, TabBar, TabItem, cycle_tab, icons, interact,
-    ornament,
+    ornament, surface,
 };
 use tb_core::{AtifStep, GateResult, StepKind, ToolCall, TrialStatus};
 
 use super::Hint;
-use crate::app::{App, Conn, Press};
-use crate::client::Req;
+use crate::app::{App, Press};
 use crate::data::{self, Run, Trial};
 use crate::theme::verdict;
 use crate::ui;
+use find::{Find, Terms};
 
 const SEARCH: &str = "traj-search";
 const SEARCH_INPUT: &str = "traj-search-input";
@@ -81,8 +83,8 @@ pub struct State {
     pub search: SearchBarState,
     /// Steps that contain the query, in order.
     matches: Vec<usize>,
-    /// The query last sent to the daemon, so `Enter` asks once.
-    sent: String,
+    /// What the query finds outside the open trace.
+    pub find: Find,
     /// Whether the open timeline has been laid out and brought its selection into view.
     shown: bool,
 }
@@ -131,25 +133,13 @@ fn row_key(i: usize) -> String {
 
 // Search.
 
-fn hits(step: &AtifStep, needle: &str) -> bool {
-    let has = |t: &str| t.to_ascii_lowercase().contains(needle);
-    has(&data::step_text(step)) || (!step.message.is_string() && has(&message_text(step)))
-}
-
-fn find(s: &App) -> Vec<usize> {
-    let needle = s.traj.query().to_ascii_lowercase();
-    let Some((_, trial)) = current(s).filter(|_| !needle.is_empty()) else {
-        return Vec::new();
-    };
-    (trial.steps.iter().enumerate())
-        .filter(|(_, step)| hits(step, &needle))
-        .map(|(i, _)| i)
-        .collect()
-}
-
 /// Recomputes the matches and moves to the first one at or after the selection.
 fn research(s: &mut App) {
-    s.traj.matches = find(s);
+    find::typed(s);
+    to_match(s);
+}
+
+fn to_match(s: &mut App) {
     let at = selected(s);
     let m = &s.traj.matches;
     if let Some(&to) = m.iter().find(|&&i| i >= at).or_else(|| m.first()) {
@@ -164,7 +154,7 @@ fn research(s: &mut App) {
 fn clear_search(s: &mut App, tx: &mut Tx) {
     s.traj.search.clear_and_close(tx);
     s.traj.matches.clear();
-    s.traj.sent.clear();
+    find::clear(s);
 }
 
 /// Steps to the next (`1`) or previous (`-1`) match, wrapping.
@@ -182,25 +172,22 @@ fn next_match(s: &mut App, by: isize, tx: &mut Tx) {
     }
 }
 
-/// `Enter` in the field also asks the daemon's index, once per query.
-fn ask_daemon(s: &mut App) {
-    let q = s.traj.query().to_owned();
-    if q.is_empty() || q == s.traj.sent || !matches!(s.conn, Conn::Online { .. }) {
-        return;
-    }
-    let run_id = current(s).map(|(r, _)| r.id.clone());
-    s.send(Req::Search {
-        q: q.clone(),
-        run_id,
-    });
-    s.traj.sent = q;
-}
-
 fn field_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     match ev.key {
         Key::Enter => {
-            ask_daemon(s);
-            next_match(s, if ev.mods.shift { -1 } else { 1 }, tx);
+            find::retry(s);
+            if s.traj.matches.is_empty() {
+                // Nothing to step through here: the best result is the next match.
+                find::open(s, 0, tx);
+            } else {
+                next_match(s, if ev.mods.shift { -1 } else { 1 }, tx);
+            }
+            true
+        }
+        Key::Tab if !s.traj.find.rows.is_empty() => {
+            s.traj.search.open = false;
+            s.traj.find.focus = true;
+            tx.blur();
             true
         }
         // Hand the keyboard back to the trace and keep the query lit.
@@ -228,8 +215,23 @@ fn select(s: &mut App, to: usize, tx: &mut Tx) {
         tx.release_stick_bottom(key.clone());
     }
     s.traj.step = to;
+    s.traj.find.let_go();
     tx.instant();
     tx.scroll_into_view_in(key, row_key(to));
+}
+
+/// A press selects a step; pressing the selected one opens or folds its output, as `Enter` does.
+fn press_step(s: &mut App, i: usize, tx: &mut Tx) {
+    if i == selected(s) {
+        toggle_output(s, tx);
+    } else {
+        select(s, i, tx);
+    }
+}
+
+fn toggle_output(s: &mut App, tx: &mut Tx) {
+    s.traj.expanded = !s.traj.expanded;
+    tx.instant();
 }
 
 fn follow(s: &mut App, on: bool, tx: &mut Tx) {
@@ -267,11 +269,14 @@ fn switch_attempt(s: &mut App, by: isize, tx: &mut Tx) {
 fn open_attempt(s: &mut App, run: usize, trial: usize, tx: &mut Tx) {
     let tab = s.traj.tab;
     let search = std::mem::take(&mut s.traj.search);
+    let found = std::mem::take(&mut s.traj.find);
     s.open_trial(run, trial, tx);
     s.traj.tab = tab;
     s.traj.search = search;
+    s.traj.find = found;
     if !s.traj.query().is_empty() {
-        research(s);
+        find::sync(s);
+        to_match(s);
     }
 }
 
@@ -280,12 +285,11 @@ pub fn on_stream(s: &mut App, tx: &mut Tx) {
         return;
     };
     let key = scroll_key(trial, Tab::Timeline);
-    let needle = s.traj.query().to_ascii_lowercase();
+    let terms = Terms::parse(s.traj.query());
     let last = trial.steps.len().checked_sub(1);
     if let Some(i) = last
-        && !needle.is_empty()
         && s.traj.matches.last() != Some(&i)
-        && hits(&trial.steps[i], &needle)
+        && terms.in_step(&trial.steps[i])
     {
         s.traj.matches.push(i);
     }
@@ -301,18 +305,19 @@ pub fn scene_search(s: &mut App, q: &str) {
     s.traj.search.open = true;
     s.traj.search.edit = TextEdit::new(q);
     s.traj.tab = Tab::Timeline;
-    if find(s).is_empty() {
-        let needle = q.to_ascii_lowercase();
+    research(s);
+    if s.traj.matches.is_empty() {
+        let terms = Terms::parse(q);
         let found = s.data.runs.iter().enumerate().find_map(|(r, run)| {
-            let holds = |t: &Trial| t.steps.iter().any(|step| hits(step, &needle));
+            let holds = |t: &Trial| t.steps.iter().any(|step| terms.in_step(step));
             run.trials.iter().position(holds).map(|t| (r, t))
         });
         if found.is_some() {
             s.traj.trial = found;
             s.traj.step = 0;
+            research(s);
         }
     }
-    research(s);
 }
 
 pub fn scene_live(s: &mut App) {
@@ -340,6 +345,11 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         s.traj.search.open_and_focus(SEARCH_INPUT, tx);
         return true;
     }
+    // A key that got here was not typed in the field.
+    s.traj.search.open = false;
+    if find::on_key(s, press, tx) {
+        return true;
+    }
     let Some((_, trial)) = current(s) else {
         return false;
     };
@@ -357,10 +367,7 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         Press::Up => tx.scroll_page(page, -1),
         Press::Home => tx.scroll_to_instant(page, 0.0, 0.0),
         Press::End => tx.scroll_to_bottom_instant(page),
-        Press::Enter if on_trace => {
-            s.traj.expanded = !s.traj.expanded;
-            tx.instant();
-        }
+        Press::Enter if on_trace => toggle_output(s, tx),
         Press::Tab | Press::Right => set_tab(s, cycle_tab(&Tab::IDS, s.traj.tab.id(), 1)),
         Press::Left => set_tab(s, cycle_tab(&Tab::IDS, s.traj.tab.id(), -1)),
         Press::Char('f') if live => {
@@ -381,17 +388,34 @@ fn set_tab(s: &mut App, id: &str) {
 }
 
 pub fn hints(s: &App) -> Vec<Hint> {
-    let Some((_, trial)) = current(s) else {
-        return vec![(&["1"], "runs")];
-    };
+    let results = !s.traj.find.rows.is_empty();
     if s.traj.search.open {
+        let mut out: Vec<Hint> = Vec::new();
+        if !s.traj.matches.is_empty() {
+            out.push((&["↵"], "next match"));
+            out.push((&["⇧", "↵"], "previous"));
+        } else if results {
+            out.push((&["↵"], "open the best"));
+        }
+        if results {
+            out.push((&["Tab"], "elsewhere"));
+        }
+        out.push((&["↓"], "to the trace"));
+        out.push((&["Esc"], "clear"));
+        return out;
+    }
+    if s.traj.find.focus {
         return vec![
-            (&["↵"], "next match"),
-            (&["⇧", "↵"], "previous"),
-            (&["↓"], "to the trace"),
+            (&["j", "k"], "result"),
+            (&["↵"], "open"),
+            (&["a"], find::scope_hint(s)),
+            (&["Tab"], "to the trace"),
             (&["Esc"], "clear"),
         ];
     }
+    let Some((_, trial)) = current(s) else {
+        return vec![(&["1"], "runs")];
+    };
     let mut out: Vec<Hint> = Vec::new();
     if s.traj.tab == Tab::Timeline {
         out.push((&["j", "k"], "step"));
@@ -406,18 +430,31 @@ pub fn hints(s: &App) -> Vec<Hint> {
     } else {
         out.push((&["j", "k"], "page"));
     }
-    out.push((&["Tab"], "tab"));
+    if !narrow(s) || s.traj.query().is_empty() {
+        out.push((&["Tab"], "tab"));
+    }
     if s.traj.query().is_empty() {
         out.push((&["/"], "search"));
     } else {
-        out.push((&["m"], "next match"));
-        out.push((&["⇧", "m"], "previous"));
+        if !s.traj.matches.is_empty() {
+            out.push((&["m"], "next match"));
+            if !narrow(s) {
+                out.push((&["⇧", "m"], "previous"));
+            }
+        }
+        if results {
+            out.push((&["o"], "elsewhere"));
+        }
+        out.push((&["a"], find::scope_hint(s)));
         out.push((&["Esc"], "clear"));
     }
     if trial.live() {
         out.push((&["f"], if s.traj.follow { "pause" } else { "follow" }));
     }
-    out.push((&[",", "."], "attempt"));
+    // The search keys take its room.
+    if s.traj.query().is_empty() {
+        out.push((&[",", "."], "attempt"));
+    }
     out
 }
 
@@ -458,12 +495,13 @@ pub fn view(s: &App, p: Paint) -> El {
         return pane
             .child(bar)
             .child(ui::hrule(p))
+            .children(find::strip(s, p))
             .child(col().w_full().grow(1.0).min_h(0.0).center().child(empty));
     };
     let body = match s.traj.tab {
         Tab::Timeline => timeline(s, p, trial),
-        Tab::Verifier => verifier(p, trial),
-        Tab::Diff => diff_tab(p, trial),
+        Tab::Verifier => lit(s, p, verifier(p, trial)),
+        Tab::Diff => lit(s, p, diff_tab(p, trial)),
         Tab::Logs => logs(p, trial),
     };
     let mut split = row()
@@ -479,6 +517,7 @@ pub fn view(s: &App, p: Paint) -> El {
                 .shrink()
                 .min_w(0.0)
                 .min_h(0.0)
+                .children(find::strip(s, p))
                 .child(body),
         );
     if !narrow(s) {
@@ -489,6 +528,27 @@ pub fn view(s: &App, p: Paint) -> El {
         .child(toolbar(s, p, trial))
         .child(ui::hrule(p))
         .child(split)
+}
+
+/// Lights the query's words wherever `body` shows them.
+fn lit(s: &App, p: Paint, body: El) -> El {
+    let terms = Terms::parse(s.traj.query());
+    if terms.is_empty() {
+        return body;
+    }
+    body.highlight_texts(|shown| marks(p, &terms, shown))
+}
+
+fn marks(p: Paint, terms: &Terms, shown: &str) -> Vec<TextHighlight> {
+    let mark = |at| TextHighlight::new(at, p.accent()).color(p.spec.bg_window);
+    let ranges = terms.ranges(shown).into_iter();
+    ranges.map(|at| mark(at).radius(1.0)).collect()
+}
+
+/// A page that scrolls: a thumb while something is out of sight, and copy that dissolves at the
+/// edge rather than being sliced through its letters.
+fn scrolled(p: Paint, viewport: El) -> El {
+    ui::scroller(p, viewport.scroll_fade(surface::edge_fade(p)))
 }
 
 /// A status as its word, its ink, and whether it is happening now.
@@ -559,7 +619,8 @@ fn attempts(s: &App, p: Paint, siblings: &[(usize, &Trial)]) -> El {
             .h(24.0)
             .px(7.0)
             .center_y()
-            .hover_fill(p.k.c.hover)
+            .hover(p.k.c.hover)
+            .press(p.k.c.pressed)
             .on_press(move |s: &mut App, tx: &mut Tx| {
                 let at = s
                     .data
@@ -585,7 +646,7 @@ fn attempts(s: &App, p: Paint, siblings: &[(usize, &Trial)]) -> El {
                 el().absolute(5.0, 21.0)
                     .w(18.0)
                     .h(1.5)
-                    .fill(p.text())
+                    .fill(p.accent())
                     .inert()
                     .a11y_hidden(),
             );
@@ -631,7 +692,7 @@ fn toolbar(s: &App, p: Paint, trial: &Trial) -> El {
             ("paused", p.muted())
         };
         bar = bar.child(
-            row()
+            ui::tactile(row(), p)
                 .key("follow")
                 .role("button")
                 .label("Follow the newest step")
@@ -657,7 +718,15 @@ fn toolbar(s: &App, p: Paint, trial: &Trial) -> El {
             Some(at) => format!("{} of {} steps", at + 1, m.len()),
             None => format!("{} steps", m.len()),
         };
-        bar = bar.child(ui::word(p, &copy, p.muted()).key("match-count"));
+        let source = if find::is_local(s) { "local" } else { "fts5" };
+        bar = bar.child(
+            row()
+                .key("match-count")
+                .gap(8.0)
+                .center_y()
+                .child(ui::word(p, &copy, p.text()))
+                .child(ui::word(p, source, p.muted())),
+        );
     }
     bar.child(search_field(s, p))
 }
@@ -685,7 +754,7 @@ fn quiet_line(p: Paint, copy: &str, live: bool) -> El {
         line.child(
             text(copy.to_owned())
                 .font(ui::fig(p, 12.0))
-                .color(p.faint())
+                .color(p.muted())
                 .nowrap(),
         ),
     )
@@ -702,7 +771,7 @@ fn timeline(s: &App, p: Paint, trial: &Trial) -> El {
     }
     let following = s.traj.follow && trial.live();
     let sel = row_key(selected(s));
-    col()
+    let viewport = col()
         .key(scroll_key(trial, Tab::Timeline))
         .w_full()
         .grow(1.0)
@@ -734,7 +803,8 @@ fn timeline(s: &App, p: Paint, trial: &Trial) -> El {
                 .virtual_rows_version(&trial.rec.trial_id)
                 .reveal_selected(true)
                 .virtual_selected_row(Some(&sel)),
-        )
+        );
+    scrolled(p, viewport)
 }
 
 fn elapsed(first: &AtifStep, step: &AtifStep) -> Option<String> {
@@ -750,17 +820,11 @@ fn kind_ink(p: Paint, kind: StepKind) -> Color {
     match kind {
         StepKind::Error => verdict(p).fail,
         StepKind::ToolCall | StepKind::User | StepKind::Assistant => p.text(),
-        StepKind::Thinking | StepKind::ToolResult => p.muted(),
-        StepKind::System => p.faint(),
+        StepKind::Thinking | StepKind::ToolResult | StepKind::System => p.muted(),
     }
 }
 
-/// The third ink, lifted a step on the selected row's wash so it still reads.
-fn quiet_ink(p: Paint, on: bool) -> Color {
-    if on { p.muted() } else { p.faint() }
-}
-
-/// The second ink, likewise.
+/// The second ink, lifted a step on the selected row's wash so it still reads.
 fn second_ink(p: Paint, on: bool) -> Color {
     if on {
         ornament::selected_inks(p).1
@@ -786,12 +850,28 @@ fn step_row(s: &App, p: Paint, i: usize) -> El {
     let mut line = if on {
         ornament::selected(base, p, 0.0)
     } else {
-        interact::hover_row(base, p, 0.0).on_press(move |s: &mut App, tx: &mut Tx| select(s, i, tx))
+        interact::hover_row(base, p, 0.0)
     };
+    line = line
+        .press(p.k.c.pressed)
+        .on_press(move |s: &mut App, tx: &mut Tx| press_step(s, i, tx));
     line = line.border_sides([0.0, 0.0, p.hair.max(0.5), 0.0], p.spec.border.alpha(0.6));
 
+    let hit = s.traj.matches.binary_search(&i).is_ok();
+    // The selected step has its bar, and the counter says which match it is.
+    if hit && !on {
+        line = line.child(
+            el().key("match")
+                .absolute(9.0, 11.0)
+                .size(3.0, 13.0)
+                .fill(p.accent())
+                .inert()
+                .a11y_hidden(),
+        );
+    }
+
     let kind = step.kind();
-    let faint = quiet_ink(p, on);
+    let quiet = second_ink(p, on);
     let long = current(s)
         .and_then(|(_, t)| elapsed(first, t.steps.last()?))
         .is_some_and(|e| e.len() > 6);
@@ -807,23 +887,17 @@ fn step_row(s: &App, p: Paint, i: usize) -> El {
             .nowrap(),
     );
     if let Some(at) = elapsed(first, step) {
-        gutter = gutter.child(text(at).font(ui::fig(p, 10.5)).color(faint).nowrap());
+        gutter = gutter.child(text(at).font(ui::fig(p, 10.5)).color(quiet).nowrap());
     }
 
-    let query = s.traj.query();
-    let mark = verdict(p).warn.alpha(0.3);
-    let needle = query.to_ascii_lowercase();
-    let mut body = step_body(p, step, on, on && s.traj.expanded, &needle)
+    // One word of several is not a match, so only a step that has them all lights up.
+    let terms = Terms::parse(if hit { s.traj.query() } else { "" });
+    let mut body = step_body(p, step, on, on && s.traj.expanded, &terms)
         .grow(1.0)
         .shrink()
         .min_w(0.0);
-    if !needle.is_empty() {
-        // ASCII folding keeps byte offsets those of the drawn text.
-        body = body.highlight_texts(|shown| {
-            (shown.to_ascii_lowercase().match_indices(&needle))
-                .map(|(at, m)| TextHighlight::new(at..at + m.len(), mark).radius(1.0))
-                .collect::<Vec<_>>()
-        });
+    if !terms.is_empty() {
+        body = body.highlight_texts(|shown| marks(p, &terms, shown));
     }
 
     line.child(gutter)
@@ -832,7 +906,7 @@ fn step_row(s: &App, p: Paint, i: usize) -> El {
                 text(data::kind_label(kind))
                     .font(ui::fig(p, 12.0))
                     .color(if kind == StepKind::System {
-                        faint
+                        quiet
                     } else {
                         kind_ink(p, kind)
                     })
@@ -849,7 +923,7 @@ fn trail(p: Paint, step: &AtifStep, on: bool) -> El {
     let quiet = |v: String| {
         text(v)
             .font(ui::fig(p, 10.5))
-            .color(quiet_ink(p, on))
+            .color(second_ink(p, on))
             .nowrap()
     };
     if let Some(ms) = data::step_duration_ms(step).filter(|&ms| ms > 0) {
@@ -980,13 +1054,8 @@ fn args_of(call: &ToolCall) -> Args {
 }
 
 /// `src` from just above its first match, when that match would fall below a cut at `max` lines.
-fn excerpt(src: &str, needle: &str, max: usize) -> Option<String> {
-    if needle.is_empty() {
-        return None;
-    }
-    let at = src
-        .lines()
-        .position(|l| l.to_ascii_lowercase().contains(needle))?;
+fn excerpt(src: &str, terms: &Terms, max: usize) -> Option<String> {
+    let at = src.lines().position(|l| terms.any_in(l))?;
     if at < max {
         return None;
     }
@@ -1001,7 +1070,7 @@ fn full(p: Paint, key: &str, src: &str, ink: Color) -> El {
     let mut shown = src.trim_end_matches('\n').to_owned();
     if total > MAX_LINES {
         shown = src.lines().take(MAX_LINES).collect::<Vec<_>>().join("\n");
-        shown.push_str(&format!("\n… {} more lines", total - MAX_LINES));
+        shown.push_str(&format!("\n{}", ui::more_lines(total - MAX_LINES)));
     }
     ui::well(
         p,
@@ -1016,7 +1085,7 @@ fn full(p: Paint, key: &str, src: &str, ink: Color) -> El {
     )
 }
 
-fn output(p: Paint, key: &str, src: &str, on: bool, expanded: bool, needle: &str) -> El {
+fn output(p: Paint, key: &str, src: &str, on: bool, expanded: bool, terms: &Terms) -> El {
     // One line needs no well.
     if src.trim_end().lines().count() == 1 {
         let line = text(src.trim().to_owned())
@@ -1034,13 +1103,13 @@ fn output(p: Paint, key: &str, src: &str, on: bool, expanded: bool, needle: &str
         return full(p, key, src, p.muted());
     }
     let max = if on { OPEN_LINES } else { REST_LINES };
-    match excerpt(src, needle, max) {
+    match excerpt(src, terms, max) {
         Some(cut) => ui::code(p, key, &cut, Some(max + 1), p.muted()),
         None => ui::code(p, key, src, Some(max), p.muted()),
     }
 }
 
-fn step_body(p: Paint, step: &AtifStep, on: bool, expanded: bool, needle: &str) -> El {
+fn step_body(p: Paint, step: &AtifStep, on: bool, expanded: bool, terms: &Terms) -> El {
     let mut c = col().gap(if on { 9.0 } else { 6.0 });
     let kind = step.kind();
     if let Some(r) = step
@@ -1069,7 +1138,7 @@ fn step_body(p: Paint, step: &AtifStep, on: bool, expanded: bool, needle: &str) 
                 drawn[r] = true;
                 let out = data::value_text(&res.content);
                 if !out.trim().is_empty() {
-                    c = c.child(output(p, &format!("out-{r}"), &out, on, expanded, needle));
+                    c = c.child(output(p, &format!("out-{r}"), &out, on, expanded, terms));
                 }
             }
         }
@@ -1077,7 +1146,7 @@ fn step_body(p: Paint, step: &AtifStep, on: bool, expanded: bool, needle: &str) 
     for (r, res) in results.iter().enumerate().filter(|(r, _)| !drawn[*r]) {
         let out = data::value_text(&res.content);
         if !out.trim().is_empty() {
-            c = c.child(output(p, &format!("out-{r}"), &out, on, expanded, needle));
+            c = c.child(output(p, &format!("out-{r}"), &out, on, expanded, terms));
         }
     }
     c
@@ -1104,7 +1173,7 @@ fn call_block(p: Paint, n: usize, call: &ToolCall, on: bool) -> El {
         line = lines.next().unwrap_or_default().to_owned();
         let more = lines.count();
         if more > 0 {
-            line.push_str(&format!("  … {more} more lines"));
+            line.push_str(&format!("  {}", ui::more_lines(more)));
         }
     }
     if !line.is_empty() {
@@ -1139,49 +1208,6 @@ fn call_block(p: Paint, n: usize, call: &ToolCall, on: bool) -> El {
 
 // Evidence.
 
-fn number(v: f64) -> String {
-    if v.fract() == 0.0 && v.abs() < 1e15 {
-        let digits = ui::thousands(v.abs() as u64);
-        return if v < 0.0 {
-            format!("\u{2212}{digits}")
-        } else {
-            digits
-        };
-    }
-    let s = format!("{v:.3}");
-    s.trim_end_matches('0').trim_end_matches('.').to_owned()
-}
-
-fn with_unit(v: f64, g: &GateResult) -> String {
-    match g.unit.as_deref().filter(|u| !u.is_empty()) {
-        Some(u) => format!("{} {u}", number(v)),
-        None => number(v),
-    }
-}
-
-/// The bar a gate is held to. Its direction isn't on the wire, but the verdict gives it away
-/// unless the reading sits exactly on the bar.
-fn bar_text(g: &GateResult) -> Option<String> {
-    let t = g.threshold?;
-    let word = match g.value {
-        Some(v) if v != t => {
-            if (v < t) == g.passed {
-                "max"
-            } else {
-                "min"
-            }
-        }
-        _ => "bar",
-    };
-    // "163 of 200" already names its whole.
-    let counted = g.unit.as_deref().is_some_and(|u| u.starts_with("of "));
-    Some(if counted {
-        format!("{word} {}", number(t))
-    } else {
-        format!("{word} {}", with_unit(t, g))
-    })
-}
-
 fn gate_word(p: Paint, g: &GateResult) -> El {
     let v = verdict(p);
     if g.passed {
@@ -1204,7 +1230,7 @@ fn no_gates(p: Paint, trial: &Trial) -> El {
     };
     text(copy)
         .font(ui::fig(p, 11.5))
-        .color(p.faint())
+        .color(p.muted())
         .wrap()
         .w_full()
 }
@@ -1244,17 +1270,10 @@ fn rail(p: Paint, trial: &Trial) -> El {
                 )
                 .child(gate_word(p, g)),
         );
-        if let Some(value) = g.value {
-            let mut line = row().w_full().gap(10.0).items_baseline().child(
-                text(with_unit(value, g))
-                    .font(ui::fig(p, 11.5))
-                    .color(if g.passed { p.muted() } else { v.fail })
-                    .nowrap(),
-            );
-            if let Some(bar) = bar_text(g) {
-                line = line.child(ui::word(p, &bar, p.faint()));
-            }
-            item = item.child(line);
+        let reading = ui::gate_reading(g);
+        if !reading.is_empty() {
+            let ink = if g.passed { p.muted() } else { v.fail };
+            item = item.child(ui::word(p, &reading, ink));
         }
         if let Some(m) = g.message.as_ref().filter(|_| !g.passed) {
             item = item.child(
@@ -1301,7 +1320,7 @@ fn rail(p: Paint, trial: &Trial) -> El {
         );
     }
 
-    col()
+    let viewport = col()
         .key(format!("rail-{}", rec.trial_id))
         .w(RAIL_W)
         .h_full()
@@ -1333,7 +1352,8 @@ fn rail(p: Paint, trial: &Trial) -> El {
                 ))
                 .child(ui::section(p, "rail-tokens", "Tokens", None, tokens))
                 .child(ui::section(p, "rail-outcome", "Outcome", None, outcome)),
-        )
+        );
+    scrolled(p, viewport)
 }
 
 /// One label and its figure, right-aligned, with an optional swatch keyed to a chart above.
@@ -1357,26 +1377,44 @@ fn fact(p: Paint, swatch: Option<Color>, label: &str, value: &str, ink: Color) -
     )
 }
 
-/// Setup, agent and verify as one thin bar to scale, then the same three as figures.
+const PHASE_MIN: f32 = 3.0;
+const PHASE_GAP: f32 = 1.0;
+
+/// Widths to scale within `w`, less the gaps between them, with a sliver kept for every phase
+/// that happened.
+fn phase_widths(ms: [u64; 3], w: f32) -> [f32; 3] {
+    let n = ms.iter().filter(|&&ms| ms > 0).count() as f32;
+    let total = ms.iter().sum::<u64>().max(1) as f32;
+    let spare = w - (n - 1.0).max(0.0) * PHASE_GAP - n * PHASE_MIN;
+    ms.map(|ms| match ms {
+        0 => 0.0,
+        ms => PHASE_MIN + ms as f32 / total * spare,
+    })
+}
+
+/// Setup, agent and verify as one thin bar to scale, then the same three as figures. The agent's
+/// own time is the point, so it takes the strongest ink.
 fn phases(p: Paint, trial: &Trial) -> El {
     let rec = &trial.rec;
     let parts = [
         ("setup", rec.setup_ms, p.spec.border_strong),
-        ("agent", rec.agent_ms, p.muted()),
-        ("verify", rec.verify_ms, p.text()),
+        ("agent", rec.agent_ms, p.text()),
+        ("verify", rec.verify_ms, p.muted()),
     ];
     let (w, h) = (RAIL_W - 32.0, 6.0);
-    let total = trial.wall_ms().max(1) as f32;
-    let mut shape = Shape::new().rect([0.0, 0.0, w, h], p.spec.border);
+    let mut shape = Shape::new();
+    if trial.wall_ms() == 0 {
+        shape = shape.rect([0.0, 0.0, w, h], p.spec.border);
+    }
     let mut x = 0.0;
-    for (_, ms, ink) in parts {
-        if ms == 0 {
-            continue;
+    for ((_, _, ink), part) in parts
+        .iter()
+        .zip(phase_widths(parts.map(|(_, ms, _)| ms), w))
+    {
+        if part > 0.0 {
+            shape = shape.rect([x, 0.0, part, h], *ink);
+            x += part + PHASE_GAP;
         }
-        // Every phase that happened shows at least a sliver.
-        let part = (ms as f32 / total * w).max(2.0).min(w - x);
-        shape = shape.rect([x, 0.0, part, h], ink);
-        x += part;
     }
     let mut c = col().w_full().child(
         canvas(shape.view_box(w, h))
@@ -1396,14 +1434,15 @@ fn phases(p: Paint, trial: &Trial) -> El {
 }
 
 /// A tab's own scrolling page.
-fn page(trial: &Trial, tab: Tab, body: El) -> El {
-    col()
+fn page(p: Paint, trial: &Trial, tab: Tab, body: El) -> El {
+    let viewport = col()
         .key(scroll_key(trial, tab))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec::default())
-        .child(body.w_full().px(ui::PAD).py(14.0).gap(20.0))
+        .child(body.w_full().px(ui::PAD).py(14.0).gap(20.0));
+    scrolled(p, viewport)
 }
 
 fn verifier(p: Paint, trial: &Trial) -> El {
@@ -1413,17 +1452,12 @@ fn verifier(p: Paint, trial: &Trial) -> El {
     if gates.is_empty() {
         table = table.child(no_gates(p, trial));
     }
-    let cell = |copy: String, w: f32, ink: Color| {
-        row()
-            .w(w)
-            .justify_end()
-            .child(text(copy).font(ui::fig(p, 12.0)).color(ink).nowrap())
-    };
+    // Gates that only pass or fail leave no column for a reading.
+    let measured = gates.iter().any(|(_, g)| !ui::gate_reading(g).is_empty());
     for (i, (name, g)) in gates.iter().enumerate() {
         if i > 0 {
             table = table.child(ui::hrule(p));
         }
-        let reading = g.value.map(|x| with_unit(x, g)).unwrap_or_default();
         let ink = if g.passed { p.text() } else { v.fail };
         table = table.child(
             row()
@@ -1440,8 +1474,13 @@ fn verifier(p: Paint, trial: &Trial) -> El {
                         .truncate()
                         .w(210.0),
                 )
-                .child(cell(reading, 92.0, ink))
-                .child(cell(bar_text(g).unwrap_or_default(), 110.0, p.faint()))
+                .children(measured.then(|| {
+                    text(ui::gate_reading(g))
+                        .font(ui::fig(p, 12.0))
+                        .color(ink)
+                        .truncate()
+                        .w(190.0)
+                }))
                 .child(
                     text(g.message.clone().unwrap_or_default())
                         .font(ui::sans(p, 12.5, 400.0))
@@ -1469,7 +1508,7 @@ fn verifier(p: Paint, trial: &Trial) -> El {
             full(p, "v-log-well", &trial.verifier_log, p.text()),
         ));
     }
-    page(trial, Tab::Verifier, body)
+    page(p, trial, Tab::Verifier, body)
 }
 
 fn diff_tab(p: Paint, trial: &Trial) -> El {
@@ -1477,6 +1516,7 @@ fn diff_tab(p: Paint, trial: &Trial) -> El {
         return quiet_line(p, "no workspace changes", false);
     }
     page(
+        p,
         trial,
         Tab::Diff,
         col().child(ui::diff(p, "workspace-diff", &trial.diff, Some(MAX_LINES))),
@@ -1488,7 +1528,7 @@ fn logs(p: Paint, trial: &Trial) -> El {
     let verifier = trial.verifier_log.lines().count();
     // Two headings; a missing verifier log still gets a line saying so.
     let n = 2 + verifier.max(1) + trial.steps.len().max(1);
-    col()
+    let viewport = col()
         .key(scroll_key(trial, Tab::Logs))
         .w_full()
         .grow(1.0)
@@ -1505,7 +1545,8 @@ fn logs(p: Paint, trial: &Trial) -> El {
                     |_: &App, i| format!("log-{i}").into(),
                     move |s: &App, i| log_row(s, p, i),
                 ),
-        )
+        );
+    scrolled(p, viewport)
 }
 
 fn log_row(s: &App, p: Paint, i: usize) -> El {
@@ -1526,7 +1567,7 @@ fn log_row(s: &App, p: Paint, i: usize) -> El {
             .child(row().grow(1.0).min_w(0.0).child(ui::hrule(p)))
     };
     let line = || row().w_full().h(LOG_ROW).px(ui::PAD).gap(14.0).center_y();
-    let quiet = |copy: &str| line().child(text(copy.to_owned()).font(f).color(p.faint()).nowrap());
+    let quiet = |copy: &str| line().child(text(copy.to_owned()).font(f).color(p.muted()).nowrap());
     let body = trial.verifier_log.lines().count().max(1);
     if i == 0 {
         return head("Verifier log");
@@ -1564,7 +1605,7 @@ fn log_row(s: &App, p: Paint, i: usize) -> El {
         );
     let kind = step.kind();
     line()
-        .child(text(clock).font(f).color(p.faint()).nowrap().w(62.0))
+        .child(text(clock).font(f).color(p.muted()).nowrap().w(62.0))
         .child(
             text(data::kind_label(kind))
                 .font(f)
@@ -1851,17 +1892,13 @@ mod tests {
     }
 
     #[test]
-    fn a_gates_bar_is_named_by_its_verdict() {
-        let g = |passed, value, threshold| GateResult {
-            passed,
-            value: Some(value),
-            threshold: Some(threshold),
-            unit: Some("ms".into()),
-            message: None,
-        };
-        assert_eq!(bar_text(&g(true, 41.0, 250.0)).unwrap(), "max 250 ms");
-        assert_eq!(bar_text(&g(false, 0.81, 0.95)).unwrap(), "min 0.95 ms");
-        assert_eq!(bar_text(&g(true, 200.0, 200.0)).unwrap(), "bar 200 ms");
-        assert_eq!(number(1420.0), "1,420");
+    fn every_phase_that_happened_can_be_seen() {
+        let w = phase_widths([207, 387_000, 4_000], 268.0);
+        assert!(w.iter().all(|&w| w >= PHASE_MIN), "{w:?}");
+        assert!(w[1] > 250.0 && w[2] > w[0]);
+        let drawn = w.iter().sum::<f32>() + 2.0 * PHASE_GAP;
+        assert!((drawn - 268.0).abs() < 0.01, "{w:?}");
+        assert_eq!(phase_widths([0, 5, 0], 100.0), [0.0, 100.0, 0.0]);
+        assert_eq!(phase_widths([0, 0, 0], 100.0), [0.0; 3]);
     }
 }

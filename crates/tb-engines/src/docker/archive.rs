@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{Context, Result, bail, ensure};
 use bytes::{Buf, Bytes};
+use futures_util::future::join_all;
 use http_body_util::BodyExt;
 use hyper::{Method, StatusCode};
 use tokio::sync::mpsc;
@@ -128,12 +129,22 @@ pub(super) async fn copy_in(api: &Api, id: &str, src: &Path, dst: &str) -> Resul
         target.parent().context("invalid file target")?.to_owned()
     };
     let wanted = base.clone();
-    while base.parent().is_some() {
-        match api.call(Method::HEAD, &archive_url(id, &base)?, None).await {
-            Ok(_) => break,
-            Err(e) if has_status(&e, StatusCode::NOT_FOUND) => base.pop(),
-            Err(e) => return Err(e),
-        };
+    // Probed together: one at a time costs a round trip per missing level.
+    let probes = wanted
+        .ancestors()
+        .filter(|dir| dir.parent().is_some())
+        .map(|dir| async move {
+            match api.call(Method::HEAD, &archive_url(id, dir)?, None).await {
+                Ok(_) => Ok(true),
+                Err(e) if has_status(&e, StatusCode::NOT_FOUND) => Ok(false),
+                Err(e) => Err(e),
+            }
+        });
+    for exists in join_all(probes).await {
+        if exists? {
+            break;
+        }
+        base.pop();
     }
     let mut missing = Vec::new();
     let mut prefix = PathBuf::new();

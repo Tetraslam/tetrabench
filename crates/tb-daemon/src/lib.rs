@@ -50,7 +50,7 @@ impl Daemon {
             config,
             discovery,
             db,
-            engines: EngineRegistry::default(),
+            engines: EngineRegistry::for_daemon(),
             events: broadcast::channel(2048).0,
             shutdown: CancellationToken::new(),
             scheduler: scheduler::Scheduler::default(),

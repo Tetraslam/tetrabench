@@ -35,18 +35,42 @@ pub(crate) fn build(name: &str, ctx: &HarnessRunContext) -> Result<HarnessInvoca
     .with_context(|| format!("building `{name}` invocation"))
 }
 
-/// Provider and provider-native model ID. `provider` is empty for bare IDs.
+/// Provider, provider-native model ID, and the reasoning effort named by a
+/// `#variant` suffix. `provider` is empty for bare IDs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Route<'a> {
     provider: &'a str,
     model: &'a str,
+    effort: Option<&'a str>,
 }
 
 impl<'a> Route<'a> {
     fn parse(ctx: &'a HarnessRunContext) -> Result<Self> {
         let (provider, model) = split_model(&ctx.model);
+        let (model, effort) = match model.split_once('#') {
+            Some((model, effort)) => (model, Some(effort)),
+            None => (model, None),
+        };
         ensure!(!model.trim().is_empty(), "a model is required");
-        Ok(Self { provider, model })
+        ensure!(effort != Some(""), "empty `#` variant in `{}`", ctx.model);
+        Ok(Self {
+            provider,
+            model,
+            effort,
+        })
+    }
+
+    /// The effort, if any, checked against `levels`. Claude Code and Pi only
+    /// warn about a level they do not know, then run at their default.
+    fn effort_in(&self, levels: &[&str]) -> Result<Option<&'a str>> {
+        if let Some(effort) = self.effort {
+            ensure!(
+                levels.contains(&effort),
+                "unknown effort `{effort}` (expected {})",
+                levels.join(", ")
+            );
+        }
+        Ok(self.effort)
     }
 }
 

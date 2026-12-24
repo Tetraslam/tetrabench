@@ -227,10 +227,170 @@ fn run_status_reports_missing_verdicts() {
     }
 }
 
+/// Receive one run over loopback, including events split across HTTP chunks.
+async fn http_completion(events: &mut reqwest::Response) -> Result<RunSummary> {
+    let mut buffer = Vec::new();
+    let mut started = Instant::now();
+    while let Some(chunk) = events.chunk().await? {
+        buffer.extend_from_slice(&chunk);
+        while let Some(end) = buffer.iter().position(|b| *b == b'\n') {
+            let line: Vec<_> = buffer.drain(..=end).collect();
+            let Some(data) = line.strip_prefix(b"data:") else {
+                continue;
+            };
+            match serde_json::from_slice(data)? {
+                DaemonEvent::TrialStarted(_) => started = Instant::now(),
+                DaemonEvent::TrialFinished(t) => eprintln!(
+                    "{} HTTP trial.started -> trial.finished {:?}",
+                    t.task_id,
+                    started.elapsed()
+                ),
+                DaemonEvent::RunFinished(run) => return Ok(run),
+                _ => {}
+            }
+        }
+    }
+    bail!("SSE closed before run completion")
+}
+
+/// Both phases already booted. Include scheduling, artifact writes, SQLite,
+/// Parquet export and HTTP delivery of run.finished, separately from cleanup.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a Docker daemon"]
+async fn docker_warm_oracle() -> Result<()> {
+    let dir = TempDir::new()?;
+    write_task(dir.path(), "warm", "touch ok\n");
+    fs::write(
+        dir.path().join("suite/warm/task.toml"),
+        "[environment]\ndocker_image = 'ubuntu:24.04'\nworkdir = '/workspace'\n",
+    )?;
+    let state = daemon(&dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}/api/events", listener.local_addr()?);
+    let server = tokio::spawn(axum::serve(listener, crate::router(state.clone())).into_future());
+    let mut events = reqwest::Client::builder()
+        .no_proxy()
+        .build()?
+        .get(endpoint)
+        .send()
+        .await?
+        .error_for_status()?;
+    let mut timings = Vec::new();
+    for _ in 0..5 {
+        let id = new_run_id();
+        let registration = Registration::new(&state, &id, "docker")?;
+        let spec = RunSpec {
+            engine: "docker".into(),
+            ..spec(&["warm"])
+        };
+        let (job, pending) = Job::create(
+            state.clone(),
+            id.clone(),
+            spec,
+            registration.active.token.clone(),
+        )?;
+        let trial = &pending[0].trial;
+        let task = &job.tasks[&trial.task_id];
+        let agent = crate::trial::agent_request(&job.run, trial, task, None);
+        let verifier = SandboxRequest::new(
+            &id,
+            &trial.trial_id,
+            task.as_ref().clone(),
+            SandboxPhase::Verifier,
+        );
+        let docker = state.engines.docker();
+        let hits = docker.pool_counters().hits;
+        assert_eq!(
+            tokio::try_join!(docker.warm(&agent), docker.warm(&verifier))?,
+            (true, true)
+        );
+        let start = Instant::now();
+        let ((), received) = timeout(LIMIT, async {
+            tokio::join!(
+                job.drive(pending, registration),
+                http_completion(&mut events)
+            )
+        })
+        .await?;
+        let elapsed = start.elapsed();
+        assert_eq!(received?.run_id, id);
+        assert_eq!(docker.pool_counters().hits - hits, 2);
+        let trials = state.db.trials(&id, &Default::default())?;
+        let trial = &trials[0];
+        eprintln!(
+            "warm daemon run {elapsed:?}: setup {} agent {} verify {} ms",
+            trial.setup_ms, trial.agent_ms, trial.verify_ms
+        );
+        let cleanup = Instant::now();
+        docker.drain_cleanup().await?;
+        eprintln!("background drain {:?}", cleanup.elapsed());
+        let left = docker.cancel_run(&id).await?;
+        assert_eq!(left.cancelled, 0);
+        assert!(left.errors.is_empty());
+        assert_eq!(trial.status, TrialStatus::Passed, "{trial:?}");
+        timings.push(elapsed);
+    }
+    shutdown(state.clone()).await;
+    server.abort();
+    timings.sort();
+    eprintln!("warm daemon median {:?}", timings[2]);
+    assert!(timings[2] < Duration::from_millis(250));
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs a Docker daemon"]
+async fn docker_cancel_and_shutdown_are_cleanup_barriers() -> Result<()> {
+    let dir = TempDir::new()?;
+    for id in ["first", "second"] {
+        write_task(dir.path(), id, "echo started; sleep 300\n");
+        fs::write(
+            dir.path().join("suite").join(id).join("task.toml"),
+            "[environment]\ndocker_image = 'ubuntu:24.04'\nworkdir = '/workspace'\n",
+        )?;
+    }
+    let state = daemon(&dir);
+    let docker = state.engines.docker();
+    for stop in [false, true] {
+        let mut events = state.events.subscribe();
+        let id = create_run(
+            state.clone(),
+            RunSpec {
+                engine: "docker".into(),
+                ..spec(&["first", "second"])
+            },
+        )
+        .await?;
+        timeout(LIMIT, async {
+            loop {
+                if let DaemonEvent::TrialLog { line, .. } = events.recv().await.unwrap()
+                    && line.contains("started")
+                {
+                    break;
+                }
+            }
+        })
+        .await?;
+        if stop {
+            timeout(LIMIT, shutdown(state.clone())).await?;
+        } else {
+            timeout(LIMIT, cancel_run(state.clone(), &id)).await??;
+        }
+        assert_eq!(summary(&state, &id).await?.status, RunStatus::Cancelled);
+        assert_eq!(docker.pool_stats().idle, 0);
+        assert_eq!(docker.pool_stats().busy, 0);
+        assert_eq!(docker.pool_counters().reaping, 0);
+        let left = docker.cancel_run(&id).await?;
+        assert_eq!(left.cancelled, 0);
+        assert!(left.errors.is_empty());
+    }
+    Ok(())
+}
+
 /// `cargo test -p tb-daemon docker_run -- --ignored`
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs a Docker daemon"]
-async fn docker_run_leaves_no_containers() {
+async fn docker_run_leaves_no_containers() -> Result<()> {
     let dir = TempDir::new().unwrap();
     for id in ["a", "b", "c"] {
         write_task(dir.path(), id, "touch ok\n");
@@ -246,15 +406,40 @@ async fn docker_run_leaves_no_containers() {
         engine: "docker".into(),
         ..spec(&["a", "b", "c"])
     };
-    let id = create_run(state.clone(), spec).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let base = format!("http://{}/api", listener.local_addr()?);
+    let server = tokio::spawn(axum::serve(listener, crate::router(state.clone())).into_future());
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let mut events = client
+        .get(format!("{base}/events"))
+        .send()
+        .await?
+        .error_for_status()?;
+    let id = client
+        .post(format!("{base}/runs"))
+        .json(&spec)
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<tb_core::CreateRunResponse>()
+        .await?
+        .run_id;
+    assert_eq!(
+        timeout(LIMIT, http_completion(&mut events)).await??.run_id,
+        id
+    );
     let done = settled(&state, &id).await;
     let trials = state.db.trials(&id, &Default::default()).unwrap();
     assert_eq!(done.passed, 3, "{trials:#?}");
     for trial in &trials {
         eprintln!("setup {} ms, verify {} ms", trial.setup_ms, trial.verify_ms);
     }
+    shutdown(state.clone()).await;
+    server.abort();
     let left = state.engines.docker().cancel_run(&id).await.unwrap();
     assert_eq!(left.cancelled, 0);
+    assert!(left.errors.is_empty());
+    Ok(())
 }
 
 /// One slot and two trials over HTTP, so that cancelling hits a running trial and one

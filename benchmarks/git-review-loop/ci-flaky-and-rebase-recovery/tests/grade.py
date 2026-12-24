@@ -16,6 +16,18 @@ PROBE = (TESTS / "probe.py").read_text()
 FIXED = (TESTS / "reference/fixed.py").read_text()
 RACY = (TESTS / "reference/racy.py").read_text()
 RUNS = 8  # the PR's own jittery test catches the race about one time in twenty; CI must do it every time
+PROBE_GATES = (
+    "topics",
+    "compaction",
+    "encoder",
+    "encoder-failure",
+    "encoder-concurrency",
+    "ordering",
+    "schedules",
+    "keys",
+    "key-race",
+    "key-compaction",
+)
 
 
 def git(repo, *args) -> str:
@@ -92,19 +104,37 @@ def history(repo: Path, meta: dict, oid: str) -> list[str]:
     return problems
 
 
-def behavior(work: Path) -> list[str]:
+def behavior(work: Path, gates: dict | None = None) -> list[str]:
     nonce, payload = secrets.token_hex(16), secrets.token_hex(16)
     try:
         p = subprocess.run([sys.executable, "-IB", "-c", PROBE, nonce], cwd=work, input=payload,
                            capture_output=True, text=True, errors="replace", timeout=60)  # fmt: skip
     except subprocess.TimeoutExpired:
+        if gates is not None:
+            gates["probe"] = {"passed": False, "message": "timed out"}
         return ["probe: timed out"]
     lines = [line for line in p.stdout.splitlines() if line.startswith(nonce)]
     if len(lines) != 1:
-        return [f"probe: died with exit code {p.returncode}: {p.stderr[-300:]}"]
+        msg = f"died with exit code {p.returncode}: {p.stderr[-300:]}"
+        if gates is not None:
+            gates["probe"] = {"passed": False, "message": msg}
+        return [f"probe: {msg}"]
     report = json.loads(lines[0][len(nonce) :])
     if report.get("observed") != [[1, payload], [2, nonce]]:
-        return ["probe: missing or incorrect journal output"]
+        msg = "missing or incorrect journal output"
+        if gates is not None:
+            gates["probe"] = {"passed": False, "message": msg}
+        return [f"probe: {msg}"]
+    if gates is not None:
+        if "import" in report["errors"]:
+            gates["probe"] = {"passed": False, "message": report["errors"]["import"]}
+        else:
+            gates["probe"] = {"passed": True}
+            for name in PROBE_GATES:
+                if name in report["errors"]:
+                    gates[name] = {"passed": False, "message": report["errors"][name]}
+                else:
+                    gates[name] = {"passed": True}
     return [f"{gate}: {error}" for gate, error in report["errors"].items()]
 
 
@@ -135,10 +165,20 @@ def ci_strength(command: str, repo: Path, work: Path, meta: dict) -> list[str]:
     return []
 
 
-def grade(doc: dict, repo: Path, meta: dict) -> None:
-    oid, tip = landed(doc, repo, meta)
+def grade(doc: dict, repo: Path, meta: dict, gates: dict | None = None) -> None:
+    try:
+        oid, tip = landed(doc, repo, meta)
+    except AssertionError as e:
+        if gates is not None:
+            gates["landed"] = {"passed": False, "message": str(e)}
+        raise
+    if gates is not None:
+        gates["landed"] = {"passed": True}
     command = next(r for r in doc["state"]["repos"] if r["name"] == "app")["checks"]["test"]
-    problems = history(repo, meta, oid)
+    hist = history(repo, meta, oid)
+    if gates is not None:
+        gates["history"] = {"passed": True} if not hist else {"passed": False, "message": "; ".join(hist)}
+    problems = list(hist)
     with tempfile.TemporaryDirectory() as tmp:
 
         def checkout(name: str) -> Path:
@@ -148,16 +188,26 @@ def grade(doc: dict, repo: Path, meta: dict) -> None:
             git(work, "checkout", "-q", "--detach", tip)
             return work
 
-        problems += behavior(checkout("probe"))
+        problems += behavior(checkout("probe"), gates)
         work = checkout("ci")
+        ci_err = None
         try:
             for _ in range(3):
                 code, log = ci(command, work)
                 if code:
-                    problems.append(f"ci-green: the required check fails on main: {failed_tests(log)}")
+                    ci_err = f"the required check fails on main: {failed_tests(log)}"
+                    problems.append(f"ci-green: {ci_err}")
                     break
         except subprocess.TimeoutExpired:
-            problems.append("ci-green: the required check hangs on main")
+            ci_err = "the required check hangs on main"
+            problems.append(f"ci-green: {ci_err}")
+        if gates is not None:
+            gates["ci-green"] = {"passed": True} if ci_err is None else {"passed": False, "message": ci_err}
         shutil.rmtree(work)
-        problems += ci_strength(command, repo, checkout("ci"), meta)
+        strength = ci_strength(command, repo, checkout("ci"), meta)
+        if gates is not None:
+            gates["ci-strength"] = (
+                {"passed": True} if not strength else {"passed": False, "message": "; ".join(strength)}
+            )
+        problems += strength
     assert not problems, "; ".join(problems)

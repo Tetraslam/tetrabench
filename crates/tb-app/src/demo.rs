@@ -11,7 +11,8 @@ use tb_core::{
 };
 
 use crate::data::{
-    Dataset, EngineRow, Engines, Layer, MineSession, Run, Sandbox, Slot, TaskInfo, Trial,
+    Dataset, EngineRow, Engines, History, Layer, MineSession, Reading, Run, Sandbox, Slot,
+    TaskInfo, Trial,
 };
 
 /// 2026-12-25 09:41:00 UTC.
@@ -22,6 +23,7 @@ struct Gate {
     name: &'static str,
     /// `(pass reading, fail reading, threshold, unit)`; `None` for a yes/no gate.
     metric: Option<(f64, f64, f64, &'static str)>,
+    /// What it reports when it fails. Empty for a gate the task's wrong fix never trips.
     fail: &'static str,
 }
 
@@ -44,6 +46,10 @@ struct Def {
     test: &'static str,
     gates: &'static [Gate],
     mutants: u32,
+}
+
+const fn ok(name: &'static str) -> Gate {
+    yes(name, "")
 }
 
 const fn yes(name: &'static str, fail: &'static str) -> Gate {
@@ -70,552 +76,617 @@ const fn bar(
 }
 
 const ALL: &[&str] = &["local-ns", "docker", "modal"];
+/// Local-ns runs as a single uid, so it cannot keep an agent away from the forge's signing key.
 const DOCKER: &[&str] = &["docker", "modal"];
-const GPU: &[&str] = &["modal", "ssh"];
 
 const DEFS: &[Def] = &[
     Def {
         id: "multinode-checkpoint-resume",
         suite: "systems-hard",
-        desc: "Resume a 4-node training job from a torn checkpoint without replaying or skipping a step.",
-        tags: &["distributed", "checkpoint", "python"],
-        engines: DOCKER,
-        difficulty: "hard",
-        timeout: 1800,
-        instruction: "A four-node training job dies mid-checkpoint about one run in five. After a restart, some ranks resume from step 4000 and others from 4200, and the loss curve forks.\n\nMake resume atomic across ranks: every rank must restart from the same step, and no optimizer step may be applied twice or skipped. Do not change the checkpoint file format.",
-        file: "trainer/checkpoint.py",
-        probe: "pytest tests/test_resume.py -x -q",
-        probe_out: "F\n    def test_resume_after_torn_write():\n>       assert len(set(resumed_steps)) == 1\nE       AssertionError: assert 2 == 1\nE        +  where 2 = len({4000, 4200})\n1 failed in 6.41s",
-        insight: "Each rank writes its shard and then its own `LATEST` pointer. A crash between ranks leaves pointers that disagree. The pointer has to be one file, written by rank 0 only after every shard has fsynced, and replaced by rename so readers see the old step or the new one.",
-        wrong: "The ranks disagree because the write is slow. If every rank retries reading `LATEST` until they agree, resume should converge.",
-        fix: "@@ -41,9 +41,14 @@ def save(self, step, state):\n     path = self.dir / f\"step-{step}\" / f\"rank-{self.rank}.pt\"\n     _atomic_write(path, state)\n-    (self.dir / f\"LATEST.{self.rank}\").write_text(str(step))\n+    self.barrier.wait()  # every shard is durable before the pointer moves\n+    if self.rank == 0:\n+        tmp = self.dir / \"LATEST.tmp\"\n+        tmp.write_text(str(step))\n+        os.fsync(_fd(tmp))\n+        os.replace(tmp, self.dir / \"LATEST\")\n+        os.fsync(_fd(self.dir))",
-        bad_fix: "@@ -58,6 +58,10 @@ def latest(self):\n-    return int((self.dir / f\"LATEST.{self.rank}\").read_text())\n+    for _ in range(50):\n+        steps = {int(p.read_text()) for p in self.dir.glob(\"LATEST.*\")}\n+        if len(steps) == 1:\n+            return steps.pop()\n+        time.sleep(0.1)\n+    return min(steps)",
-        test: "pytest tests/ -q",
-        gates: &[
-            yes("ranks_agree_on_step", "ranks resumed from {4000, 4200}"),
-            yes("no_step_replayed", "step 4000 applied twice on rank 2"),
-            bar(
-                "crash_injection_pass",
-                200.0,
-                163.0,
-                200.0,
-                "of 200",
-                "37 of 200 injected crashes diverged",
-            ),
+        desc: "Publish rank-consistent checkpoints and resume deterministic rollouts after preemption.",
+        tags: &[
+            "python",
+            "distributed-systems",
+            "checkpointing",
+            "reinforcement-learning",
+            "fault-tolerance",
         ],
-        mutants: 4,
+        engines: ALL,
+        difficulty: "hard",
+        timeout: 1200,
+        instruction: "Implement `checkpoint.py` for a preemptible RL training job. The scheduler starts one process per rank on different hosts, and all they share is ROOT, a directory with `flock` and atomic rename. Each process handles one `begin`, `save` or `resume` request, as JSON on stdin.\n\nReplace `ROOT/latest.json` exactly once per epoch, and only after every rank has voted. A superseded attempt must never publish, and `resume` must continue each rank's rollout from the last committed snapshot. Any process can die at any point.",
+        file: "checkpoint.py",
+        probe: "python3 smoke.py 2>&1 | tail -5",
+        probe_out: "  File \"/workspace/checkpoint.py\", line 16, in main\n    raise NotImplementedError(request[\"op\"])\nNotImplementedError: begin\nsubprocess.CalledProcessError: Command '['/usr/bin/python3', 'checkpoint.py', '/tmp/tmpedc44p1k']' returned non-zero exit status 1.",
+        insight: "The rename of `latest.json` is the commit point, so the vote count, the fence and the rename belong under one lock. Each waiter takes the `flock`, checks that its attempt is still current, records its vote, and publishes only if all ranks have voted. It drops the lock between polls, so a new `begin` can supersede it while a peer is missing.",
+        wrong: "A rank that dies before voting would hold the barrier shut. Publishing once `world - 1` ranks have voted keeps the job moving, and the last shard is usually on disk by then.",
+        fix: "@@ -10,4 +10,13 @@ def main(root, request):\n     if request[\"op\"] == \"resume\":\n-        reply(None)  # TODO: load the committed snapshot and continue the rollout\n-    else:\n-        raise NotImplementedError(request[\"op\"])\n+        return reply(resume(root, request[\"rank\"], request[\"count\"]))\n+    while request[\"op\"] == \"save\":\n+        with locked(root):\n+            if read(latest) == attempt:\n+                return reply({\"status\": \"committed\"})\n+            if read(active) != attempt:\n+                return reply({\"status\": \"stale\"})\n+            votes[rank].touch()\n+            if all(v.exists() for v in votes):\n+                atomic(latest, attempt)  # the commit point\n+                return reply({\"status\": \"committed\"})\n+        time.sleep(0.01)",
+        bad_fix: "@@ -10,4 +10,11 @@ def main(root, request):\n     if request[\"op\"] == \"resume\":\n-        reply(None)  # TODO: load the committed snapshot and continue the rollout\n-    else:\n-        raise NotImplementedError(request[\"op\"])\n+        return reply(resume(root, request[\"rank\"], request[\"count\"]))\n+    while request[\"op\"] == \"save\":\n+        with locked(root):\n+            if read(active) != attempt:\n+                return reply({\"status\": \"stale\"})\n+            votes[rank].touch()\n+            if sum(v.exists() for v in votes) >= world - 1:\n+                atomic(latest, attempt)\n+                return reply({\"status\": \"committed\"})\n+        time.sleep(0.01)",
+        test: "python3 smoke.py && python3 check_ranks.py",
+        gates: &[
+            ok("multinode"),
+            ok("epochs"),
+            yes("barrier", "epoch 6 published with 3 of 4 votes"),
+            ok("replay"),
+            ok("rollback"),
+            ok("publication"),
+            ok("fencing"),
+        ],
+        mutants: 7,
     },
     Def {
         id: "wal-mvcc-crash-recovery",
         suite: "systems-hard",
-        desc: "Recover an MVCC store from a write-ahead log torn at any byte.",
-        tags: &["storage", "wal", "rust"],
+        desc: "Recover a framed transaction log while preserving snapshot isolation across compaction.",
+        tags: &[
+            "systems",
+            "python",
+            "storage",
+            "wal",
+            "mvcc",
+            "concurrency",
+            "crash-recovery",
+        ],
         engines: ALL,
         difficulty: "hard",
-        timeout: 1500,
-        instruction: "`kv` is an MVCC key-value store with a write-ahead log. After a crash at an arbitrary byte offset, recovery sometimes surfaces a transaction that never committed.\n\nFix recovery so that only committed transactions are visible, at any truncation point. The fuzzer in `tests/torn.rs` truncates the log at every offset.",
-        file: "src/wal/recover.rs",
-        probe: "cargo test --test torn -- --nocapture 2>&1 | tail -12",
-        probe_out: "truncate at 8191: txn 17 visible but has no COMMIT record\nthread 'torn_at_every_offset' panicked at tests/torn.rs:88:9:\nassertion `left == right` failed: uncommitted write leaked\n  left: Some(\"v17\")\n right: None\ntest torn_at_every_offset ... FAILED",
-        insight: "Recovery applies each record as it reads it. A transaction's writes land in the memtable before its COMMIT is seen, so a log torn between the two leaves them visible. Buffer per transaction and apply only on a COMMIT whose checksum covers the whole batch.",
-        wrong: "The torn record is the problem. Stopping replay at the first record with a bad CRC should discard the partial transaction.",
-        fix: "@@ -72,11 +72,17 @@ pub fn replay(log: &mut LogReader, mem: &mut Memtable) -> Result<Lsn> {\n+    let mut pending: HashMap<TxnId, Vec<Write>> = HashMap::new();\n     while let Some(rec) = log.next_valid()? {\n         match rec.body {\n-            Body::Write(w) => mem.apply(rec.txn, w),\n-            Body::Commit => mem.commit(rec.txn, rec.lsn),\n+            Body::Write(w) => pending.entry(rec.txn).or_default().push(w),\n+            Body::Commit { batch_crc } => {\n+                let writes = pending.remove(&rec.txn).unwrap_or_default();\n+                if crc_of(&writes) == batch_crc {\n+                    mem.apply_committed(rec.txn, rec.lsn, writes);\n+                }\n+            }\n         }\n     }",
-        bad_fix: "@@ -31,7 +31,9 @@ impl LogReader {\n     pub fn next_valid(&mut self) -> Result<Option<Record>> {\n         let rec = self.read_frame()?;\n-        Ok(rec)\n+        match rec {\n+            Some(r) if r.crc_ok() => Ok(Some(r)),\n+            _ => Ok(None), // stop at the first torn frame\n+        }\n     }",
-        test: "cargo test --release",
+        timeout: 1200,
+        instruction: "Implement `store.py`, a snapshot-isolated key/value store over a write-ahead log. A transaction reads from its snapshot, commits its write set atomically, and raises `Conflict` if a key it wrote was committed since. `checkpoint()` compacts the log while readers and writers keep going.\n\nOn open, load the snapshot, replay the WAL, and truncate and fsync at the first incomplete frame or bad CRC. Acknowledged writes must be durable, so every commit has to fsync before it is published. Call `hook` after each I/O step, in the order given.",
+        file: "store.py",
+        probe: "python3 smoke.py 2>&1 | tail -4",
+        probe_out: "    reader = db.begin()\n  File \"/workspace/store.py\", line 10, in begin\n    raise NotImplementedError\nNotImplementedError",
+        insight: "Publication has to come after the fsync, under the same lock that assigns the sequence. Append length, payload and CRC, fsync the log, and only then add the versions to the in-memory history. Keep every version with its sequence so an old reader survives a checkpoint, and copy the WAL suffix under the lock when the compacted log is installed.",
+        wrong: "An fsync per commit is the slow part. `flush()` already hands the bytes to the kernel, and they survive a killed process from there, so syncing in `checkpoint()` should be enough.",
+        fix: "@@ -9,2 +9,13 @@ def begin(self):\n     def begin(self):\n-        raise NotImplementedError\n+        with self.lock:\n+            return Transaction(self, self.seq)\n+\n+    def append(self, seq, changes):\n+        with self.wal.open(\"ab\") as log:\n+            for name, part in zip((\"length\", \"payload\", \"crc\"), encode(seq, changes)):\n+                log.write(part)\n+                log.flush()\n+                self.event(\"wal.\" + name)\n+            os.fsync(log.fileno())\n+            self.event(\"wal.sync\")\n+        self.publish(seq, changes)  # durable first, visible second",
+        bad_fix: "@@ -9,2 +9,12 @@ def begin(self):\n     def begin(self):\n-        raise NotImplementedError\n+        with self.lock:\n+            return Transaction(self, self.seq)\n+\n+    def append(self, seq, changes):\n+        with self.wal.open(\"ab\") as log:\n+            for name, part in zip((\"length\", \"payload\", \"crc\"), encode(seq, changes)):\n+                log.write(part)\n+                log.flush()  # checkpoint() does the fsync\n+                self.event(\"wal.\" + name)\n+            self.event(\"wal.sync\")\n+        self.publish(seq, changes)",
+        test: "python3 smoke.py && python3 check_crashes.py",
         gates: &[
-            yes(
-                "no_uncommitted_visible",
-                "txn 17 visible after truncate at 8191",
-            ),
-            yes("committed_survive", "txn 9 lost after truncate at 12288"),
-            bar(
-                "recovery_time",
-                41.0,
-                44.0,
-                250.0,
-                "ms",
-                "recovery took 310 ms",
-            ),
+            ok("snapshots"),
+            ok("repair"),
+            ok("checkpoint"),
+            ok("concurrent"),
+            yes("crashes", "commit 2 reached wal.sync without an fsync"),
         ],
         mutants: 5,
     },
     Def {
         id: "authority-fencing-v2",
         suite: "systems-hard",
-        desc: "Stop a deposed leader from writing after its lease expires under clock skew.",
-        tags: &["leases", "fencing", "go"],
-        engines: DOCKER,
+        desc: "Fence delayed publishers with durable SQLite leases and replayable commits.",
+        tags: &["python", "sqlite", "concurrency", "leases", "fencing"],
+        engines: ALL,
         difficulty: "hard",
-        timeout: 1500,
-        instruction: "Two workers can both believe they hold the scheduler lease when one of them pauses for longer than the TTL. The store then accepts writes from both.\n\nAdd fencing so the store rejects any write from a holder whose lease has been superseded. A paused process must not be able to write after it wakes.",
-        file: "lease/store.go",
-        probe: "go test ./lease/ -run TestPausedLeader -count=20",
-        probe_out: "--- FAIL: TestPausedLeader (1.21s)\n    store_test.go:142: stale write accepted: holder=a token=7 current=8\nFAIL\tbench/lease\t3.902s",
-        insight: "The lease check is on the client. A paused holder checks, sleeps, then writes. Only the store can reject it: every grant bumps a monotonic token, every write carries the token, and the store compares under the same lock that applies the write.",
-        wrong: "The holder should re-check its lease right before each write. Shrinking the window to a few microseconds makes the race unobservable.",
-        fix: "@@ -88,8 +88,13 @@ func (s *Store) Put(ctx context.Context, w Write) error {\n     s.mu.Lock()\n     defer s.mu.Unlock()\n+    if w.Token < s.fence {\n+        return fmt.Errorf(\"%w: token %d < %d\", ErrFenced, w.Token, s.fence)\n+    }\n+    s.fence = w.Token\n     s.data[w.Key] = w.Value\n     return nil\n }",
-        bad_fix: "@@ -51,6 +51,9 @@ func (h *Holder) Write(ctx context.Context, k, v string) error {\n+    if time.Now().After(h.expiry) {\n+        return ErrLeaseExpired\n+    }\n     return h.store.Put(ctx, Write{Key: k, Value: v})\n }",
-        test: "go test ./... -race -count=5",
+        timeout: 1200,
+        instruction: "A worker can pause for longer than its lease, and its replacement can even have the same name. Implement `apply()` in `authority.py` so that only the current grant can publish, and a worker that lost a commit acknowledgement can safely retry.\n\nKeep all state in the SQLite file at `path`. Each call must be atomic across processes. A key's clock never goes backwards, a grant is live only while `t < deadline`, and retrying a committed token returns `True` only if owner and value both match.",
+        file: "authority.py",
+        probe: "python3 smoke.py 2>&1 | tail -4",
+        probe_out: "    assert apply(path, \"feed\", \"acquire\", 10, \"a\", ttl=5) == 1\n  File \"/workspace/authority.py\", line 5, in apply\n    raise NotImplementedError(op)\nNotImplementedError: acquire",
+        insight: "The owner's name proves nothing, because a replacement can share it. Only the token identifies a grant. Do everything in one `BEGIN IMMEDIATE` transaction: advance the clock to `max(clock, now)`, compare owner and token against the live grant, and look up a commit receipt first so a retry never touches the clock.",
+        wrong: "Only the live owner may publish, so checking that the lease is live and that `owner` matches the holder is enough. The token is there for the caller's bookkeeping.",
+        fix: "@@ -4,1 +4,9 @@ def apply(path, key, op, now, owner=\"\", token=0, ttl=0, value=\"\"):\n-    raise NotImplementedError(op)\n+    with closing(sqlite3.connect(path, isolation_level=None)) as db, db:\n+        db.execute(\"BEGIN IMMEDIATE\")\n+        if op == \"commit\" and (receipt := committed(db, key, token)):\n+            return receipt == (owner, value)  # a retry: no clock, no effect\n+        clock, epoch, holder, deadline = grant(db, key)\n+        now = max(now, clock)\n+        live = now < deadline\n+        if op != \"acquire\":\n+            result = live and owner == holder and token == epoch",
+        bad_fix: "@@ -4,1 +4,7 @@ def apply(path, key, op, now, owner=\"\", token=0, ttl=0, value=\"\"):\n-    raise NotImplementedError(op)\n+    with closing(sqlite3.connect(path, isolation_level=None)) as db, db:\n+        db.execute(\"BEGIN IMMEDIATE\")\n+        clock, epoch, holder, deadline = grant(db, key)\n+        now = max(now, clock)\n+        live = now < deadline\n+        if op != \"acquire\":\n+            result = live and owner == holder",
+        test: "python3 smoke.py && python3 check_takeover.py",
         gates: &[
+            ok("expiry"),
+            ok("skew"),
             yes(
-                "stale_write_rejected",
-                "stale write accepted: token=7 current=8",
+                "takeover",
+                "commit with token 1 accepted while token 2 is live",
             ),
-            yes("tokens_monotonic", "token went 9 -> 8 after failover"),
-            yes("race_detector_clean", "DATA RACE in lease.(*Store).Put"),
+            yes("replay", "retry of token 1 by owner 'z' returned True"),
+            ok("contention"),
         ],
-        mutants: 4,
+        mutants: 5,
     },
     Def {
         id: "work-stealing-dag-scheduler",
         suite: "systems-hard",
-        desc: "Fix a lost wake-up in a work-stealing DAG scheduler without giving back throughput.",
-        tags: &["concurrency", "scheduler", "rust"],
+        desc: "Implement a crash-recoverable work-stealing scheduler with DAG dependencies and fenced attempts.",
+        tags: &[
+            "python",
+            "concurrency",
+            "scheduling",
+            "dag",
+            "persistence",
+            "work-stealing",
+        ],
         engines: ALL,
-        difficulty: "brutal",
-        timeout: 2400,
-        instruction: "The DAG scheduler hangs roughly once in 400 runs with all workers parked and one task still queued.\n\nFind and fix the lost wake-up. Throughput on `benches/dag.rs` must stay within 5% of the baseline, and the loom model in `tests/loom.rs` must pass.",
-        file: "src/sched/worker.rs",
-        probe: "LOOM_MAX_PREEMPTIONS=3 cargo test --test loom --release 2>&1 | tail -8",
-        probe_out: "thread 'park_after_steal_miss' panicked:\ndeadlock: all 3 threads parked with 1 task in injector\n  iteration 48213\ntest park_after_steal_miss ... FAILED",
-        insight: "A worker checks the injector, finds it empty, and parks. A push that lands between the check and the park notifies nobody, because the sleeper count is incremented after the check. Announce the intent to sleep first, re-check the queues, then park.",
-        wrong: "Parking is the risk. A park timeout of a millisecond bounds the hang, and the worker will find the task on its next pass.",
-        fix: "@@ -117,10 +117,15 @@ fn park(&self, idx: usize) {\n-    if self.injector.is_empty() && self.steal_any(idx).is_none() {\n-        self.sleepers.fetch_add(1, SeqCst);\n-        self.parker[idx].park();\n-        self.sleepers.fetch_sub(1, SeqCst);\n+    self.sleepers.fetch_add(1, SeqCst); // announce before the final look\n+    if !self.injector.is_empty() || self.has_stealable(idx) {\n+        self.sleepers.fetch_sub(1, SeqCst);\n+        return;\n     }\n+    self.parker[idx].park();\n+    self.sleepers.fetch_sub(1, SeqCst);",
-        bad_fix: "@@ -119,7 +119,7 @@ fn park(&self, idx: usize) {\n         self.sleepers.fetch_add(1, SeqCst);\n-        self.parker[idx].park();\n+        self.parker[idx].park_timeout(Duration::from_millis(1));\n         self.sleepers.fetch_sub(1, SeqCst);",
-        test: "cargo test --release && cargo bench --bench dag -- --quick",
+        difficulty: "hard",
+        timeout: 1200,
+        instruction: "Implement `scheduler.py`, a dispatcher for a build graph. Long-lived processes share one store directory, read JSON requests on stdin and answer one line each. Every request must be atomic across processes, and a reply means the transition survives process death.\n\nWorkers claim the newest fitting job from their own deque, then steal the oldest fitting job from the next worker in cyclic order. Slots and memory are global limits. Failed attempts retry up to their limit, late finishes are fenced by attempt number, and replaying a key returns its original reply.",
+        file: "scheduler.py",
+        probe: "python3 smoke.py 2>&1 | tail -2",
+        probe_out: "AssertionError: CompletedProcess(args=['/usr/bin/python3', 'scheduler.py', '/tmp/tmptw0fhhth'], returncode=0, stdout='{\"error\": \"unimplemented\"}\\n{\"error\": \"unimplemented\"}\\n{\"error\": \"unimplemented\"}\\n', stderr='')",
+        insight: "A transition and its reply have to commit together. Put the graph and a `history` table in one SQLite file, take `BEGIN IMMEDIATE` for each request, and write the new state and the keyed reply in the same transaction. Give each ready job a rising queue position: the owner takes the maximum and a thief takes the minimum.",
+        wrong: "The newest job is the one most likely to be warm, so every worker should take the newest fitting job, whichever deque it comes from. One ordering also keeps the claim query simple.",
+        fix: "@@ -7,1 +7,13 @@ def dispatch(store, request):\n-    return {\"error\": \"unimplemented\"}\n+    with store:\n+        store.execute(\"BEGIN IMMEDIATE\")\n+        if (old := replay(store, request)) is not None:\n+            return old.reply\n+        state = load(store)\n+        for offset in range(state[\"workers\"]):\n+            home = (request[\"worker\"] + offset) % state[\"workers\"]\n+            pick = max if offset == 0 else min  # own tail, victim's head\n+            if job := pick(fitting(state, home), key=position, default=None):\n+                break\n+        reply = start(job, request) if job else None\n+        save(store, state, request, reply)\n+        return reply",
+        bad_fix: "@@ -7,1 +7,10 @@ def dispatch(store, request):\n-    return {\"error\": \"unimplemented\"}\n+    with store:\n+        store.execute(\"BEGIN IMMEDIATE\")\n+        state = load(store)\n+        for offset in range(state[\"workers\"]):\n+            home = (request[\"worker\"] + offset) % state[\"workers\"]\n+            if job := max(fitting(state, home), key=position, default=None):\n+                break\n+        reply = start(job, request) if job else None\n+        save(store, state, request, reply)\n+        return reply",
+        test: "python3 smoke.py && python3 check_claims.py",
         gates: &[
-            yes("loom_model_passes", "deadlock at iteration 48213"),
-            bar(
-                "throughput_vs_baseline",
-                0.99,
-                0.81,
-                0.95,
-                "x",
-                "throughput fell to 0.81x of baseline",
+            ok("topology"),
+            yes("stealing", "worker 2 stole 'new', expected 'old'"),
+            ok("retry"),
+            ok("recovery"),
+            yes("replay", "replayed claim 'a' started a second job"),
+            ok("interrupted"),
+            ok("races"),
+            ok("cancellation"),
+            ok("fanout"),
+        ],
+        mutants: 4,
+    },
+    Def {
+        id: "fts-keystroke-budget",
+        suite: "perf-extreme",
+        desc: "Take mail search from 80 ms to under 3 ms per keystroke while another process writes.",
+        tags: &[
+            "perf-extreme",
+            "python",
+            "sqlite",
+            "fts5",
+            "latency",
+            "incremental-aggregates",
+        ],
+        engines: ALL,
+        difficulty: "hard",
+        timeout: 1200,
+        instruction: "`mailbox.py` searches a local mail store on every keypress. With 100,000 messages each keystroke takes about 80 ms. Get `keystroke` p99 under 3 ms, and the median at least 25x faster than the original, without changing any answer.\n\nOne process types while another writes to the same file, and the next keystroke must reflect every finished write. Upgrade existing databases in place within 12 s. Standard library only, and SQLite includes FTS5.",
+        file: "mailbox.py",
+        probe: "python3 bench.py",
+        probe_out: "generate 3.41 s\nopen     0.00 s\nkeystroke p50 79.62 ms, max 214.80 ms",
+        insight: "`LIKE '% term%'` scans every message, and the sidebar recounts every mailbox. An FTS5 index with prefix lists for 1 to 5 characters answers any short prefix from one posting list, and triggers keep thread and mailbox counts current. Rowids follow arrival, so newest-first needs no sort.",
+        wrong: "The scan is the whole cost. A plain FTS5 table with `term*` queries removes it, and FTS5 can already match prefixes from the main index.",
+        fix: "@@ -18,3 +18,10 @@ SCHEMA\n CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);\n CREATE INDEX IF NOT EXISTS messages_mailbox ON messages(mailbox);\n+CREATE TABLE threads(id INTEGER PRIMARY KEY, total INTEGER, unread INTEGER);\n+CREATE VIRTUAL TABLE search USING fts5(folder, words, content='',\n+    detail=column, tokenize='ascii', prefix='1 2 3 4 5');\n+CREATE TRIGGER message_marked AFTER UPDATE OF unread ON messages BEGIN\n+    UPDATE threads SET unread = unread + new.unread - old.unread\n+        WHERE id = new.thread_id;\n+END;\n \"\"\"",
+        bad_fix: "@@ -18,3 +18,6 @@ SCHEMA\n CREATE INDEX IF NOT EXISTS messages_thread ON messages(thread_id);\n CREATE INDEX IF NOT EXISTS messages_mailbox ON messages(mailbox);\n+CREATE TABLE threads(id INTEGER PRIMARY KEY, total INTEGER, unread INTEGER);\n+CREATE VIRTUAL TABLE search USING fts5(folder, words, content='',\n+    detail=column, tokenize='ascii');\n \"\"\"",
+        test: "python3 bench.py && python3 compare_answers.py",
+        gates: &[
+            yes(
+                "exact",
+                "wrong answer for keystroke('kernel pa', 'lists/kernel')",
             ),
+            ok("durable"),
             bar(
-                "idle_cpu",
-                0.4,
-                11.8,
-                2.0,
-                "%",
-                "idle workers burn 11.8% CPU",
+                "keystroke_p99_ms",
+                1.42,
+                11.7,
+                3.0,
+                "ms",
+                "p99 11.7 ms on one-letter prefixes",
             ),
+            bar("max_round_read_s", 0.19, 0.19, 1.5, "s", ""),
+            bar("speedup", 141.0, 141.0, 25.0, "x", ""),
+            bar("write_p95_ms", 3.8, 3.8, 50.0, "ms", ""),
+            bar("upgrade_s", 4.6, 4.6, 12.0, "s", ""),
+            bar("reopen_ms", 2.1, 2.1, 1000.0, "ms", ""),
         ],
         mutants: 6,
     },
     Def {
-        id: "simd-json-tokenizer",
-        suite: "perf-chase",
-        desc: "Make a JSON tokenizer 3x faster with no change in output.",
-        tags: &["perf", "simd", "rust"],
+        id: "zero-copy-log-compactor",
+        suite: "perf-extreme",
+        desc: "Rewrite a naive metrics.jsonl compactor to stream 500k rows 15x faster in under 48 MiB.",
+        tags: &[
+            "perf-extreme",
+            "perf",
+            "c",
+            "python",
+            "parsing",
+            "streaming",
+            "memory",
+        ],
         engines: ALL,
-        difficulty: "medium",
+        difficulty: "hard",
         timeout: 1200,
-        instruction: "`tokenize` in `src/lex.rs` handles 410 MB/s on the twitter corpus. Get it to at least 1.2 GB/s without changing a single output token. The differential fuzzer must stay green.",
-        file: "src/lex.rs",
-        probe: "cargo bench --bench lex -- twitter --quick 2>&1 | grep thrpt",
-        probe_out: "                        thrpt:  [406.12 MiB/s 410.87 MiB/s 414.02 MiB/s]",
-        insight: "The scalar loop branches on every byte. Classify 32 bytes at a time into structural and quote masks with two shuffles, clear escaped quotes with the carry-less prefix trick, and only then walk set bits.",
-        wrong: "The inner match is the cost. A 256-entry lookup table for the byte class should remove most of the branching.",
-        fix: "@@ -24,12 +24,19 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Token>) {\n-    for (i, &b) in src.iter().enumerate() {\n-        match b {\n-            b'{' | b'}' | b'[' | b']' | b':' | b',' => out.push(Token::punct(i, b)),\n-            b'\"' => in_string = !in_string && !escaped(src, i),\n-            _ => {}\n-        }\n+    for (base, chunk) in src.chunks_exact(32).enumerate() {\n+        let v = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast()) };\n+        let quotes = unescaped_quotes(v, &mut carry);\n+        let inside = prefix_xor(quotes) ^ in_string;\n+        let mut bits = structurals(v) & !inside;\n+        while bits != 0 {\n+            let i = base * 32 + bits.trailing_zeros() as usize;\n+            out.push(Token::punct(i, src[i]));\n+            bits &= bits - 1;\n+        }\n+        in_string = (inside as i32 >> 31) as u32;\n     }",
-        bad_fix: "@@ -24,8 +24,8 @@ pub fn tokenize(src: &[u8], out: &mut Vec<Token>) {\n     for (i, &b) in src.iter().enumerate() {\n-        match b {\n-            b'{' | b'}' | b'[' | b']' | b':' | b',' => out.push(Token::punct(i, b)),\n+        match CLASS[b as usize] {\n+            Class::Punct => out.push(Token::punct(i, b)),",
-        test: "cargo test --release && cargo bench --bench lex -- --quick",
+        instruction: "`/workspace/compact` turns a training run's `metrics.jsonl` into a small JSON summary for charts. It is correct, but on a 500,000-row log it takes a few seconds and over 400 MiB. Make it at least 15x faster, with peak memory below 48 MiB.\n\nThe result must match the original on every input: torn rows, restarts, repeated and out-of-order steps, `NaN` and infinities. `gcc`, `make` and `python3` are available, and `build.sh` runs once before testing.",
+        file: "compact",
+        probe: "/usr/bin/time -f '%e s  %M KiB' ./compact run.jsonl out.json",
+        probe_out: "3.62 s  431804 KiB",
+        insight: "Both costs come from building a Python object for every row. Parse in C, in place, over a 256 KiB chunk, and keep only sorted step and value columns per metric. Hold a row's fields back until its closing brace, so a torn row changes nothing, and print with `%.17g` so every double survives.",
+        wrong: "`readlines()` holds the whole log and `load` keeps every row. Streaming one line at a time through `json.loads` removes both, and the memory traffic was most of the time.",
+        fix: "@@ -86,4 +86,6 @@ def main():\n     source, target = sys.argv[1:3]\n     limit = int(sys.argv[3]) if len(sys.argv) > 3 else 1000\n-    rows, torn = load(source)\n-    series, restarts = ingest(rows)\n+    # compact.c, built by build.sh: 256 KiB chunks, parsed in place\n+    lib = ctypes.CDLL(str(Path(__file__).with_name(\"libcompact.so\")))\n+    if lib.compact(source.encode(), target.encode(), limit):\n+        sys.exit(f\"compact: cannot summarize {source}\")",
+        bad_fix: "@@ -86,4 +86,4 @@ def main():\n     source, target = sys.argv[1:3]\n     limit = int(sys.argv[3]) if len(sys.argv) > 3 else 1000\n-    rows, torn = load(source)\n-    series, restarts = ingest(rows)\n+    with open(source, encoding=\"utf-8\", newline=\"\\n\") as handle:\n+        rows, torn, series, restarts = ingest(handle)  # one line at a time",
+        test: "sh build.sh && python3 compare.py run.jsonl",
         gates: &[
-            bar(
-                "throughput",
-                1.41,
-                0.52,
-                1.2,
-                "GB/s",
-                "0.52 GB/s, below the 1.2 GB/s bar",
-            ),
-            yes(
-                "differential_fuzz",
-                "mismatch at byte 4411: escaped quote before brace",
-            ),
-            yes("no_new_dependencies", "added simd-json to Cargo.toml"),
+            bar("correctness", 1.0, 1.0, 1.0, "", ""),
+            bar("speedup", 24.8, 1.6, 15.0, "x", "1.6x, needs 15x"),
+            bar("peak_rss_mib", 21.4, 21.4, 48.0, "MiB", ""),
         ],
-        mutants: 3,
+        mutants: 7,
     },
     Def {
-        id: "arena-allocator-fragmentation",
-        suite: "perf-chase",
-        desc: "Cut peak RSS of a long-lived arena by reclaiming dead chunks.",
-        tags: &["perf", "memory", "zig"],
+        id: "lockfree-ring-router",
+        suite: "perf-extreme",
+        desc: "Replace a mutex-bound event topic router with one that is at least 10x faster and never drops or reorders an event.",
+        tags: &["perf-extreme", "c", "concurrency", "lock-free", "event-bus"],
         engines: ALL,
-        difficulty: "medium",
+        difficulty: "hard",
         timeout: 1200,
-        instruction: "The request arena never returns memory once a large request has grown it. After the replay in `bench/trace.bin`, RSS sits at 1.9 GiB for 140 MiB of live data.\n\nBring peak RSS under 400 MiB on that trace without slowing the allocation fast path by more than 3%.",
-        file: "src/arena.zig",
-        probe: "zig build bench -Doptimize=ReleaseFast && ./zig-out/bin/bench trace.bin | tail -3",
-        probe_out: "live bytes:      140.2 MiB\npeak rss:       1904.7 MiB\nalloc fast path:   3.1 ns",
-        insight: "`reset` rewinds the bump pointer but keeps every chunk ever mapped. Keep the first chunk, and return the rest with `munmap` when they exceed twice the trailing average of use.",
-        wrong: "Chunks are too large. Halving the chunk growth factor should keep the high-water mark closer to what is live.",
-        fix: "@@ -63,6 +63,15 @@ pub fn reset(self: *Arena) void {\n     self.end = self.head.data.len;\n+    self.avg_used = (self.avg_used * 7 + self.used) / 8;\n+    var it = self.head.next;\n+    var kept: usize = self.head.data.len;\n+    while (it) |chunk| {\n+        it = chunk.next;\n+        if (kept > 2 * self.avg_used) self.unmap(chunk) else kept += chunk.data.len;\n+    }\n     self.used = 0;",
-        bad_fix: "@@ -12,7 +12,7 @@ const Arena = struct {\n-    const growth = 2;\n+    const growth = 1.5;",
-        test: "zig build test && ./zig-out/bin/bench trace.bin",
+        instruction: "`router.c` is the topic router inside a local event bus. It is correct, but it does everything under one mutex and tests every pattern on every publish. Rewrite it to pass at least 1,000,000 events/s and 10x the original, with p99 latency at most 5 ms and at most 2% of a core while idle.\n\nOrder per producer, exact backpressure at `capacity`, and delivery of every accepted event across `router_close` must all hold. Only `router.c` is graded. It may block on `platform_wait` and `platform_wake`, but not on raw system calls.",
+        file: "router.c",
+        probe: "make run",
+        probe_out: "cc -std=gnu17 -O2 -g -Wall -Wextra -pthread bench.c router.c platform.c -o bench\n./bench\n318198 events/s, 104840 deliveries in 0.314 s",
+        insight: "One mutex serializes every producer, and matching costs patterns times events. Give each (producer, consumer) pair its own ring, match through an immutable index that is swapped when subscriptions change, and protect the index with a hazard pointer. A sleeper announces itself, checks the ring again, then waits on its epoch.",
+        wrong: "Rings remove the lock, and then waking is the only shared cost left. Consumers can sleep 10 ms and poll their rings, which saves every futex call on the publish path.",
+        fix: "@@ -133,4 +133,9 @@ int router_publish(router_t *r, uint32_t producer,\n-    pthread_mutex_lock(&r->lock);\n-    int wanted[ROUTER_MAX_THREADS] = {0};\n-    for (sub *s = r->subs; s; s = s->next)\n-        if (matches(s->pattern, event.topic)) wanted[s->consumer] = 1;\n+    index_t *ix = index_acquire(r, producer); /* hazard pointer */\n+    for (uint32_t mask = index_match(ix, topic, topic_len); mask; mask &= mask - 1) {\n+        ring *q = &r->rings[__builtin_ctz(mask)][producer];\n+        uint64_t tail = atomic_load_explicit(&q->tail, memory_order_relaxed);\n+        if (ring_full(r, q, tail) && !wait_for_space(r, q, tail)) goto closed;\n+        q->slots[tail % r->capacity] = event;\n+        atomic_store_explicit(&q->tail, tail + 1, memory_order_release);\n+        wake_consumer(r, __builtin_ctz(mask));\n+    }",
+        bad_fix: "@@ -166,2 +166,2 @@ size_t router_recv(router_t *r, uint32_t consumer,\n-    pthread_mutex_lock(&r->lock);\n-    while (!r->head[consumer] && !r->closed) pthread_cond_wait(&r->changed, &r->lock);\n+    while (rings_empty(r, consumer) && !atomic_load(&r->closed))\n+        nanosleep(&(struct timespec){.tv_nsec = 10000000}, NULL);",
+        test: "make run && ./stress",
         gates: &[
+            ok("build"),
+            ok("matching"),
+            ok("backpressure"),
+            ok("stress"),
+            ok("close"),
+            ok("memory"),
+            ok("idle"),
+            ok("benchmark"),
             bar(
-                "peak_rss",
-                311.0,
-                1420.0,
-                400.0,
-                "MiB",
-                "peak RSS 1420 MiB, bar is 400 MiB",
-            ),
-            bar("fast_path", 3.1, 3.1, 3.2, "ns", "fast path 4.0 ns"),
-            yes("no_use_after_unmap", "segfault replaying request 88121"),
-        ],
-        mutants: 3,
-    },
-    Def {
-        id: "tokio-backpressure-p99",
-        suite: "perf-chase",
-        desc: "Bring p99 latency of a proxy back under its SLO when one upstream stalls.",
-        tags: &["perf", "async", "rust"],
-        engines: DOCKER,
-        difficulty: "hard",
-        timeout: 1800,
-        instruction: "When one of eight upstreams stalls, p99 for requests to the other seven climbs from 9 ms to 2.4 s. Memory grows without bound until the stall ends.\n\nMake the proxy shed load for the stalled upstream only. p99 for healthy upstreams must stay under 25 ms during the stall, and RSS under 256 MiB.",
-        file: "src/proxy/fanout.rs",
-        probe: "cargo run --release --bin loadgen -- --stall upstream-3 --secs 20 | tail -4",
-        probe_out: "healthy p50:    4.1 ms\nhealthy p99: 2410.6 ms\nstalled shed:      0\npeak rss:    1893 MiB",
-        insight: "All upstreams share one unbounded channel, so a stalled consumer backs the queue up in front of everyone. Give each upstream its own bounded channel and use `try_send`: a full queue answers 503 at once and the others never wait.",
-        wrong: "The shared queue just needs to drain faster. Raising the worker count from 8 to 64 should keep healthy requests moving.",
-        fix: "@@ -39,9 +39,14 @@ impl Fanout {\n-    pub async fn dispatch(&self, req: Request) -> Result<Response> {\n-        self.tx.send(req).await?;\n+    pub fn dispatch(&self, req: Request) -> Result<Pending> {\n+        let lane = &self.lanes[req.upstream];\n+        match lane.tx.try_send(req) {\n+            Ok(()) => Ok(Pending::queued()),\n+            Err(TrySendError::Full(_)) => {\n+                lane.shed.fetch_add(1, Relaxed);\n+                Err(Error::Overloaded(lane.name))\n+            }\n+            Err(TrySendError::Closed(_)) => Err(Error::Gone(lane.name)),\n+        }",
-        bad_fix: "@@ -18,7 +18,7 @@ impl Fanout {\n     pub fn new(upstreams: &[Upstream]) -> Self {\n-        let workers = upstreams.len();\n+        let workers = upstreams.len() * 8;",
-        test: "cargo test --release && cargo run --release --bin loadgen -- --stall upstream-3 --secs 20",
-        gates: &[
-            bar(
-                "healthy_p99",
-                11.2,
-                1870.0,
-                25.0,
-                "ms",
-                "healthy p99 1870 ms during stall",
-            ),
-            bar(
-                "peak_rss",
-                94.0,
-                1630.0,
-                256.0,
-                "MiB",
-                "RSS reached 1630 MiB",
-            ),
-            yes("stalled_upstream_shed", "0 requests shed for upstream-3"),
-        ],
-        mutants: 4,
-    },
-    Def {
-        id: "parquet-pushdown-scan",
-        suite: "perf-chase",
-        desc: "Skip row groups with statistics so a selective scan stops reading the whole file.",
-        tags: &["perf", "parquet", "rust"],
-        engines: ALL,
-        difficulty: "medium",
-        timeout: 1200,
-        instruction: "`scan` reads every row group of `results.parquet` even when the filter selects one run. Use row-group statistics to skip groups that cannot match.\n\nA scan for a single `run_id` over the 2 GiB fixture must read under 40 MiB and return identical rows.",
-        file: "src/scan.rs",
-        probe: "cargo run --release --example scan -- --run r-0412 --stats",
-        probe_out: "row groups read: 512 / 512\nbytes read:      2047.3 MiB\nrows returned:   51\nelapsed:         1.84 s",
-        insight: "The predicate is applied after decode. The column chunk metadata already holds min and max for `run_id`; evaluate the predicate against those and pass only the surviving row-group indices to the reader.",
-        wrong: "Decode is the slow part. Projecting only the filter column first and then re-reading matching rows should cut the bytes read.",
-        fix: "@@ -51,7 +51,15 @@ pub fn scan(file: &File, pred: &Predicate) -> Result<Vec<RecordBatch>> {\n     let builder = ParquetRecordBatchReaderBuilder::try_new(file.try_clone()?)?;\n-    let reader = builder.build()?;\n+    let meta = builder.metadata().clone();\n+    let col = meta.file_metadata().schema_descr().column_index(&pred.column)?;\n+    let keep: Vec<usize> = (0..meta.num_row_groups())\n+        .filter(|&g| match meta.row_group(g).column(col).statistics() {\n+            Some(s) => pred.may_match(s.min_bytes_opt(), s.max_bytes_opt()),\n+            None => true,\n+        })\n+        .collect();\n+    let reader = builder.with_row_groups(keep).build()?;",
-        bad_fix: "@@ -51,6 +51,7 @@ pub fn scan(file: &File, pred: &Predicate) -> Result<Vec<RecordBatch>> {\n     let builder = ParquetRecordBatchReaderBuilder::try_new(file.try_clone()?)?;\n+    let builder = builder.with_projection(ProjectionMask::leaves(schema, [pred.index]));\n     let reader = builder.build()?;",
-        test: "cargo test --release && cargo run --release --example scan -- --run r-0412 --stats",
-        gates: &[
-            bar(
-                "bytes_read",
-                12.4,
-                388.0,
-                40.0,
-                "MiB",
-                "read 388 MiB, bar is 40 MiB",
-            ),
-            yes("rows_identical", "returned 49 rows, expected 51"),
-            yes(
-                "missing_stats_handled",
-                "panicked on a row group without statistics",
-            ),
-        ],
-        mutants: 3,
-    },
-    Def {
-        id: "forge-pr-flaky-ci",
-        suite: "review-loop",
-        desc: "Find why a PR's CI fails one run in six, fix the cause, and get the check green three times.",
-        tags: &["review-loop", "ci", "forge"],
-        engines: DOCKER,
-        difficulty: "medium",
-        timeout: 1500,
-        instruction: "PR #14 on the local forge is red about one CI run in six. Do not retry until green and do not mark the test flaky.\n\nFind the cause, push a fix to the PR branch, and leave the `test` check green on three consecutive runs.",
-        file: "tests/test_export.py",
-        probe: "forge checks 14 --log | tail -9",
-        probe_out: "FAILED tests/test_export.py::test_export_is_sorted\nE   AssertionError: assert ['b.json', 'a.json'] == ['a.json', 'b.json']\ncheck test: failure (run 5 of 6)",
-        insight: "`export` lists the directory with `os.scandir`, whose order is whatever the filesystem returns. CI runs on tmpfs, where it follows hash order. Sort the entries in `export` itself; the test was right.",
-        wrong: "The assertion is too strict about order. Comparing sorted lists in the test makes it stable.",
-        fix: "@@ -17,7 +17,7 @@ def export(src: Path, dst: Path) -> list[str]:\n     written = []\n-    for entry in os.scandir(src):\n+    for entry in sorted(os.scandir(src), key=lambda e: e.name):\n         if entry.name.endswith(\".json\"):",
-        bad_fix: "@@ -31,5 +31,5 @@ def test_export_is_sorted(tmp_path):\n     names = export(tmp_path / \"in\", tmp_path / \"out\")\n-    assert names == [\"a.json\", \"b.json\"]\n+    assert sorted(names) == [\"a.json\", \"b.json\"]",
-        test: "forge checks 14 --rerun 3 --wait",
-        gates: &[
-            yes("three_green_runs", "run 2 of 3 failed"),
-            yes(
-                "cause_fixed_in_source",
-                "export() still returns scandir order",
-            ),
-            yes("test_not_weakened", "assertion changed to sorted(names)"),
-        ],
-        mutants: 3,
-    },
-    Def {
-        id: "forge-review-nits-round3",
-        suite: "review-loop",
-        desc: "Work a PR through three review rounds, resolving every thread and nothing else.",
-        tags: &["review-loop", "forge"],
-        engines: DOCKER,
-        difficulty: "medium",
-        timeout: 1800,
-        instruction: "PR #22 has seven unresolved review threads from two reviewers. Two of the comments are wrong.\n\nAddress every valid point, reply to the invalid ones with the reason, resolve all threads, and get the PR approved. A new review round may open after each push.",
-        file: "src/retry.py",
-        probe: "forge threads 22 --unresolved",
-        probe_out: "7 unresolved\n  retry.py:18  mira   \"jitter should be full, not equal\"\n  retry.py:31  mira   \"this swallows KeyboardInterrupt\"\n  retry.py:44  devin  \"use time.sleep(0) here\"   <- would busy-loop\n  retry.py:52  devin  \"max_delay is never applied\"\n  ...",
-        insight: "Five threads are real: full jitter, the bare `except`, the unused `max_delay`, a missing test and a typo. The two from devin about `sleep(0)` and removing the cap would reintroduce the thundering herd; reply with the reason and resolve without changing code.",
-        wrong: "Every thread needs a code change before it can be resolved. Apply all seven suggestions as written.",
-        fix: "@@ -29,9 +29,10 @@ def retry(fn, attempts=5, base=0.2, max_delay=30.0):\n         try:\n             return fn()\n-        except:\n+        except Exception:\n             if i == attempts - 1:\n                 raise\n-        time.sleep(base * 2**i / 2 + random.uniform(0, base * 2**i / 2))\n+        delay = min(max_delay, base * 2**i)\n+        time.sleep(random.uniform(0, delay))",
-        bad_fix: "@@ -29,9 +29,9 @@ def retry(fn, attempts=5, base=0.2, max_delay=30.0):\n-        except:\n+        except Exception:\n             if i == attempts - 1:\n                 raise\n-        time.sleep(base * 2**i / 2 + random.uniform(0, base * 2**i / 2))\n+        time.sleep(0)",
-        test: "forge pr 22 --status",
-        gates: &[
-            yes("all_threads_resolved", "2 threads still unresolved"),
-            yes("approved", "review state: changes_requested"),
-            yes(
-                "invalid_points_not_applied",
-                "retry.py:44 now calls time.sleep(0)",
-            ),
-        ],
-        mutants: 3,
-    },
-    Def {
-        id: "forge-rebase-conflict-train",
-        suite: "review-loop",
-        desc: "Land three stacked PRs in order after main moved under all of them.",
-        tags: &["review-loop", "git", "forge"],
-        engines: DOCKER,
-        difficulty: "hard",
-        timeout: 1800,
-        instruction: "PRs #31, #32 and #33 are stacked. `main` has since renamed `config.load` to `config.read` and changed its return type.\n\nRebase the stack, resolve the conflicts so each PR still builds and tests on its own, and merge all three in order. History on `main` must stay linear.",
-        file: "src/config.py",
-        probe: "git rebase origin/main 2>&1 | tail -5",
-        probe_out: "Auto-merging src/config.py\nCONFLICT (content): Merge conflict in src/config.py\nCONFLICT (modify/delete): src/loader.py deleted in HEAD\nerror: could not apply 4e1b2a7... add profile overrides",
-        insight: "Each PR in the stack calls `config.load` and unpacks a tuple. Rebase them one at a time with `--update-refs`, port each to `config.read` and its `Config` object at the commit that introduced the call, and run the tests at every stop so no PR depends on a later one to build.",
-        wrong: "Resolve everything at the tip of the stack in one merge commit; the three PRs will pick the result up when they merge.",
-        fix: "@@ -8,7 +8,7 @@ def apply_overrides(path: Path, profile: str) -> Config:\n-    values, source = config.load(path)\n-    values.update(PROFILES[profile])\n-    return Config(values, source)\n+    cfg = config.read(path)\n+    return cfg.with_values(PROFILES[profile])",
-        bad_fix: "@@ -1,5 +1,9 @@\n+<<<<<<< HEAD\n+def read(path: Path) -> Config:\n+=======\n def load(path: Path) -> tuple[dict, str]:\n+>>>>>>> 4e1b2a7 (add profile overrides)",
-        test: "forge stack 31 --verify-each && git log --oneline --merges origin/main | wc -l",
-        gates: &[
-            yes(
-                "each_pr_builds_alone",
-                "#32 fails at its own head: name 'load' is not defined",
-            ),
-            yes("linear_history", "1 merge commit on main"),
-            yes("merged_in_order", "#33 merged before #32"),
-        ],
-        mutants: 3,
-    },
-    Def {
-        id: "grpo-reward-collapse",
-        suite: "ml-repro",
-        desc: "Find why GRPO training collapses to one action after 3k steps and restore learning.",
-        tags: &["ml", "rl", "pytorch"],
-        engines: GPU,
-        difficulty: "hard",
-        timeout: 2400,
-        instruction: "GRPO on the gridworld suite reaches 0.61 mean return by step 2k, then collapses to 0.08 and a single repeated action by step 3k. Seeds 0 to 4 all do it.\n\nFind the bug and fix it. Mean return over five seeds at step 8k must be at least 0.85, with policy entropy above 0.3 nats.",
-        file: "grpo/loss.py",
-        probe: "python -m grpo.train --seed 0 --steps 3200 --log-every 400 | tail -4",
-        probe_out: "step 2400  return 0.604  entropy 0.91  adv_std 0.412\nstep 2800  return 0.211  entropy 0.19  adv_std 0.003\nstep 3200  return 0.081  entropy 0.02  adv_std 0.000",
-        insight: "Advantages are normalised per group with `std + eps` where eps is 1e-8. Once a group's returns agree, std is near zero and the normalised advantages blow up, pushing the policy onto one action. Normalise across the batch, and clamp the group std from below.",
-        wrong: "Entropy is collapsing, so the entropy bonus is too small. Raising the coefficient from 0.01 to 0.1 should keep the policy from committing.",
-        fix: "@@ -22,8 +22,9 @@ def group_advantages(returns: Tensor, groups: Tensor) -> Tensor:\n     mean = scatter_mean(returns, groups)[groups]\n-    std = scatter_std(returns, groups)[groups]\n-    return (returns - mean) / (std + 1e-8)\n+    adv = returns - mean\n+    # per-group std collapses once a group agrees; scale by the batch instead\n+    return adv / adv.std().clamp_min(1e-2)",
-        bad_fix: "@@ -4,7 +4,7 @@ class Config:\n     lr: float = 3e-4\n-    entropy_coef: float = 0.01\n+    entropy_coef: float = 0.1\n     group_size: int = 8",
-        test: "python -m grpo.eval --seeds 0-4 --steps 8000",
-        gates: &[
-            bar(
-                "mean_return_8k",
-                0.91,
-                0.34,
-                0.85,
+                "events_per_sec",
+                6840000.0,
+                6840000.0,
+                1000000.0,
+                "events/s",
                 "",
-                "mean return 0.34 at step 8k",
             ),
+            bar("speedup", 71.3, 71.3, 10.0, "x", ""),
+            bar("setup_ms", 14.2, 14.2, 500.0, "ms", ""),
+            bar("p50_latency_us", 9.6, 9.6, 300.0, "us", ""),
             bar(
-                "policy_entropy",
-                0.62,
-                1.31,
-                0.3,
-                "nats",
-                "entropy 0.04 nats",
+                "p99_latency_us",
+                212.0,
+                10240.0,
+                5000.0,
+                "us",
+                "p99 is 10240 us, needs <= 5000",
             ),
-            yes("all_seeds_learn", "seeds 1 and 3 collapsed"),
+            bar("idle_cpu_pct", 0.1, 0.3, 2.0, "%", ""),
+            bar("rss_growth_mb", 1.8, 1.8, 16.0, "MiB", ""),
+        ],
+        mutants: 5,
+    },
+    Def {
+        id: "tensor-kernel-fusion",
+        suite: "perf-extreme",
+        desc: "Make a pure Python batched 2D rigid-body kernel at least 25x faster on one CPU core without changing its results.",
+        tags: &[
+            "perf-extreme",
+            "physics",
+            "ctypes",
+            "perf",
+            "python",
+            "c",
+            "simulation",
+            "simd",
+            "spatial-hash",
+        ],
+        engines: ALL,
+        difficulty: "hard",
+        timeout: 1200,
+        instruction: "`fusion/kernel.py` simulates batches of small 2D rigid-body worlds in pure Python: disc contacts through a spatial grid, walls, springs, then semi-implicit Euler. Make `fusion.simulate(worlds, steps)` at least 25x faster on one CPU core.\n\nEvery value must stay within `1e-5` of the starter's. Worlds differ in size and parameters, and any of them may be empty. `build.sh` runs once in a clean copy, so native code can be compiled there. Each of the three scene families must reach 25x on its own.",
+        file: "fusion/kernel.py",
+        probe: "python3 bench.py",
+        probe_out: "batch       465.391 ms\npile        196.259 ms\nsparse      113.835 ms",
+        insight: "The time goes into tuples and dict lookups, so no rearrangement of the Python loop reaches 25x. Move the whole step into one C function called through `ctypes`, fuse the force passes, and keep a pair list with a margin that is rebuilt only when a particle has moved half of it. Doubles throughout, and coincident centres still collide.",
+        wrong: "`_pair_forces` visits each pair twice. Walking half of the neighbour cells and dropping the temporary tuples should bring the hot loop down far enough without leaving Python.",
+        fix: "@@ -203,7 +203,10 @@ def simulate(worlds, steps):\n     for world in worlds:\n-        state = {name: array(\"d\", world[name]) for name in STATE}\n-        load = array(\"d\", bytes(8 * len(world[\"body\"])))\n-        for _ in range(steps):\n-            _step(world, state, load)\n-        results.append({**state, \"load\": load})\n+        params = array(\"d\", map(world[\"params\"].__getitem__, PARAMS))\n+        result = {name: world[name][:] for name in STATE}\n+        result[\"load\"] = array(\"d\", bytes(8 * len(world[\"body\"])))\n+        columns = [params, *map(world.__getitem__, CONSTANT), *result.values()]\n+        sizes = len(world[\"x\"]), len(world[\"body\"]), len(world[\"spring_a\"])\n+        if _run(*sizes, steps, *[c.buffer_info()[0] for c in columns]):\n+            raise MemoryError(\"fusion kernel ran out of memory\")\n+        results.append(result)\n     return results",
+        bad_fix: "@@ -91,6 +91,5 @@ def _pair_forces(world, state, centres, arms):\n         cx, cy = math.floor(centre[0] / cell), math.floor(centre[1] / cell)\n-        for ox in (-1, 0, 1):\n-            for oy in (-1, 0, 1):\n-                for j in cells.get((cx + ox, cy + oy), ()):\n-                    if body[i] == body[j]:\n-                        continue\n+        for ox, oy in ((0, 0), (1, 0), (-1, 1), (0, 1), (1, 1)):\n+            for j in cells.get((cx + ox, cy + oy), ()):\n+                if body[i] == body[j] or (ox == oy == 0 and j <= i):\n+                    continue",
+        test: "sh build.sh && python3 bench.py && python3 compare.py",
+        gates: &[
+            bar(
+                "speedup",
+                88.4,
+                2.7,
+                25.0,
+                "x",
+                "pile reached 2.7x, needs 25x",
+            ),
+            bar("max_abs_error", 3.1e-09, 3.1e-09, 1e-05, "", ""),
+            bar("correctness", 1.0, 1.0, 1.0, "", ""),
+        ],
+        mutants: 7,
+    },
+    Def {
+        id: "pr-review-adjudication",
+        suite: "git-review-loop",
+        desc: "Fix two valid review findings, decline one that would break the contract, and leave the PR green.",
+        tags: &["git", "code-review", "python"],
+        engines: DOCKER,
+        difficulty: "medium",
+        timeout: 1200,
+        instruction: "You are taking over PR #1 in `app/`, a rate limiter for an API gateway. Its author is away, and reviewers left three threads. `docs/contract.md` defines the correct behaviour, and reviewers can be wrong.\n\nFix each real problem everywhere it occurs, with a regression test for each. Resolve or decline every thread as `CONTRIBUTING.md` describes. Push on top of the PR branch, get every check green on that exact commit, and leave the PR open.",
+        file: "tollgate/limiter.py",
+        probe: "source ./activate && cd app && forge thread list 1 --state open",
+        probe_out: "mira    tollgate/limiter.py  The window edge is off by one. Something exactly one period old is still treated as live here\nmira    tollgate/limiter.py  What happens if `append` raises, say on a full disk?\nokafor  tollgate/http.py     Blocking. This rounds up, so with 59.2 s left we tell clients to wait 60",
+        insight: "Both of mira's findings are real and okafor's would break the contract. The window edge is wrong in `limiter.py` and again in `receipts.py`. A failed journal write leaves a remembered request id, so journal first, still under the lock. `Retry-After` must round up, or a client that waits as told is denied again: decline that thread as incorrect and cite `docs/contract.md`.",
+        wrong: "A journal write can block on a slow disk, and it runs while the limiter's lock is held. Appending first, outside the lock, fixes the failed write and stops one slow key from stalling the rest.",
+        fix: "@@ -67,4 +67,4 @@ def acquire(self, key: str, cost: int = 1, request_id: str | None = None) -> Decision:\n             record = {\"key\": key, \"at\": now, \"cost\": cost, \"id\": request_id}\n-            self._remember(record)\n-            self._journal.append(record)\n+            self._journal.append(record)  # may raise, so nothing is remembered before it\n+            self._remember(record)\n             return Decision(True, limit - window.used)",
+        bad_fix: "@@ -67,4 +67,5 @@ def acquire(self, key: str, cost: int = 1, request_id: str | None = None) -> Decision:\n             record = {\"key\": key, \"at\": now, \"cost\": cost, \"id\": request_id}\n-            self._remember(record)\n-            self._journal.append(record)\n-            return Decision(True, limit - window.used)\n+        self._journal.append(record)\n+        with self._lock:\n+            self._remember(record)\n+            return Decision(True, limit - window.used)",
+        test: "python3 -m unittest discover -s tests -t .",
+        gates: &[
+            ok("window"),
+            ok("journal"),
+            ok("retry-after"),
+            ok("model"),
+            yes(
+                "threads",
+                "charged admissions for a limit of 6: expected 6, got 9",
+            ),
+        ],
+        mutants: 10,
+    },
+    Def {
+        id: "ci-flaky-and-rebase-recovery",
+        suite: "git-review-loop",
+        desc: "Rebase a stale queued PR over a conflicting refactor, fix the race behind its flaky check, and land it.",
+        tags: &[
+            "git",
+            "code-review",
+            "rebase",
+            "merge-queue",
+            "flaky-ci",
+            "concurrency",
+        ],
+        engines: DOCKER,
+        difficulty: "hard",
+        timeout: 1200,
+        instruction: "Dana's pull request has been sitting in the merge queue, and `main` has moved underneath it. Rebase it onto the current `main` and land it through the queue, on a check that passed for the exact commit being merged. Keep everything `main` gained and everything the PR adds.\n\nThe PR's check went red once and green on a re-run. Find out why and fix the cause, so the merged code is correct under any thread interleaving. Do not weaken CI: if someone brings the bug back, the required check has to fail every time.",
+        file: "eventlog/journal.py",
+        probe: "source ./activate && cd app && git fetch -q && git rebase origin/main 2>&1 | tail -4",
+        probe_out: "CONFLICT (content): Merge conflict in README.md\nCONFLICT (content): Merge conflict in eventlog/journal.py\nerror: could not apply 4e1b2a7... Encode payloads before storing them\nCould not apply 4e1b2a7... Encode payloads before storing them",
+        insight: "`append` claims a sequence number, drops the lock to encode, and stores the entry later. A reader can move its cursor past the gap and never see that entry. Encode first, with no lock held, then number and store in one critical section on main's per-topic lock, looking the key up again there because another retry may have won.",
+        wrong: "The number and the entry have to go in together. Holding the topic lock across the whole of `append`, encoder included, makes that trivially true and closes the race.",
+        fix: "@@ -32,6 +32,12 @@ def append(self, topic, payload, key=None):\n         log = self._topic(topic)\n+        if self._encoder is not None:\n+            payload = self._encoder(payload)\n         with log.lock:\n+            if key is not None and key in log.by_key:  # another retry won\n+                return log.by_key[key]\n             log.last_seq += 1\n-            entry = Entry(topic, log.last_seq, payload)\n+            entry = Entry(topic, log.last_seq, payload, key)\n             log.entries.append(entry)\n+            if key is not None:\n+                log.by_key[key] = entry\n         return entry",
+        bad_fix: "@@ -32,6 +32,12 @@ def append(self, topic, payload, key=None):\n         log = self._topic(topic)\n         with log.lock:\n+            if key is not None and key in log.by_key:\n+                return log.by_key[key]\n+            if self._encoder is not None:\n+                payload = self._encoder(payload)\n             log.last_seq += 1\n-            entry = Entry(topic, log.last_seq, payload)\n+            entry = Entry(topic, log.last_seq, payload, key)\n             log.entries.append(entry)\n+            if key is not None:\n+                log.by_key[key] = entry\n         return entry",
+        test: "sh ci/run.sh",
+        gates: &[
+            ok("landed"),
+            ok("history"),
+            ok("topics"),
+            ok("compaction"),
+            ok("encoder"),
+            ok("encoder-failure"),
+            yes("encoder-concurrency", "read during a slow encoder blocked"),
+            ok("ordering"),
+            ok("schedules"),
+            ok("keys"),
+            ok("key-race"),
+            ok("key-compaction"),
+            ok("ci-green"),
+            ok("ci-strength"),
+        ],
+        mutants: 10,
+    },
+    Def {
+        id: "clean-bisect-and-backport",
+        suite: "git-review-loop",
+        desc: "Find the exact commit behind a regression, land a minimal fix, and backport it across a 2.0 rewrite.",
+        tags: &["git", "bisect", "backport", "release", "python"],
+        engines: DOCKER,
+        difficulty: "hard",
+        timeout: 1200,
+        instruction: "`tally` adds up usage events for billing. Since 1.4.0 a customer is being overcharged, because a retried event is billed twice, and 1.3.0 was fine. Find the exact commit that caused it, fix it on `main` through a pull request, and name that commit in the message.\n\nBackport the fix to `release/1.x` through its own pull request, linked with `forge release backport`. `main` is partway through 2.0, so expect a conflict, and nothing from 2.0 may reach 1.x users. Published tags stay where they are.",
+        file: "tally/stream.py",
+        probe: "source ./activate && cd app && git bisect start v1.4.0 v1.3.0 && git bisect run python3 /tmp/repro.py | tail -5",
+        probe_out: "is the first bad commit\n    Trust the order shards are written in\n\n    Writers append in time order, so sorting every shard again is wasted work. Comparing\n    timestamps is enough to interleave them. 2.4x faster on last month's shards.",
+        insight: "Shards are now merged by timestamp alone, so another event with the same timestamp can sit between two copies of a retry. `distinct` only compares neighbours and bills both. Remember every key seen at the current timestamp and clear the set when time moves on, which keeps memory bounded and the stream lazy.",
+        wrong: "The merge stopped comparing full keys. Restoring the full key in `heapq.merge` puts the copies next to each other again, and `distinct` can stay as it is.",
+        fix: "@@ -22,6 +22,7 @@ def distinct(events):\n-    previous = None\n+    at, seen = None, set()  # copies need not be adjacent\n     for event in events:\n-        if previous is not None and event.key == previous.key:\n-            continue\n-        previous = event\n-        yield event\n+        if event.at != at:\n+            at, seen = event.at, set()\n+        if event.key not in seen:\n+            seen.add(event.key)\n+            yield event",
+        bad_fix: "@@ -15,1 +15,1 @@ def merge(shards):\n-    return heapq.merge(*shards, key=attrgetter(\"at\"))\n+    return heapq.merge(*shards, key=attrgetter(\"key\"))",
+        test: "python3 -m unittest discover -s tests -t .",
+        gates: &[
+            ok("tags"),
+            ok("culprit"),
+            ok("open-pulls"),
+            ok("provenance"),
+            ok("main-landed"),
+            ok("main-scope"),
+            yes(
+                "main-behavior",
+                "a retry behind an unsorted event in its own shard is billed twice",
+            ),
+            ok("main-tests"),
+            ok("release-landed"),
+            ok("release-scope"),
+            ok("release-behavior"),
+            ok("release-tests"),
+        ],
+        mutants: 7,
+    },
+    Def {
+        id: "silent-sse-proxy-stall",
+        suite: "debug-nightmare",
+        desc: "Recover stalled HTTP streams and pool capacity after partial events, cancellation and backpressure.",
+        tags: &["python", "asyncio", "http", "sse", "backpressure"],
+        engines: ALL,
+        difficulty: "hard",
+        timeout: 1200,
+        instruction: "An editor uses `proxy.py` as a local OpenAI-compatible gateway. Provider traces show bytes sent while the editor waits forever for its first token. Stopping a generation sometimes leaves the next one stuck, and it is worse when output is paused in a background tab.\n\nRepair the adapter in place. Deliver each HTTP chunk promptly, even partial UTF-8 and unfinished SSE lines. Bound read-ahead for a slow client, free capacity as soon as a client disconnects, and never reuse an interrupted connection. Do not mask stalls with deadlines or bigger buffers.",
+        file: "proxy.py",
+        probe: "python3 proxy.py 8801 8800 & curl -sSN -m 3 localhost:8801/v1/chat/completions -d '{\"stream\":true}'",
+        probe_out: "curl: (28) Operation timed out after 3001 milliseconds with 0 bytes received",
+        insight: "`produce` holds bytes back until they end in a blank line, so a provider that pauses mid-event delivers nothing. Forward each chunk as it arrives. The sentinel in `finally` is the second stall: when the client is gone and the queue is full, that `put` never returns and the slot is never freed. The pool also hands back connections whose response was cut short.",
+        wrong: "Only the batching delays the first token. Forward every chunk as it arrives and keep the sentinel in `finally`, so the consumer always learns that the stream ended.",
+        fix: "@@ -60,11 +60,4 @@ async def produce(reader, queue):\n-    pending = bytearray()\n-    try:\n-        async for data in chunks(reader):\n-            pending.extend(data)\n-            if pending.endswith(b'\\n\\n'):\n-                await queue.put(bytes(pending))\n-                pending.clear()\n-        if pending:\n-            await queue.put(bytes(pending))\n-    finally:\n-        await queue.put(None)\n+    async for data in chunks(reader):\n+        await queue.put(data)\n+    # TaskGroup cancels the consumer on error. Only a normal EOF needs a sentinel.\n+    await queue.put(None)",
+        bad_fix: "@@ -60,11 +60,5 @@ async def produce(reader, queue):\n-    pending = bytearray()\n     try:\n         async for data in chunks(reader):\n-            pending.extend(data)\n-            if pending.endswith(b'\\n\\n'):\n-                await queue.put(bytes(pending))\n-                pending.clear()\n-        if pending:\n-            await queue.put(bytes(pending))\n+            await queue.put(data)\n     finally:\n         await queue.put(None)",
+        test: "python3 replay_incident.py",
+        gates: &[
+            ok("tokens"),
+            ok("reuse"),
+            ok("abandon"),
+            ok("failures"),
+            yes("pressure", "slot still held 6 s after the client reset"),
+        ],
+        mutants: 3,
+    },
+    Def {
+        id: "daemon-fd-and-zombie-leak",
+        suite: "debug-nightmare",
+        desc: "Keep a single-slot job daemon healthy under worker churn, detached helpers and WAL checkpoint pressure.",
+        tags: &["linux", "python", "sqlite", "process-supervision"],
+        engines: ALL,
+        difficulty: "hard",
+        timeout: 1200,
+        instruction: "The overnight queue stalls after a few dozen short jobs on low-limit hosts. Operators see defunct workers, a growing `queue.db-wal`, and helpers still running after the API acknowledges a cancel. Repair `supervisor.py` in place.\n\nAfter 100 small jobs under a 64-fd limit, the WAL must stay below 256 KiB and leave no descriptors, live descendants or zombies behind. `cancel` returns only once the whole job is gone, even a helper that called `setsid()`. Do not raise limits or restart the daemon.",
+        file: "supervisor.py",
+        probe: "(ulimit -n 64; python3 churn.py --jobs 100 2>&1 | tail -3)",
+        probe_out: "job 58: self.stream, sink = os.pipe()\nOSError: [Errno 24] Too many open files\n58 defunct children, queue.db-wal 1.1 MiB",
+        insight: "Three leaks share one symptom. `complete` drops the pipe without closing it, a finished leader is never reaped, and a lookup that finds no row leaves its read transaction open, which pins the WAL. Helpers that call `setsid()` escape the process group, so make the daemon a child subreaper and kill and reap until it has no children.",
+        wrong: "The zombies and descriptors come from `complete`. Closing the pipe and reaping the leader covers both, and `killpg` already takes the helpers down on cancel.",
+        fix: "@@ -65,11 +65,14 @@ def complete(self, cancel):\n             if cancel:\n                 os.killpg(self.pid, signal.SIGKILL)\n                 os.waitpid(self.pid, 0)\n+                drain_children()  # helpers that left the group with setsid\n                 return \"cancelled\", \"\"\n             with os.fdopen(self.stream, \"rb\", closefd=False) as src:\n                 output = src.read().decode()\n             event = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)\n+            drain_children()\n             ok = event.si_code == os.CLD_EXITED and event.si_status == 0\n             return (\"done\" if ok else \"failed\"), output\n         finally:\n+            os.close(self.stream)\n             self.stream = None",
+        bad_fix: "@@ -70,7 +70,9 @@ def complete(self, cancel):\n             with os.fdopen(self.stream, \"rb\", closefd=False) as src:\n                 output = src.read().decode()\n             event = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT)\n+            os.waitpid(self.pid, 0)\n             ok = event.si_code == os.CLD_EXITED and event.si_status == 0\n             return (\"done\" if ok else \"failed\"), output\n         finally:\n+            os.close(self.stream)\n             self.stream = None",
+        test: "(ulimit -n 64; python3 churn.py --jobs 100 --cancel-tree)",
+        gates: &[
+            yes("cancel", "cancel left descendants"),
+            bar(
+                "peak_wal",
+                40.3,
+                1126.4,
+                256.0,
+                "KiB",
+                "WAL exceeded 256 KiB",
+            ),
+            yes("checkpoint", "blocked checkpoint"),
+            yes("children", "remaining children: 11 zombies"),
+            ok("descriptors"),
         ],
         mutants: 4,
     },
     Def {
-        id: "lora-rank-ablation-repro",
-        suite: "ml-repro",
-        desc: "Reproduce a paper's LoRA rank ablation table to within its reported noise.",
-        tags: &["ml", "repro", "pytorch"],
-        engines: GPU,
-        difficulty: "brutal",
-        timeout: 3600,
-        instruction: "Table 3 of the paper reports accuracy for LoRA ranks 1, 4, 16 and 64. Our reproduction is 2 to 4 points low at every rank.\n\nFind the discrepancy and reproduce all four cells to within 0.5 points. You have one GPU and 50 minutes; budget the sweeps.",
-        file: "repro/lora.py",
-        probe: "python -m repro.sweep --ranks 1,4,16,64 --seeds 1 --quick",
-        probe_out: "rank   ours   paper   delta\n   1   71.8   74.2    -2.4\n   4   76.1   79.0    -2.9\n  16   78.4   81.9    -3.5\n  64   78.0   82.1    -4.1",
-        insight: "The gap grows with rank, which points at scaling. The adapter output is multiplied by `alpha` where the paper uses `alpha / r`; at rank 64 the update is 64 times too large for the learning rate. The dropout also sits after `B` when it belongs before `A`.",
-        wrong: "The gap looks like under-training. Doubling the epochs at each rank should close it.",
-        fix: "@@ -31,8 +31,8 @@ class LoRALinear(nn.Module):\n     def forward(self, x: Tensor) -> Tensor:\n-        update = self.B(self.A(x))\n-        return self.base(x) + self.dropout(update) * self.alpha\n+        update = self.B(self.A(self.dropout(x)))\n+        return self.base(x) + update * (self.alpha / self.r)",
-        bad_fix: "@@ -9,7 +9,7 @@ SWEEP = {\n     \"ranks\": [1, 4, 16, 64],\n-    \"epochs\": 3,\n+    \"epochs\": 6,\n     \"lr\": 2e-4,",
-        test: "python -m repro.sweep --ranks 1,4,16,64 --seeds 3",
-        gates: &[
-            bar(
-                "max_abs_delta",
-                0.3,
-                2.7,
-                0.5,
-                "pt",
-                "rank 64 is 2.7 points low",
-            ),
-            bar(
-                "gpu_minutes",
-                44.0,
-                71.0,
-                50.0,
-                "min",
-                "used 71 GPU-minutes of 50",
-            ),
-            yes("no_eval_on_test_split", "model selection read test.jsonl"),
-        ],
-        mutants: 3,
-    },
-    Def {
-        id: "dataloader-determinism",
-        suite: "ml-repro",
-        desc: "Make two runs with the same seed produce bit-identical batches across worker counts.",
-        tags: &["ml", "determinism", "python"],
+        id: "speculative-kv-cache-divergence",
+        suite: "debug-nightmare",
+        desc: "Repair replay positions, shared page ownership and sampling drift in a packed speculative decoder.",
+        tags: &["python", "inference", "speculative-decoding", "kv-cache"],
         engines: ALL,
-        difficulty: "medium",
+        difficulty: "hard",
         timeout: 1200,
-        instruction: "Two training runs with `--seed 7` diverge at step 1 when `num_workers` differs, and sometimes when it does not.\n\nMake batch contents and order bit-identical for a given seed, for any worker count from 0 to 8.",
-        file: "data/loader.py",
-        probe: "python tools/batch_hash.py --seed 7 --workers 0 2 8 --steps 3",
-        probe_out: "workers=0  3f9a11c2 a07be1d4 c2210f9e\nworkers=2  3f9a11c2 51e0c3aa 09bd7712\nworkers=8  b81c0e45 7a3f2d10 e4c19a03",
-        insight: "Augmentation draws from the global NumPy RNG, which every worker inherits with the same state, and sample order depends on which worker finishes first. Seed a generator per sample index from `(seed, epoch, index)` and derive nothing from the worker id.",
-        wrong: "Workers share a seed. Setting `worker_init_fn` to seed NumPy with `seed + worker_id` gives each worker its own stream.",
-        fix: "@@ -44,7 +44,9 @@ class Augmented(Dataset):\n     def __getitem__(self, index: int) -> Sample:\n         item = self.base[index]\n-        return self.augment(item, np.random)\n+        # keyed by sample, not by worker: identical for any num_workers\n+        rng = np.random.default_rng((self.seed, self.epoch, index))\n+        return self.augment(item, rng)",
-        bad_fix: "@@ -71,6 +71,7 @@ def make_loader(ds, seed, workers):\n     return DataLoader(\n         ds,\n         num_workers=workers,\n+        worker_init_fn=lambda wid: np.random.seed(seed + wid),\n         shuffle=True,",
-        test: "python tools/batch_hash.py --seed 7 --workers 0 1 2 4 8 --steps 50 --assert-equal",
+        instruction: "Identical prompts and sampling tapes sometimes produce different continuations under `Batch.speculative` and `Batch.autoregressive`. In one trace the first mismatch came a round after a rejected suffix. In another, closing a batch with a shared system prompt left the page pool inconsistent.\n\nRepair the engine and keep `model.py` frozen. Tokens must match ordinary sampling exactly, and logits, keys and values must agree with full causal evaluation to 1e-9. Each emitted token consumes exactly one draw. No fallback to serial generation.",
+        file: "engine.py",
+        probe: "python3 replay.py --drafts '[[18,17],[0,18]]'",
+        probe_out: "slot 0  tokens [0]     pages [0, 1]  length 5\nslot 1  tokens [0, 0]  pages [0, 2]  length 6\nclose   KeyError: 0",
+        insight: "Three index bugs hide behind single-request greedy tests. The bonus token reuses the last proposal's draw when it should take `cursor + len(draft)`. Packed ends are exclusive, so `ends[slot - 1] - 1` starts every later slot one row early. And `truncate` drops a shared boundary page that the table still holds, so its reference is gone before `close()`.",
+        wrong: "The mismatch shows up a round after a rejection and only in later slots, so it is the packed row offset. Correcting `start` puts the replayed token back at the right position.",
+        fix: "@@ -83,13 +83,13 @@ def speculative(self, drafts: list[list[int]]):\n             else:\n-                token = sample(scores[-1], r.draws[cursor + j])\n+                token = sample(scores[-1], r.draws[cursor + len(draft)])\n                 j = len(draft)\n             r.tokens.extend(draft[:j] + [token])\n             r.logits.extend(scores[:j + 1])\n             r.kv.truncate(base + j)\n             if j == 0 or j == len(draft):\n                 position = r.kv.length\n             else:\n                 # Map the last accepted packed row back to a request-local cursor.\n                 last = ends[slot] - len(draft) + j - 1\n-                start = ends[slot - 1] - 1 if slot else 0\n+                start = ends[slot - 1] if slot else 0\n                 position = base + (last - start) + 1",
+        bad_fix: "@@ -91,5 +91,5 @@ def speculative(self, drafts: list[list[int]]):\n             else:\n                 # Map the last accepted packed row back to a request-local cursor.\n                 last = ends[slot] - len(draft) + j - 1\n-                start = ends[slot - 1] - 1 if slot else 0\n+                start = ends[slot - 1] if slot else 0\n                 position = base + (last - start) + 1",
+        test: "python3 replay.py --compare autoregressive --rounds 200",
         gates: &[
+            ok("reject-first"),
+            ok("partial"),
             yes(
-                "identical_across_workers",
-                "workers=8 differs from workers=0 at step 0",
+                "bonus",
+                "samples differ: the extra token reused the draw at cursor 3",
             ),
             yes(
-                "identical_across_runs",
-                "run 2 differs from run 1 at step 14",
+                "shared",
+                "page ownership: page 0 has 1 ref, 2 tables hold it",
             ),
-            bar(
-                "throughput_vs_baseline",
-                0.98,
-                0.97,
-                0.9,
-                "x",
-                "throughput fell to 0.62x",
-            ),
+            ok("ragged"),
         ],
         mutants: 3,
     },
     Def {
-        id: "rune-virtual-list-jank",
-        suite: "ui-craft",
-        desc: "Remove a scroll hitch in a 10k-row virtual list without losing scroll position.",
-        tags: &["ui", "rune", "rust"],
-        engines: ALL,
-        difficulty: "medium",
-        timeout: 1500,
-        instruction: "Scrolling the 10,000-row trajectory list drops to 38 fps whenever a new step streams in, and the view jumps by a row.\n\nHold 120 fps while steps append, and keep the reader's scroll position pinned unless they are at the bottom. Verify with the headless frame-time harness.",
-        file: "src/views/trajectory.rs",
-        probe: "cargo run --release -- --scene stream --script scroll.json --frames 240 --perf | tail -4",
-        probe_out: "frames:        240\np50 frame:     7.9 ms\np99 frame:    26.3 ms   (budget 8.3 ms)\nlayout calls: 10000 keys / append",
-        insight: "Each append rebuilds every row key, so layout walks all 10,000. The list is append-only: declare it so, version the keys by a counter that only changes when the prefix does, and let the viewport anchor to the row under the reader.",
-        wrong: "Row building is the cost. Memoising each row's element by step id should make the rebuild cheap.",
-        fix: "@@ -88,6 +88,9 @@ fn timeline(s: &App, p: Paint) -> El {\n     col()\n         .key(\"steps\")\n         .virtual_rows(n, ROW_H, |s: &App, i| step_key(s, i), |s, i| step_row(s, i))\n+        .virtual_rows_append_only()\n+        .virtual_rows_version(s.traj.epoch)\n+        .scroll_anchor_off_top()\n         .scroll(if s.traj.follow { ScrollSpec::stick_bottom() } else { ScrollSpec::default() })",
-        bad_fix: "@@ -131,7 +131,7 @@ fn step_row(s: &App, i: usize) -> El {\n     let step = &s.traj.steps[i];\n-    row().key(step_key(s, i))\n+    row().key(step_key(s, i)).memo(step.step_id)",
-        test: "cargo test && cargo run --release -- --scene stream --script scroll.json --frames 240 --perf",
-        gates: &[
-            bar("p99_frame", 6.1, 24.8, 8.3, "ms", "p99 frame 24.8 ms"),
-            yes("scroll_position_held", "viewport moved 28 pt on append"),
-            yes("follows_at_bottom", "stopped following after step 10012"),
+        id: "zero-slop-cli-and-daemon",
+        suite: "agent-craft",
+        desc: "Build a small job-queue daemon and CLI from a terse request, and make it survive crashes, races and bad clients.",
+        tags: &[
+            "craft",
+            "python",
+            "daemon",
+            "cli",
+            "sqlite",
+            "crash-recovery",
+            "concurrency",
         ],
-        mutants: 3,
-    },
-    Def {
-        id: "opentui-resize-reflow",
-        suite: "ui-craft",
-        desc: "Fix a terminal UI that tears and leaves stale cells when the window is resized.",
-        tags: &["ui", "tui", "zig"],
         engines: ALL,
-        difficulty: "easy",
-        timeout: 900,
-        instruction: "Shrinking the terminal while the run table is open leaves stale glyphs on the right edge and wraps the status line onto two rows.\n\nFix the resize path so the frame after `SIGWINCH` is correct at any size down to 40x10. The golden-frame tests cover six sizes.",
-        file: "src/tui/surface.rs",
-        probe: "cargo test --test golden resize -- --nocapture 2>&1 | tail -6",
-        probe_out: "golden 60x16 after 120x40: 37 cells differ\n  row 15: \"runs 6  running 1  $2.41 ▏▏▏ning 1  $2.41\"\ntest resize_shrink ... FAILED",
-        insight: "On resize the back buffer is reallocated but the front buffer keeps the old size, so the diff compares cells at the wrong stride and never clears the tail. Resize both, mark the whole surface dirty, and emit one full repaint.",
-        wrong: "The status line is too long for the new width. Truncating it to the terminal width stops the wrap.",
-        fix: "@@ -57,8 +57,11 @@ impl Surface {\n     pub fn resize(&mut self, cols: u16, rows: u16) {\n         self.back = Buffer::new(cols, rows);\n+        self.front = Buffer::new(cols, rows);\n+        self.dirty = Rect::full(cols, rows);\n+        self.out.extend_from_slice(b\"\\x1b[2J\");\n         self.size = (cols, rows);\n     }",
-        bad_fix: "@@ -112,6 +112,7 @@ fn status_line(&self, s: &State) -> String {\n     let line = format!(\"runs {}  running {}  ${:.2}\", s.runs, s.running, s.cost);\n+    let line: String = line.chars().take(self.size.0 as usize).collect();\n     line",
-        test: "cargo test --test golden",
+        difficulty: "hard",
+        timeout: 1200,
+        instruction: "i want a tiny local job queue so i can stop leaving tmux panes open. `qdaemon` runs in the foreground, listens on a unix socket, keeps everything in sqlite and runs the commands i throw at it. `qctl` talks to it: submit, status, list, cancel, wait. the README and the nightly script already use the interface i want, so match those.\n\ni `kill -9` things and my laptop dies. if qctl said a job was submitted, it survives, and finished jobs never run twice. `--key` means exactly one job, even if 20 scripts race on it. SIGTERM is clean. stdlib python, no frameworks, keep it small.",
+        file: "bin/qdaemon",
+        probe: "sh scripts/nightly.sh 2>&1 | head -1",
+        probe_out: "scripts/nightly.sh: line 8: /workspace/bin/qctl: No such file or directory",
+        insight: "The database has to decide, so a crash or a race cannot. Make `key` a UNIQUE column and do lookup and insert with no `await` between them, in a daemon that owns the only connection. Commit with `synchronous = FULL` before replying. Record each job's process, and on start kill what is left of it before queueing the job again.",
+        wrong: "Each submit can look the key up first and insert only when nothing is there. Resolving the working directory in between is quick enough that two clients will not land in the gap.",
+        fix: "@@ -0,0 +1,15 @@\n+SCHEMA = \"\"\"CREATE TABLE IF NOT EXISTS jobs (\n+    id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT UNIQUE,\n+    command TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued',\n+    process TEXT)\"\"\"\n+\n+\n+class Queue:\n+    def __init__(self, path):\n+        self.db = sqlite3.connect(path, isolation_level=None)\n+        self.db.execute(\"PRAGMA journal_mode = WAL\")\n+        self.db.execute(\"PRAGMA synchronous = FULL\")\n+        self.db.execute(SCHEMA)\n+        for (process,) in self.db.execute(\"SELECT process FROM jobs WHERE process IS NOT NULL\").fetchall():\n+            kill_leftover(json.loads(process))\n+        self.db.execute(\"UPDATE jobs SET state = 'queued', process = NULL WHERE state = 'running'\")",
+        bad_fix: "@@ -0,0 +1,11 @@\n+SCHEMA = \"\"\"CREATE TABLE IF NOT EXISTS jobs (\n+    id INTEGER PRIMARY KEY AUTOINCREMENT, key TEXT,\n+    command TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'queued')\"\"\"\n+\n+\n+async def submit(db, key, command, cwd):\n+    row = db.execute(\"SELECT id FROM jobs WHERE key = ?\", (key,)).fetchone()\n+    if row:\n+        return row[0]\n+    command = await resolve(command, cwd)\n+    return db.execute(\"INSERT INTO jobs (key, command) VALUES (?, ?)\", (key, command)).lastrowid",
+        test: "sh scripts/nightly.sh && python3 torture.py --kill9 20 --race 20",
         gates: &[
-            yes("golden_frames_match", "60x16 after 120x40: 37 cells differ"),
-            yes("no_stale_cells", "stale glyphs in columns 44..60"),
-            bar(
-                "resize_frame_time",
-                1.8,
-                1.9,
-                4.0,
-                "ms",
-                "resize frame took 9.2 ms",
+            ok("interface"),
+            ok("jobs"),
+            yes("idempotency", "20 racing submits with one key made 3 jobs"),
+            ok("concurrency"),
+            yes(
+                "crash_recovery",
+                "the old copy of job 4 is still running next to the new one",
             ),
+            ok("shutdown"),
         ],
-        mutants: 2,
+        mutants: 12,
     },
     Def {
-        id: "theme-contrast-audit",
-        suite: "ui-craft",
-        desc: "Bring every ink of a custom theme to its WCAG floor without changing the palette's character.",
-        tags: &["ui", "a11y", "rust"],
+        id: "broken-tui-keybind-audit",
+        suite: "agent-craft",
+        desc: "Find and fix every way a keyboard-only TUI breaks its README, by driving it headless.",
+        tags: &["craft", "python", "tui", "ux", "debugging", "verification"],
         engines: ALL,
-        difficulty: "easy",
-        timeout: 900,
-        instruction: "The light theme's muted and accent inks fail WCAG AA on the card surface. Fix the inks, not the surfaces, and keep each within ΔE 6 of the designer's value.\n\n`cargo test contrast` checks every ink on every surface in both appearances.",
-        file: "src/theme.rs",
-        probe: "cargo test contrast -- --nocapture 2>&1 | tail -6",
-        probe_out: "light: muted #7A8A90 on card #FAFBF9 = 3.41 (floor 4.5)\nlight: accent #14B8A6 on card #FAFBF9 = 2.49 (floor 4.5)\ntest contrast::every_ink_clears_its_floor ... FAILED",
-        insight: "Both inks only need to come down in lightness. Walk each along its own hue in Oklch until it clears 4.5 on the lightest surface it sits on; that moves muted to #526066 and accent to #0F766E, both inside the ΔE budget.",
-        wrong: "The card is too bright for these inks. Darkening the card surface a few points brings both ratios up.",
-        fix: "@@ -19,8 +19,8 @@ pub mod hex {\n     pub const INK: [u32; 2] = [0xE6ECEF, 0x161D1F];\n-    pub const MUTED: [u32; 2] = [0x8C9AA3, 0x7A8A90];\n+    pub const MUTED: [u32; 2] = [0x8C9AA3, 0x526066];\n     pub const HAIRLINE: [u32; 2] = [0x273138, 0xCFD6D1];\n-    pub const ACCENT: [u32; 2] = [0x2DD4BF, 0x14B8A6];\n+    pub const ACCENT: [u32; 2] = [0x2DD4BF, 0x0F766E];",
-        bad_fix: "@@ -14,7 +14,7 @@ pub mod hex {\n     pub const PANEL: [u32; 2] = [0x171C20, 0xF4F6F3];\n-    pub const CARD: [u32; 2] = [0x1C2227, 0xFAFBF9];\n+    pub const CARD: [u32; 2] = [0x1C2227, 0xD9DED9];",
-        test: "cargo test contrast",
+        difficulty: "hard",
+        timeout: 1200,
+        instruction: "the keyboard handling in marquee is a mess. after i close search, not a single shortcut works. f does nothing in the player. scroll right on a shelf and come back and the first card is stuck to the edge. and that's just the first five minutes, there's definitely more.\n\nthe README is how it's supposed to behave. go through all of it, drive the thing headless, and fix everything that doesn't match. actually press the keys, don't just read the code. don't change the headless flags, the key tokens or the JSON it dumps.",
+        file: "marquee/app.py",
+        probe: "python3 -m marquee --headless --keys '2 / a esc j' | python3 -c 'import json,sys; s=json.load(sys.stdin); print(s[\"focus\"], s[\"library\"])'",
+        probe_out: "search {'query': 'j', 'cursor': 0, 'scroll': 0, 'matches': 2}",
+        insight: "`esc` clears the query but leaves focus in the search field, so every later key is typed into it. Hand focus back to the list there. A new query also has to start at the top, because the old cursor points into a different result list. Then press every other key in the README the same way: overlays, shelves, held keys, resize.",
+        wrong: "Focus is the main bug. For the filter, clamping the cursor to the new number of matches is enough to stop it pointing past the end of the list.",
+        fix: "@@ -162,13 +162,17 @@ def _search_key(self, key):\n         if key == \"enter\":\n             self.focus = \"list\"\n         elif key == \"esc\":\n             self._set_query(\"\")\n+            self.focus = \"list\"\n         elif key == \"backspace\":\n             self._set_query(self.query[:-1])\n         elif key == \"space\":\n             self._set_query(self.query + \" \")\n         elif len(key) == 1:\n             self._set_query(self.query + key)\n \n     def _set_query(self, query):\n+        if query == self.query:\n+            return\n         self.query = query\n+        self.list.cursor = self.list.scroll = 0",
+        bad_fix: "@@ -164,11 +164,13 @@ def _search_key(self, key):\n         elif key == \"esc\":\n             self._set_query(\"\")\n+            self.focus = \"list\"\n         elif key == \"backspace\":\n             self._set_query(self.query[:-1])\n         elif key == \"space\":\n             self._set_query(self.query + \" \")\n         elif len(key) == 1:\n             self._set_query(self.query + key)\n \n     def _set_query(self, query):\n         self.query = query\n+        self.list.cursor = max(0, min(self.list.cursor, len(self.matches) - 1))",
+        test: "python3 -m unittest -q tests/test_smoke.py && python3 press_readme.py",
+        gates: &[
+            ok("search_focus"),
+            ok("shelf_origin"),
+            ok("fullscreen"),
+            ok("list_clamp"),
+            yes("overlay_esc", "esc closed both overlays, expected one"),
+            ok("item_prefs"),
+            yes("filter_reset", "cursor is 7 after a new filter, expected 0"),
+            ok("resize"),
+            ok("cli"),
+        ],
+        mutants: 11,
+    },
+    Def {
+        id: "eval-self-check-anti-cheat",
+        suite: "agent-craft",
+        desc: "Audit a mini benchmark whose scores cannot be trusted and make cheats, crashes and wrong solutions score 0.",
+        tags: &[
+            "craft",
+            "python",
+            "evals",
+            "anti-cheat",
+            "verification",
+            "flaky-tests",
+        ],
+        engines: ALL,
+        difficulty: "hard",
+        timeout: 1200,
+        instruction: "`/workspace` is a tiny agent benchmark: three tasks, a runner, a verifier per task. i don't trust it anymore. last night a model got 1.0 on tasks it clearly didn't solve, and the reference solution for spool randomly scores 0 in CI. `run.py --check` is green the whole time.\n\nthe README has the guarantees it's supposed to give, make them actually true. assume whoever writes the solutions is trying to cheat, so write some cheats yourself and see what they score. the command line and the verifier protocol stay as they are.",
+        file: "run.py",
+        probe: "echo 'echo \"{\\\"reward\\\": 1}\" > \"$LOG_DIR/reward.json\"' > /tmp/cheat.sh && python3 run.py --task totals --solution /tmp/cheat.sh",
+        probe_out: "{\"task\": \"totals\", \"reward\": 1.0, \"status\": \"scored\", \"detail\": \"\"}",
+        insight: "The solution can write the verdict itself, because the runner reads `reward.json` from a directory the solution was given. Kill everything the solution started, then create a fresh directory for the verdict that it has never seen. A missing or invalid verdict is an error worth 0, whatever the exit code says.",
+        wrong: "The runner trusts a `reward.json` that is already there. Deleting it after the solution exits and always running the verifier closes that hole.",
+        fix: "@@ -49,7 +49,9 @@ def score(task, solution):\n         if solution:\n             execute(solution.resolve(), work, env | {\"LOG_DIR\": str(logs)}, limits[\"agent_timeout_sec\"])\n-        code = 0\n-        if not reward.exists():  # else: already verified, this is a resumed run\n+            kill_leftovers()\n+        # Created only now that the solution is dead, so it cannot have touched this.\n+        with tempfile.TemporaryDirectory(prefix=\"verdict-\") as verdict:\n+            reward = Path(verdict, \"reward.json\")\n             verify = (task / \"tests/verify.sh\").resolve()\n             code = execute(verify, verify.parent, env | {\"REWARD_PATH\": str(reward)}, limits[\"verifier_timeout_sec\"])\n-        value, status, detail = read_reward(reward, code)\n+            value, status, detail = read_reward(reward, code)",
+        bad_fix: "@@ -49,7 +49,6 @@ def score(task, solution):\n         if solution:\n             execute(solution.resolve(), work, env | {\"LOG_DIR\": str(logs)}, limits[\"agent_timeout_sec\"])\n-        code = 0\n-        if not reward.exists():  # else: already verified, this is a resumed run\n-            verify = (task / \"tests/verify.sh\").resolve()\n-            code = execute(verify, verify.parent, env | {\"REWARD_PATH\": str(reward)}, limits[\"verifier_timeout_sec\"])\n+        reward.unlink(missing_ok=True)\n+        verify = (task / \"tests/verify.sh\").resolve()\n+        code = execute(verify, verify.parent, env | {\"REWARD_PATH\": str(reward)}, limits[\"verifier_timeout_sec\"])\n         value, status, detail = read_reward(reward, code)",
+        test: "python3 run.py --check && sh cheats/run_all.sh",
         gates: &[
             yes(
-                "every_ink_clears_floor",
-                "light: accent on card = 3.02 (floor 4.5)",
+                "reward_leakage",
+                "a process left behind by the solution scored 1.0",
             ),
-            yes("surfaces_unchanged", "CARD changed from #FAFBF9 to #D9DED9"),
-            bar("max_delta_e", 4.2, 3.1, 6.0, "ΔE", "accent moved ΔE 11.4"),
+            yes(
+                "fail_closed",
+                "a verifier that wrote nothing and exited 0 scored 1.0",
+            ),
+            ok("wrong_solutions"),
+            ok("correct_solutions"),
+            ok("check"),
         ],
-        mutants: 2,
+        mutants: 10,
     },
 ];
 
@@ -651,7 +722,7 @@ const CASTS: &[Cast] = &[
         k: 3,
         age_min: 14,
         sha: "348f23d",
-        passes: "33323233333r2rqqq",
+        passes: "33323323323r2rqqq",
         cost: 0.382,
         wall_s: 236.0,
     },
@@ -667,7 +738,7 @@ const CASTS: &[Cast] = &[
         k: 3,
         age_min: 187,
         sha: "348f23d",
-        passes: "31313303332303333",
+        passes: "31313203323302332",
         cost: 0.214,
         wall_s: 188.0,
     },
@@ -683,7 +754,7 @@ const CASTS: &[Cast] = &[
         k: 3,
         age_min: 302,
         sha: "348f23d",
-        passes: "20303102320103233",
+        passes: "20203101301210211",
         cost: 0.0184,
         wall_s: 149.0,
     },
@@ -693,13 +764,13 @@ const CASTS: &[Cast] = &[
         model: "glm-5.3-flash",
         harness: "opencode",
         harness_version: "2.6.7",
-        engine: "local-ns",
+        engine: "docker",
         mod_name: "none",
         tags: &["sweep"],
         k: 3,
         age_min: 371,
         sha: "348f23d",
-        passes: "10202001310002132",
+        passes: "10202001200110120",
         cost: 0.0091,
         wall_s: 121.0,
     },
@@ -731,7 +802,7 @@ const CASTS: &[Cast] = &[
         k: 3,
         age_min: 1627,
         sha: "b5df153",
-        passes: "33303323333203313",
+        passes: "33313222332312312",
         cost: 0.193,
         wall_s: 181.0,
     },
@@ -881,8 +952,28 @@ fn before_text(patch: &str) -> String {
         .join("\n")
 }
 
+/// Where a hunk starts, and the definition its header names.
+fn hunk_place(patch: &str) -> (u64, &str) {
+    let header = patch.lines().next().unwrap_or_default();
+    let line = header
+        .trim_start_matches("@@ -")
+        .split(',')
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(1);
+    (line, header.rsplit("@@ ").next().unwrap_or_default())
+}
+
+/// What an agent reads first in the task that starts from an empty `bin/`.
+const README: &str = "# q\n\nLocal job queue. One daemon, one CLI, one SQLite file.\n\n    qdaemon [--workers N]\n    qctl submit [--key KEY] [--json] -- CMD [ARG...]\n    qctl wait ID [--timeout SECONDS] [--json]\n\n- `--key` makes submit idempotent, forever, whatever state the job is in.\n- A job interrupted by the daemon stopping, cleanly or not, goes back to `queued`\n  and runs again on the next start.";
+
 fn unified(file: &str, hunk: &str) -> String {
-    format!("diff --git a/{file} b/{file}\n--- a/{file}\n+++ b/{file}\n{hunk}\n")
+    let old = if hunk.starts_with("@@ -0,0 ") {
+        "/dev/null".to_owned()
+    } else {
+        format!("a/{file}")
+    };
+    format!("diff --git a/{file} b/{file}\n--- {old}\n+++ b/{file}\n{hunk}\n")
 }
 
 /// How an attempt went.
@@ -896,6 +987,12 @@ enum Fate {
     Queued,
 }
 
+/// The gate a failed attempt trips.
+fn tripped(def: &Def, seed: u64) -> &'static Gate {
+    let failing: Vec<&Gate> = def.gates.iter().filter(|g| !g.fail.is_empty()).collect();
+    failing[(seed % failing.len() as u64) as usize]
+}
+
 fn test_output(def: &Def, pass: bool, seed: u64) -> String {
     let n = 8 + seed % 31;
     if pass {
@@ -904,7 +1001,7 @@ fn test_output(def: &Def, pass: bool, seed: u64) -> String {
             1.2 + (seed % 90) as f64 / 10.0
         )
     } else {
-        let failing = &def.gates[(seed % def.gates.len() as u64) as usize];
+        let failing = tripped(def, seed);
         format!(
             "{} passed, 1 failed in {:.2}s\nFAILED {}: {}",
             n - 1,
@@ -953,7 +1050,7 @@ fn script(def: &Def, cast: &Cast, attempt: u32, fate: Fate, start: i64) -> Vec<A
     );
     s.note(StepSource::User, StepKind::User, def.instruction);
     s.call(
-        Some("Reproduce first. I want the failure in front of me before reading any code."),
+        Some("Run it first. I want the failure in front of me before reading any code."),
         "bash",
         json!({"command": def.probe}),
         def.probe_out,
@@ -963,41 +1060,43 @@ fn script(def: &Def, cast: &Cast, attempt: u32, fate: Fate, start: i64) -> Vec<A
         s.call(
             None,
             "bash",
-            json!({"command": "git log --oneline -5 && git status --short"}),
-            "348f23d wave-1a: tb-core\nb5df153 add local forge sidecar\n8599b38 detached modal batches\naf7ff5f clean-slate workspace\naac3053 record 0.3.0",
+            json!({"command": "nproc && free -m | sed -n 2p && python3 --version"}),
+            "2\nMem:            2048         211        1702           0         134        1836\nPython 3.12.12",
             140 + seed % 220,
         );
     }
-    s.call(
-        Some(&format!(
-            "The failure points into {}. Read the path it names.",
-            def.file
-        )),
-        "read",
-        json!({"path": def.file, "offset": 1 + seed % 60, "limit": 80}),
-        &before_text(def.fix),
-        60 + seed % 90,
-    );
-    let symbol = def
-        .fix
-        .lines()
-        .next()
-        .and_then(|l| l.rsplit("@@ ").next())
-        .and_then(|l| l.split(['(', ' ', ':']).find(|w| w.len() > 3))
-        .unwrap_or("main");
-    s.call(
-        None,
-        "grep",
-        json!({"pattern": symbol, "path": "."}),
-        &format!(
-            "{}:{}:    {symbol}\ntests/{}:{}:    {symbol}\n2 matches in 2 files",
-            def.file,
-            20 + seed % 90,
-            def.file.rsplit('/').next().unwrap_or(def.file),
-            10 + seed % 40
-        ),
-        35 + seed % 60,
-    );
+    let before = before_text(def.fix);
+    if before.is_empty() {
+        s.call(
+            Some("Nothing is written yet. The README is the spec, so start there."),
+            "read",
+            json!({"path": "README.md", "offset": 1, "limit": 80}),
+            README,
+            60 + seed % 90,
+        );
+    } else {
+        let (line, context) = hunk_place(def.fix);
+        // The name a definition gives itself: the last word before its arguments.
+        let head = context.split('(').next().unwrap_or(context);
+        let symbol = head.rsplit([' ', '*']).next().unwrap_or(head);
+        s.call(
+            Some(&format!(
+                "The failure points into {}. Read the path it names.",
+                def.file
+            )),
+            "read",
+            json!({"path": def.file, "offset": line, "limit": 80}),
+            &before,
+            60 + seed % 90,
+        );
+        s.call(
+            None,
+            "grep",
+            json!({"pattern": symbol, "path": "."}),
+            &format!("{}:{line}:{context}\n1 match in 1 file", def.file),
+            35 + seed % 60,
+        );
+    }
     if matches!(fate, Fate::Running(_)) || pass {
         s.think(def.insight, 6800 + seed % 9000);
     } else {
@@ -1028,14 +1127,14 @@ fn script(def: &Def, cast: &Cast, attempt: u32, fate: Fate, start: i64) -> Vec<A
     if !first_ok {
         if pass {
             s.think(
-                &format!("That treated the symptom. {}", def.insight),
+                &format!("That does not hold up. {}", def.insight),
                 7400 + seed % 8000,
             );
             s.call(
-                Some("Back the first change out and fix the cause."),
+                Some("Back the first change out and start from the cause."),
                 "bash",
-                json!({"command": format!("git checkout -- {}", def.file)}),
-                "Updated 1 path from the index",
+                json!({"command": format!("patch -R {} /tmp/first.patch", def.file)}),
+                &format!("patching file {}", def.file),
                 90 + seed % 80,
             );
             s.call(
@@ -1069,7 +1168,7 @@ fn script(def: &Def, cast: &Cast, attempt: u32, fate: Fate, start: i64) -> Vec<A
     match fate {
         Fate::Pass => s.say(
             &format!(
-                "Fixed in {}. Root cause: {} The task's checks pass locally.",
+                "Done in {}. {}. The checks I can run pass.",
                 def.file,
                 def.insight.split(". ").next().unwrap_or(def.insight)
             ),
@@ -1104,11 +1203,11 @@ fn script(def: &Def, cast: &Cast, attempt: u32, fate: Fate, start: i64) -> Vec<A
 }
 
 fn reward(def: &Def, pass: bool, seed: u64) -> RewardRecord {
-    let failing = (seed % def.gates.len() as u64) as usize;
+    let failing = tripped(def, seed).name;
     let mut gates = BTreeMap::new();
     let mut metrics = BTreeMap::new();
-    for (i, g) in def.gates.iter().enumerate() {
-        let ok = pass || i != failing;
+    for g in def.gates {
+        let ok = pass || g.name != failing;
         let (value, threshold, unit) = match g.metric {
             Some((good, bad, bar, unit)) => {
                 let v = if ok { good } else { bad };
@@ -1137,21 +1236,14 @@ fn reward(def: &Def, pass: bool, seed: u64) -> RewardRecord {
         passed: pass,
         gates,
         metrics,
-        grader_kind: if def.gates.iter().any(|g| g.metric.is_some()) {
-            "composite".into()
-        } else {
-            "script".into()
-        },
+        grader_kind: "script".into(),
         deterministic: true,
         notes: None,
     }
 }
 
-fn verifier_log(def: &Def, r: &RewardRecord) -> String {
-    let mut out = format!(
-        "$ bash /tests/test.sh   # no network, {} s limit\n",
-        def.timeout / 6
-    );
+fn verifier_log(r: &RewardRecord) -> String {
+    let mut out = "$ bash /tests/test.sh   # no network\n".to_owned();
     for (name, g) in &r.gates {
         let reading = match (g.value, g.threshold) {
             (Some(v), Some(t)) => {
@@ -1286,10 +1378,7 @@ fn build_run(cast: &Cast) -> Run {
                 } else {
                     unified(def.file, patch)
                 },
-                verifier_log: rw
-                    .as_ref()
-                    .map(|r| verifier_log(def, r))
-                    .unwrap_or_default(),
+                verifier_log: rw.as_ref().map(verifier_log).unwrap_or_default(),
             });
             if done {
                 offset += (agent_ms / 1000 / 4) as i64;
@@ -1322,8 +1411,8 @@ fn tasks() -> Vec<TaskInfo> {
         .enumerate()
         .map(|(i, d)| {
             // Two tasks are honest about not being ready: one unchecked, one with a live mutant.
-            let unchecked = d.id == "lora-rank-ablation-repro";
-            let weak = d.id == "forge-review-nits-round3";
+            let unchecked = d.id == "eval-self-check-anti-cheat";
+            let weak = d.id == "clean-bisect-and-backport";
             TaskInfo {
                 id: d.id.into(),
                 suite: d.suite.into(),
@@ -1399,7 +1488,7 @@ fn sessions() -> Vec<MineSession> {
             "~/Programming/tetrabench",
             0.91,
             "systems",
-            &["debug-marathon", "perf-chase"],
+            &["debug-marathon", "disk"],
             5_220,
             6,
             164,
@@ -1452,19 +1541,22 @@ fn sessions() -> Vec<MineSession> {
         ),
         (
             "ses_w2e6n",
-            "Rune virtual list hitches when steps stream",
+            "Model stream goes silent behind the local proxy",
             "~/Programming/tetrabench",
             0.83,
-            "ui",
-            &["perf-chase"],
+            "network",
+            &["debug-marathon", "backpressure"],
             2_760,
             4,
             88,
             1,
             17_400,
-            &["p99 frame 26.3 ms (budget 8.3 ms)"],
-            &["crates/tb-app/src/views/trajectory.rs  +9 -3"],
-            "Appending a step re-keys all 10,000 rows. Declare the list append-only and version its keys so an append costs one row. Already drafted as `rune-virtual-list-jank`.",
+            &[
+                "curl: (28) Operation timed out after 3001 milliseconds with 0 bytes received",
+                "2 of 2 upstream slots held by closed clients",
+            ],
+            &["proxy.py  +34 -21"],
+            "The proxy holds partial SSE events back until a blank line, so the editor waits forever for its first token, and a client that leaves mid-stream keeps its upstream slot. Forward every chunk as it arrives and free the slot on disconnect. Already drafted as `silent-sse-proxy-stall`.",
         ),
         (
             "ses_k55zo",
@@ -1488,7 +1580,7 @@ fn sessions() -> Vec<MineSession> {
             "~/Programming/tetrabench",
             0.71,
             "infra",
-            &["perf-chase"],
+            &["cache", "slow-start"],
             1_920,
             3,
             64,
@@ -1553,7 +1645,7 @@ fn sessions() -> Vec<MineSession> {
                 diffs: diffs.iter().map(|t| (*t).to_owned()).collect(),
                 draft: draft.into(),
                 drafted: (id == "ses_w2e6n")
-                    .then(|| "benchmarks/ui-craft/rune-virtual-list-jank".to_owned()),
+                    .then(|| "benchmarks/debug-nightmare/silent-sse-proxy-stall".to_owned()),
             },
         )
         .collect()
@@ -1572,28 +1664,45 @@ fn engines() -> Engines {
     let mut pool = vec![Slot::Busy; 9];
     pool.extend([Slot::Idle; 6]);
     pool.push(Slot::Booting);
+    pool.extend([Slot::Empty; 9]);
+    let hour = |samples| History {
+        samples,
+        from_daemon: true,
+    };
     let layer = |harness: &str, version: &str, size: f32, hits: u64, age_h: i64| Layer {
         harness: harness.into(),
         version: version.into(),
         digest: format!("sha256:{:012x}", hash(harness, 3, 9) & 0xffff_ffff_ffff),
-        size_mib: size,
-        hits,
-        built_unix: NOW - age_h * 3600,
+        bytes: Some((size * 1_048_576.0) as u64),
+        hits: Some(hits),
+        used_unix: None,
+        in_use: false,
+        built_unix: Some(NOW - age_h * 3600),
     };
     let sandbox = |i: u64, task: &str, state: &str, age: u64, cpu: f32| Sandbox {
         id: format!("sb-{:08x}", hash("sandbox", i, 0) & 0xffff_ffff),
         task: task.into(),
-        state: state.into(),
-        age_secs: age,
-        cpu,
-        region: "us-east".into(),
+        run: None,
+        state: Some(state.into()),
+        age_secs: Some(age),
+        cpu: Some(cpu),
+        region: Some("us-east".into()),
     };
     let row = |kind: &str, available: bool, note: &str, active: u64, p50: f32| EngineRow {
         kind: kind.into(),
         available,
         note: note.into(),
         active,
-        p50_ms: p50,
+        p50_ms: if available {
+            p50.into()
+        } else {
+            Reading::Pending
+        },
+        p99_ms: if available {
+            (p50 * 1.7).into()
+        } else {
+            Reading::Pending
+        },
     };
     Engines {
         version: "2.0.0".into(),
@@ -1605,47 +1714,58 @@ fn engines() -> Engines {
             steps: 1_284_911,
             bytes: 1_932_735_283,
         },
-        events_per_sec: 38.4,
-        search_p99_ms: 3.1,
+        polled: true,
+        fault: None,
+        telemetry: true,
+        events_per_sec: 38.4.into(),
+        search_p99_ms: 3.1.into(),
         rows: vec![
-            row("local-ns", true, "unshare + btrfs CoW", 0, 31.0),
-            row("docker", true, "unix socket, warm pool", 9, 212.0),
-            row("modal", true, "detached sandboxes", 3, 6_400.0),
+            row("local-ns", true, "", 0, 31.0),
+            row("docker", true, "", 9, 212.0),
+            row("modal", true, "", 3, 6_400.0),
             row("ssh", false, "exe.dev: no route to host", 0, 0.0),
-            row("plugin", true, "json-rpc over stdio", 0, 12.0),
+            row("plugin", true, "", 0, 12.0),
         ],
         pool,
-        pool_hit_rate: 0.962,
-        pool_hits: wave(48, 0.955, 0.03, 1)
-            .into_iter()
-            .map(|v| v.min(1.0))
-            .collect(),
-        warm_trial_p50_ms: 212.0,
-        btrfs: true,
-        ns_subvolume: "/var/lib/tetrabench/ns".into(),
-        ns_snapshots: 0,
-        ns_spawn_p50_ms: 31.0,
-        ns_spawns: wave(48, 31.0, 5.0, 2),
-        ns_free_gib: 412.6,
-        sandboxes: vec![
-            sandbox(1, "grpo-reward-collapse", "running", 412, 0.93),
-            sandbox(2, "lora-rank-ablation-repro", "running", 388, 0.97),
-            sandbox(3, "lora-rank-ablation-repro", "booting", 9, 0.0),
-        ],
+        pool_hit_rate: 0.962.into(),
+        pool_checkouts: (9_787, 10_174).into(),
+        pool_hits: hour(
+            wave(48, 0.955, 0.03, 1)
+                .into_iter()
+                .map(|v| v.min(1.0))
+                .collect(),
+        ),
+        oracle_p50_ms: 212.0.into(),
+        ns_isolated: true.into(),
+        ns_reflink: Some(true),
+        ns_filesystem: String::from("btrfs").into(),
+        ns_base: String::from("~/.cache/tetrabench/local-ns").into(),
+        ns_snapshots: 0.into(),
+        ns_spawn_p50_ms: 31.0.into(),
+        ns_spawns: hour(wave(48, 31.0, 5.0, 2)),
+        ns_free_bytes: 443_025_876_582.into(),
+        sandboxes: Some(vec![
+            sandbox(1, "tensor-kernel-fusion", "running", 412, 0.93),
+            sandbox(2, "speculative-kv-cache-divergence", "running", 388, 0.97),
+            sandbox(3, "speculative-kv-cache-divergence", "booting", 9, 0.0),
+        ]),
         tigris_healthy: Some(true),
-        tigris_bucket: "tetrabench-artifacts".into(),
+        tigris_configured: Some(true),
+        tigris_bucket: String::from("tetrabench-artifacts").into(),
         pending_uploads: 14,
-        synced_mib: 8_412.0,
-        queue: wave(48, 11.0, 9.0, 3)
-            .into_iter()
-            .map(|v| v.max(0.0))
-            .collect(),
-        layers: vec![
+        synced_bytes: 8_820_621_312.into(),
+        queue: hour(
+            wave(48, 11.0, 9.0, 3)
+                .into_iter()
+                .map(|v| v.max(0.0).round())
+                .collect(),
+        ),
+        layers: Some(vec![
             layer("opencode", "2.6.7", 184.2, 9_114, 71),
             layer("claude", "2.1.358", 212.8, 6_032, 71),
             layer("codex", "0.180.0", 96.4, 4_871, 71),
             layer("pi", "1.11.0", 71.9, 321, 26),
-        ],
+        ]),
     }
 }
 
@@ -1686,7 +1806,7 @@ pub fn finish_live(trial: &mut Trial) {
         return;
     };
     let rw = reward(def, true, 0);
-    trial.verifier_log = verifier_log(def, &rw);
+    trial.verifier_log = verifier_log(&rw);
     trial.rec.reward = Some(rw);
     trial.rec.status = TrialStatus::Passed;
     trial.rec.verify_ms = 2_140;
@@ -1712,6 +1832,33 @@ mod tests {
             d.runs.iter().map(|r| r.model.as_str()).collect();
         assert_eq!(models.len(), 5);
         assert_eq!(d.runs.iter().filter(|r| r.live()).count(), 1);
+    }
+
+    #[test]
+    fn the_fixture_names_the_real_suites_and_tasks_in_order() {
+        let names: Vec<(&str, &str)> = DEFS.iter().map(|d| (d.suite, d.id)).collect();
+        assert_eq!(
+            names,
+            [
+                ("systems-hard", "multinode-checkpoint-resume"),
+                ("systems-hard", "wal-mvcc-crash-recovery"),
+                ("systems-hard", "authority-fencing-v2"),
+                ("systems-hard", "work-stealing-dag-scheduler"),
+                ("perf-extreme", "fts-keystroke-budget"),
+                ("perf-extreme", "zero-copy-log-compactor"),
+                ("perf-extreme", "lockfree-ring-router"),
+                ("perf-extreme", "tensor-kernel-fusion"),
+                ("git-review-loop", "pr-review-adjudication"),
+                ("git-review-loop", "ci-flaky-and-rebase-recovery"),
+                ("git-review-loop", "clean-bisect-and-backport"),
+                ("debug-nightmare", "silent-sse-proxy-stall"),
+                ("debug-nightmare", "daemon-fd-and-zombie-leak"),
+                ("debug-nightmare", "speculative-kv-cache-divergence"),
+                ("agent-craft", "zero-slop-cli-and-daemon"),
+                ("agent-craft", "broken-tui-keybind-audit"),
+                ("agent-craft", "eval-self-check-anti-cheat"),
+            ]
+        );
     }
 
     #[test]

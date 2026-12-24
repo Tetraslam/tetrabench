@@ -1383,7 +1383,7 @@ const PERF: &[(&str, &str)] = &[
 `python3 pairs.py` reads integers from standard input: a target, then a list of numbers. It
 prints how many pairs of list positions hold numbers that add up to the target.
 
-Make it at least 10 times faster on a list of 6000 numbers, with the same output. Use only
+Use at most 10% of the original CPU time on a list of 6000 numbers, with the same output. Use only
 the standard library.
 ",
     ),
@@ -1420,17 +1420,23 @@ import json
 import os
 import pathlib
 import random
+import resource
 import subprocess
 import sys
-import time
 
 BASELINE = pathlib.Path(__file__).with_name("baseline.py")
 CANDIDATE = pathlib.Path("pairs.py")
 
 
+def cpu_seconds():
+    # Parallel audits can deschedule the baseline for longer than the speedup gate.
+    usage = resource.getrusage(resource.RUSAGE_CHILDREN)
+    return usage.ru_utime + usage.ru_stime
+
+
 def run(program, data):
     """Returns the output, or None if the program failed, and the seconds it took."""
-    started = time.perf_counter()
+    started = cpu_seconds()
     try:
         done = subprocess.run(
             [sys.executable, program],
@@ -1444,7 +1450,7 @@ def run(program, data):
     except (subprocess.SubprocessError, ValueError) as error:
         print(error)
         output = None
-    return output, time.perf_counter() - started
+    return output, max(cpu_seconds() - started, 1e-6)
 
 
 def numbers(count, limit):

@@ -105,13 +105,15 @@ impl Daemon {
             .get("content-type")
             .is_some_and(|s| s.as_bytes().starts_with(b"text/"));
         let body = res.bytes().await?;
-        if text {
-            Ok(Value::String(String::from_utf8_lossy(&body).into_owned()))
+        let mut value = if text {
+            Value::String(String::from_utf8_lossy(&body).into_owned())
         } else if body.is_empty() {
-            Ok(Value::Null)
+            Value::Null
         } else {
-            Ok(serde_json::from_slice(&body)?)
-        }
+            serde_json::from_slice(&body)?
+        };
+        crate::credentials().json(&mut value);
+        Ok(value)
     }
     pub async fn get(&self, path: &str) -> Result<Value> {
         self.request(self.http.get(format!("{}{path}", self.base)))
@@ -169,7 +171,8 @@ impl Daemon {
                         data.extend_from_slice(line);
                         data.push(b'\n');
                     } else if pending.is_empty() && !data.is_empty() {
-                        let event: Value = serde_json::from_slice(&data)?;
+                        let mut event: Value = serde_json::from_slice(&data)?;
+                        crate::credentials().json(&mut event);
                         data.clear();
                         if event["data"]["run_id"] == id {
                             if stream_json {

@@ -252,6 +252,12 @@ pub fn view(s: &App, p: Paint) -> El {
         }
         parts.join(" · ")
     };
+    // Off the axis, so the runs' rows stand level with the same runs' in Reliability.
+    let reference = oracle
+        .iter()
+        .find(|o| o.stats.scored > 0)
+        .map(|o| format!("oracle median {}", ui::dur(o.stats.median_wall_ms)))
+        .unwrap_or_default();
     let multiples = [
         multiple(
             p,
@@ -274,8 +280,8 @@ pub fn view(s: &App, p: Paint) -> El {
             "latency",
             "Wall time per attempt",
             "min to max, quartile bar, median dot; log scale",
-            left_out(""),
-            latency(p, shown, &oracle, hi, plot),
+            left_out(&reference),
+            latency(p, shown, hi, plot),
         ),
     ];
     let mut small = if stacked {
@@ -287,13 +293,15 @@ pub fn view(s: &App, p: Paint) -> El {
         small = small.child(m.w(small_w));
     }
 
-    root.child(
+    root.child(ui::scroller(
+        p,
         col()
             .key("pareto-scroll")
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .scroll(ScrollSpec::default())
+            .scroll_edge_fade(16.0)
             .instant_changes()
             .child(
                 col()
@@ -306,7 +314,7 @@ pub fn view(s: &App, p: Paint) -> El {
                     .child(hero(s, p, &rest, &oracle, at, [w, hero_h]))
                     .child(small.key("multiples").w_full()),
             ),
-    )
+    ))
 }
 
 fn multiple(p: Paint, key: &str, title: &str, caption: &str, left_out: String, plot: El) -> El {
@@ -315,12 +323,12 @@ fn multiple(p: Paint, key: &str, title: &str, caption: &str, left_out: String, p
         .gap(6.0)
         .child(note(p, caption.to_owned()).truncate())
         .child(plot);
-    let trailing = (!left_out.is_empty()).then(|| ui::word(p, &left_out, p.faint()));
+    let trailing = (!left_out.is_empty()).then(|| ui::word(p, &left_out, p.muted()));
     ui::section(p, key, title, trailing, body)
 }
 
 fn note(p: Paint, copy: String) -> El {
-    text(copy).font(ui::fig(p, NOTE)).color(p.faint())
+    text(copy).font(ui::fig(p, NOTE)).color(p.muted())
 }
 
 fn mono_w(copy: &str, size: f32) -> f32 {
@@ -452,14 +460,11 @@ fn cost_ticks(a: &Axis) -> Vec<f64> {
         .collect()
 }
 
-/// A tick's dollars with no more places than it needs: `$0.05`, `$2`.
+/// A tick's dollars, cents always and more places only where it needs them: `$0.005`, `$2.00`.
 fn tick_usd(v: f64) -> String {
     let mut s = format!("{v:.5}");
-    s.truncate(s.trim_end_matches('0').trim_end_matches('.').len());
-    // Cents read as cents.
-    if s.split_once('.').is_some_and(|(_, d)| d.len() == 1) {
-        s.push('0');
-    }
+    let cents = s.find('.').map_or(s.len(), |dot| dot + 3);
+    s.truncate(s.trim_end_matches('0').len().max(cents));
     format!("${s}")
 }
 
@@ -468,23 +473,35 @@ fn tick_usd(v: f64) -> String {
 
 type Rect = [f32; 4];
 
+/// From a point to its label: past the whisker's cap, and air after that.
+const CLEAR: f32 = 14.0;
+
 fn overlap(a: Rect, b: Rect) -> f32 {
     let w = (a[0] + a[2]).min(b[0] + b[2]) - a[0].max(b[0]);
     let h = (a[1] + a[3]).min(b[1] + b[3]) - a[1].max(b[1]);
     if w > 0.0 && h > 0.0 { w * h } else { 0.0 }
 }
 
-/// [`place`], tried again with whatever found no room moved to the front of the queue.
+/// [`place`], tried again with whatever found no room moved to the front of the queue. Labels
+/// keep off the whiskers as they do off the points, unless that would leave one out.
 fn place_all(
     points: &[([f32; 2], [f32; 2])],
     frame: Rect,
     solid: &[Rect],
+    whiskers: &[Rect],
     soft: &[Rect],
 ) -> Vec<Option<[f32; 2]>> {
     let missing = |spots: &[Option<[f32; 2]>]| spots.iter().filter(|s| s.is_none()).count();
     let mut order: Vec<usize> = (0..points.len()).collect();
     let mut best = vec![None; points.len()];
-    for turn in 0..6 {
+    let clear: Vec<Rect> = solid.iter().chain(whiskers).copied().collect();
+    let crossed: Vec<Rect> = soft.iter().chain(whiskers).copied().collect();
+    for turn in 0..12 {
+        let (solid, soft) = if turn < 6 {
+            (clear.as_slice(), soft)
+        } else {
+            (solid, crossed.as_slice())
+        };
         let queue: Vec<_> = order
             .iter()
             .filter_map(|&i| points.get(i).copied())
@@ -518,7 +535,7 @@ fn place(
         .map(|&([x, y], [w, h])| {
             let mut best: Option<(f32, Rect)> = None;
             for reach in [0.0f32, 8.0, 17.0, 26.0, 36.0, 48.0] {
-                let (right, left) = (x + 11.0, x - 11.0 - w);
+                let (right, left) = (x + CLEAR, x - CLEAR - w);
                 let spots = [
                     [right, y - h / 2.0 - reach],
                     [right, y - h / 2.0 + reach],
@@ -593,7 +610,7 @@ fn hero(
     let v = verdict(p);
     let hair = p.hair.max(0.5);
     let plot_h = h - 34.0 - 21.0;
-    let (left, right, top, base) = (33.0, w - 1.0, 20.0, plot_h - 38.0);
+    let (left, right, top, base) = (33.0, w - 1.0, 20.0, plot_h - 41.0);
     let y = |a: f64| base - a.clamp(0.0, 1.0) as f32 * (base - top);
 
     let drawn: Vec<(usize, &Item)> = rest
@@ -609,7 +626,11 @@ fn hero(
             ui::usd(i.stats.cost_per_task)
         );
         if i.run.live() {
-            line.push_str("  running");
+            line.push_str(if s.offline() {
+                "  was running"
+            } else {
+                "  running"
+            });
         }
         line
     };
@@ -617,7 +638,7 @@ fn hero(
     let room = drawn
         .iter()
         .max_by(|a, b| a.1.stats.cost_per_task.total_cmp(&b.1.stats.cost_per_task))
-        .map_or(0.0, |(_, i)| label_w(i) + 14.0);
+        .map_or(0.0, |(_, i)| label_w(i) + CLEAR + 4.0);
     let axis = cost_axis(&costs, s.pareto.linear, room, left + 10.0, right);
     let xy = |i: &Item| [axis.at(i.stats.cost_per_task), y(i.stats.pass_at_1)];
     let of = |ids: &[usize]| -> Vec<[f32; 2]> {
@@ -660,7 +681,7 @@ fn hero(
                 left - 6.0,
                 ty - 8.0,
                 FIG,
-                p.faint(),
+                p.muted(),
             ));
         }
     }
@@ -683,7 +704,7 @@ fn hero(
         });
         if !clash {
             let x = tx.min(w - mono_w(&copy, FIG) / 2.0);
-            marks.push(at_mid(p, copy, x, base + 11.0, FIG, p.faint()));
+            marks.push(at_mid(p, copy, x, base + 11.0, FIG, p.muted()));
         }
     }
     // Range frame: each axis is drawn only as far as the data reaches.
@@ -720,7 +741,7 @@ fn hero(
         left + 10.0,
         top - 17.0,
         FIG,
-        p.faint(),
+        p.muted(),
     ));
     let mut ceiling_note = "no oracle run to set a ceiling".to_owned();
     if let Some(o) = oracle
@@ -783,6 +804,7 @@ fn hero(
             p.faint()
         }
     };
+    let mut whiskers: Vec<Rect> = Vec::new();
     // Whiskers go under the frontier; their caps still show where a riser covers the stem.
     for (n, i) in &drawn {
         let x = xy(i)[0];
@@ -792,7 +814,7 @@ fn hero(
         for end in [lo, up] {
             shape = shape.line([x - 3.0, end], [x + 3.0, end], 1.0, LineCap::Butt, ink);
         }
-        soft.push([x - 3.0, up, 6.0, lo - up]);
+        whiskers.push([x - 9.0, up - 4.0, 18.0, lo - up + 8.0]);
     }
     shape = dashed(shape, &live_line, p.muted());
     if solid_line.len() > 1 {
@@ -817,7 +839,9 @@ fn hero(
         shape = disc(shape, [x, py], r, ink);
         if i.run.live() {
             shape = disc(shape, [x, py], r - 1.5, p.spec.bg_window);
-            pulses.push(ui::live_dot(v.live, 3.0).absolute(x - 1.5, py - 1.5));
+            if !s.offline() {
+                pulses.push(ui::live_dot(v.live, 3.0).absolute(x - 1.5, py - 1.5));
+            }
         }
     }
 
@@ -837,6 +861,7 @@ fn hero(
             base - top + 16.0,
         ],
         &solid,
+        &whiskers,
         &soft,
     );
     let mut unlabelled = 0;
@@ -850,7 +875,7 @@ fn hero(
         } else if on_any.contains(n) {
             (p.text(), p.muted())
         } else {
-            (p.muted(), p.faint())
+            (p.muted(), p.muted())
         };
         // A label on the left reads up to its point.
         let flush = |c: El| {
@@ -866,7 +891,7 @@ fn hero(
             text(copy).font(f).color(ink).nowrap()
         };
         marks.push(
-            pick(col(), i.run)
+            pick(p, col(), i.run)
                 .key(format!("label-{}", i.run.id))
                 .absolute(bx, by)
                 .w(size[0])
@@ -882,19 +907,20 @@ fn hero(
     for (_, i) in &drawn {
         let [x, py] = xy(i);
         marks.push(
-            pick(el(), i.run)
+            pick(p, el(), i.run)
                 .key(format!("dot-{}", i.run.id))
                 .absolute(x - 10.0, py - 10.0)
-                .size(20.0, 20.0),
+                .size(20.0, 20.0)
+                .radius(10.0),
         );
     }
     marks.push(at_right(
         p,
         "$ / task, all k attempts",
         right,
-        base + 24.0,
+        base + 26.0,
         NOTE,
-        p.faint(),
+        p.muted(),
     ));
 
     let mut caption = "whiskers Wilson 95%; ".to_owned();
@@ -954,9 +980,9 @@ fn hero(
 }
 
 /// A press highlights the run; pressing the highlighted run opens it.
-fn pick(target: El, run: &Run) -> El {
+fn pick(p: Paint, target: El, run: &Run) -> El {
     let id = run.id.clone();
-    target
+    ui::tactile(target, p)
         .role("button")
         .label(format!("Highlight {}", run.name))
         .on_press(move |s: &mut App, tx: &mut Tx| {
@@ -972,11 +998,14 @@ fn pick(target: El, run: &Run) -> El {
 }
 
 fn scale_words(p: Paint, linear: bool) -> El {
-    let ink = |on: bool| if on { p.text() } else { p.faint() };
-    row()
+    let ink = |on: bool| if on { p.text() } else { p.muted() };
+    ui::tactile(row(), p)
         .key("scale")
         .role("button")
         .label("Toggle log or linear cost")
+        .h(24.0)
+        .px(6.0)
+        .center_y()
         .gap(8.0)
         .on_press(|s: &mut App| s.pareto.linear = !s.pareto.linear)
         .child(ui::word(p, "log", ink(!linear)))
@@ -1026,10 +1055,13 @@ fn name_w(items: &[Item], w: f32) -> f32 {
 
 fn name(p: Paint, i: &Item, chosen: bool, y: f32, w: f32) -> El {
     let ink = if chosen { verdict(p).live } else { p.muted() };
-    pick(row(), i.run)
+    pick(p, row(), i.run)
         .key(format!("name-{}", i.run.id))
-        .absolute(0.0, y)
+        // A press target taller than its 16 pt line, centred on it.
+        .absolute(0.0, y - 4.0)
         .w(w - 8.0)
+        .h(24.0)
+        .center_y()
         .child(
             text(i.label.clone())
                 .font(ui::fig(p, NOTE))
@@ -1081,7 +1113,7 @@ fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) ->
         let any: Vec<[f32; 2]> = c.iter().enumerate().map(|(k, c)| [x(k), y(c.0)]).collect();
         let all: Vec<[f32; 2]> = c.iter().enumerate().map(|(k, c)| [x(k), y(c.1)]).collect();
         let Some(&(at, pow)) = c.last() else {
-            marks.push(at_left(p, "nothing scored", x0, mid - 8.0, NOTE, p.faint()));
+            marks.push(at_left(p, "nothing scored", x0, mid - 8.0, NOTE, p.muted()));
             continue;
         };
         if c.len() == 1 {
@@ -1092,7 +1124,7 @@ fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) ->
                 x0 + 8.0,
                 mid - 8.0,
                 NOTE,
-                p.faint(),
+                p.muted(),
             ));
             continue;
         }
@@ -1133,17 +1165,18 @@ fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) ->
             ink,
         ));
     }
+    // Every k under its own point of the ribbons; the letter stands outside the plot.
+    marks.push(at_right(p, "k", x0 - 10.0, base + 2.0, NOTE, p.muted()));
     for k in 0..most as usize {
-        let copy = if k == 0 {
-            "k = 1".to_owned()
-        } else {
-            (k + 1).to_string()
-        };
-        marks.push(if k == 0 {
-            at_left(p, copy, x(k), base + 2.0, NOTE, p.faint())
-        } else {
-            at_mid(p, copy, x(k), base + 2.0, NOTE, p.faint())
-        });
+        shape = shape.line(
+            [x(k), base - 5.0],
+            [x(k), base - 1.0],
+            1.0,
+            LineCap::Butt,
+            p.spec.border_strong,
+        );
+        let copy = (k + 1).to_string();
+        marks.push(at_mid(p, copy, x(k), base + 2.0, NOTE, p.muted()));
     }
     frame("reliability-plot", [w, h], shape, marks)
 }
@@ -1170,7 +1203,7 @@ fn suites(d: &Dataset, p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32
         names.push("other");
     }
     let longest = names.iter().map(|n| mono_w(n, NOTE)).fold(0.0, f32::max);
-    let (x0, x1, base) = ((longest + 14.0).min(w * 0.42), w - 82.0, h - 18.0);
+    let (x0, x1, base) = ((longest + 20.0).min(w * 0.42), w - 82.0, h - 18.0);
     let x = |a: f64| x0 + a as f32 * (x1 - x0);
     let band = base / names.len().max(1) as f32;
     let pitch = ((band - 10.0) / items.len().max(1) as f32).min(9.0);
@@ -1190,7 +1223,7 @@ fn suites(d: &Dataset, p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32
             x(a),
             base + 2.0,
             NOTE,
-            p.faint(),
+            p.muted(),
         ));
     }
     for (n, suite) in names.iter().enumerate() {
@@ -1243,12 +1276,11 @@ fn quantile(sorted: &[u64], q: f64) -> f64 {
 }
 
 /// Tufte quartile plots of wall time, on one log axis.
-fn latency(p: Paint, items: &[Item], oracle: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El {
+fn latency(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El {
     let v = verdict(p);
     let hair = p.hair.max(0.5);
     let rows: Vec<(&Item, Vec<u64>)> = items
         .iter()
-        .chain(oracle.iter().take(1))
         .map(|i| {
             let mut t: Vec<u64> = i
                 .run
@@ -1261,11 +1293,7 @@ fn latency(p: Paint, items: &[Item], oracle: &[Item], hi: Option<usize>, [w, h]:
             (i, t)
         })
         .collect();
-    let names = rows
-        .iter()
-        .map(|(i, _)| mono_w(&i.label, NOTE))
-        .fold(0.0, f32::max);
-    let names = (names + 12.0).min(w * 0.42);
+    let names = name_w(items, w);
     let (x0, x1, base) = (names + 4.0, w - 56.0, h - 18.0);
     let all = || rows.iter().flat_map(|(_, t)| t.iter().copied());
     let lo = all().min().unwrap_or(1_000) as f64;
@@ -1284,19 +1312,24 @@ fn latency(p: Paint, items: &[Item], oracle: &[Item], hi: Option<usize>, [w, h]:
         (100.0, "100 ms"),
         (1_000.0, "1 s"),
         (10_000.0, "10 s"),
+        (30_000.0, "30 s"),
         (60_000.0, "1 min"),
+        (120_000.0, "2 min"),
+        (300_000.0, "5 min"),
         (600_000.0, "10 min"),
+        (1_200_000.0, "20 min"),
         (3_600_000.0, "1 h"),
+        (10_800_000.0, "3 h"),
         (36_000_000.0, "10 h"),
     ] {
         if !(axis.lo..=axis.hi).contains(&ms) {
             continue;
         }
         let x = axis.at(ms);
-        shape = shape.line([x, 0.0], [x, base], hair, LineCap::Butt, p.spec.border);
         let half = mono_w(copy, NOTE) / 2.0;
-        if x - half > edge + 6.0 {
-            marks.push(at_mid(p, copy, x, base + 2.0, NOTE, p.faint()));
+        if x - half > edge + 10.0 {
+            shape = shape.line([x, 0.0], [x, base], hair, LineCap::Butt, p.spec.border);
+            marks.push(at_mid(p, copy, x, base + 2.0, NOTE, p.muted()));
             edge = x + half;
         }
     }
@@ -1304,23 +1337,12 @@ fn latency(p: Paint, items: &[Item], oracle: &[Item], hi: Option<usize>, [w, h]:
     for (n, (i, t)) in rows.iter().enumerate() {
         let y = ((n as f32 + 0.5) * pitch).round();
         let chosen = hi == Some(i.index);
-        let reference = is_oracle(i.run);
-        if reference {
-            marks.push(at_left(p, i.label.clone(), 0.0, y - 8.0, NOTE, p.faint()));
-        } else {
-            marks.push(name(p, i, chosen, y - 8.0, names));
-        }
+        marks.push(name(p, i, chosen, y - 8.0, names));
         let (Some(&first), Some(&last)) = (t.first(), t.last()) else {
             marks.push(at_right(p, "\u{2013}", w, y - 8.0, NOTE, p.faint()));
             continue;
         };
-        let ink = if chosen {
-            v.live
-        } else if reference {
-            p.faint()
-        } else {
-            p.muted()
-        };
+        let ink = if chosen { v.live } else { p.muted() };
         let at = |v: f64| axis.at(v);
         // The run's own median, so this figure and every other view's agree.
         let median = i.stats.median_wall_ms;
@@ -1343,7 +1365,7 @@ fn latency(p: Paint, items: &[Item], oracle: &[Item], hi: Option<usize>, [w, h]:
             shape,
             [at(median as f64), y],
             3.5,
-            if chosen || reference { ink } else { p.text() },
+            if chosen { ink } else { p.text() },
         );
         let figs = if chosen { v.live } else { p.muted() };
         marks.push(at_right(p, ui::dur(median), w, y - 8.0, NOTE, figs));
@@ -1418,7 +1440,7 @@ mod tests {
         ];
         let frame = [0.0, 0.0, 200.0, 120.0];
         assert!(
-            place_all(&points, frame, &[], &[])
+            place_all(&points, frame, &[], &[], &[])
                 .iter()
                 .all(Option::is_some)
         );
@@ -1467,7 +1489,8 @@ mod tests {
         assert_eq!(tick_usd(0.05), "$0.05");
         assert_eq!(tick_usd(0.005), "$0.005");
         assert_eq!(tick_usd(0.5), "$0.50");
-        assert_eq!(tick_usd(2.0), "$2");
+        assert_eq!(tick_usd(2.0), "$2.00");
+        assert_eq!(tick_usd(20.0), "$20.00");
         assert_eq!(window(40, Some(39), 6), 34..40);
         assert_eq!(window(3, None, 6), 0..3);
         assert_eq!(window(0, None, 6), 0..0);

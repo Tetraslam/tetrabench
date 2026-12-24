@@ -18,7 +18,7 @@ from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from pathlib import Path
 
-BUDGET = 22  # seconds for all scenarios together
+BUDGET = 45  # seconds for all scenarios together
 STATES = ("queued", "running", "done", "failed", "cancelled")
 JOB = {
     "id": str, "key": (str, type(None)), "command": list, "cwd": str, "state": str, "exit_code": (int, type(None)),

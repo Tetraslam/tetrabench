@@ -11,6 +11,8 @@ use crate::theme::BenchTheme;
 use crate::views::runs::Pane;
 use crate::{commands, data, overlays, parse, spec};
 
+mod mouse;
+
 fn key(k: Key) -> KeyEvent {
     KeyEvent {
         key: k,
@@ -279,7 +281,7 @@ fn a_live_cell_opens_the_running_attempt() {
     let tasks = r.app.data.matrix_tasks();
     let row = tasks
         .iter()
-        .position(|t| t == "grpo-reward-collapse")
+        .position(|t| t == "silent-sse-proxy-stall")
         .unwrap();
     r.keys("l");
     for _ in 0..row {
@@ -466,6 +468,244 @@ fn the_shortcuts_sheet_lists_every_workspace_key() {
     }
 }
 
+/// Presses `caps` on a fresh cockpit left as `ready` leaves it.
+fn sheet_key(caps: &[&str], ready: &dyn Fn(&mut App)) -> bool {
+    let mut r = Rig::new();
+    ready(&mut r.app);
+    let shift = caps.len() > 1 && caps[0] == "Shift";
+    let cap = caps[caps.len() - 1];
+    r.press(match cap {
+        "\u{21b5}" => key(Key::Enter),
+        "Esc" => key(Key::Escape),
+        "Tab" => key(Key::Tab),
+        "\u{2193}" => key(Key::Down),
+        c => {
+            let c = c.chars().next().unwrap();
+            ch(if shift { c } else { c.to_ascii_lowercase() })
+        }
+    })
+}
+
+#[test]
+fn every_key_on_the_sheet_does_something_where_the_sheet_says() {
+    let on = |view: View| move |s: &mut App| s.view = view;
+    let live = |s: &mut App| {
+        s.view = View::Trajectory;
+        crate::views::trajectory::scene_live(s);
+    };
+    let searched = |s: &mut App| {
+        s.view = View::Trajectory;
+        crate::views::trajectory::scene_search(s, "fsync");
+    };
+    for (group, keys) in overlays::SHORTCUTS.iter().flat_map(|c| c.iter()) {
+        for (caps, what) in keys.iter() {
+            let works = match (*group, *caps) {
+                // The field has its own keys, which `views::trajectory` tests in place.
+                ("Typing a search", _) => continue,
+                (_, ["Ctrl", c]) => Rig::new().press(ctrl(c.to_ascii_lowercase().parse().unwrap())),
+                ("Go to", [g, v]) => {
+                    let mut r = Rig::new();
+                    r.press(ch(g.to_ascii_lowercase().parse().unwrap()))
+                        && r.press(ch(v.to_ascii_lowercase().parse().unwrap()))
+                }
+                // Prev, next: either cap alone.
+                (_, [a, b]) if *a != "Shift" => {
+                    sheet_key(&[a], &on(View::Trajectory)) && sheet_key(&[b], &on(View::Trajectory))
+                }
+                ("Trajectory", caps) => sheet_key(caps, &live),
+                ("With a search on", caps) => sheet_key(caps, &searched),
+                ("Tasks & Mine", caps) | (_, caps @ ["Tab"]) => sheet_key(caps, &on(View::Tasks)),
+                (_, caps @ (["Esc"] | ["H"])) => sheet_key(caps, &|s| s.runs.pane = Pane::Matrix),
+                (_, caps) => sheet_key(caps, &on(View::Runs)),
+            };
+            assert!(works, "{group}: {caps:?} {what}");
+        }
+    }
+}
+
+/// What the hint bar says, without its caps.
+fn hinted(s: &App) -> Vec<&'static str> {
+    app::hint_list(s)
+        .into_iter()
+        .map(|(_, what)| what)
+        .collect()
+}
+
+#[test]
+fn the_hint_bar_follows_the_pane_and_the_state() {
+    let mut s = App::demo();
+    assert!(hinted(&s).starts_with(&["run", "matrix"]));
+    s.runs.pane = Pane::Matrix;
+    assert!(hinted(&s).starts_with(&["cell", "inspect"]));
+    s.data = data::Dataset::default();
+    s.conn = Conn::Online {
+        version: "2.0.0".into(),
+    };
+    assert_eq!(hinted(&s), ["copy command", "new run"]);
+    s.conn = Conn::Connecting { since: 0.0 };
+    assert!(hinted(&s).is_empty());
+}
+
+#[test]
+fn an_empty_bench_copies_the_command_it_suggests() {
+    let mut r = Rig::new();
+    r.app.data = data::Dataset::default();
+    let cmd = r.app.suggested().expect("a first command");
+    assert!(cmd.starts_with("tb run ") && cmd.ends_with("--oracle"));
+    let toasts = r.app.toasts.len();
+    r.keys("c");
+    assert_eq!(r.app.toasts.len(), toasts + 1, "copying says so");
+    assert!(App::demo().suggested().is_none());
+}
+
+#[test]
+fn offline_nothing_can_be_changed() {
+    let mut r = Rig::new();
+    r.app.conn = Conn::Offline {
+        attempt: 2,
+        error: "connection refused".into(),
+        retry_secs: 2.0,
+    };
+    assert!(r.app.data.runs[0].live());
+    r.keys("xx");
+    assert!(!r.app.cancel.is_armed());
+    assert_eq!(r.app.data.runs[0].status, RunStatus::Running);
+    r.keys("n");
+    assert_eq!(r.app.dialog, None);
+    // The keys are still shown, and shown not to work.
+    let dead: Vec<&str> = app::hint_list(&r.app)
+        .into_iter()
+        .filter(|h| !app::hint_works(&r.app, *h))
+        .map(|(_, what)| what)
+        .collect();
+    assert_eq!(dead, ["new run", "cancel"]);
+    // Nor does the button answer, though the snapshot can still be read.
+    let mut rt = runtime(r.app, WINDOW, true);
+    rt.frame(0.0);
+    rt.click("cancel-run");
+    rt.frame(0.1);
+    assert!(!rt.state.cancel.is_armed());
+    assert!(rt.state.data.runs[0].live());
+    assert!(
+        rt.elements()
+            .iter()
+            .any(|e| e.text.as_deref() == Some("WAS RUNNING"))
+    );
+}
+
+#[test]
+fn a_middling_window_keeps_the_runs_in_reach() {
+    let mut rt = runtime(App::demo(), (960.0, 640.0), true);
+    rt.frame(0.0);
+    assert_eq!(rt.state.nav_form(), app::NavForm::Rail);
+    rt.click("run-next");
+    rt.frame(0.1);
+    assert_eq!(rt.state.runs.run, 1);
+    for v in View::ALL {
+        rt.click(&format!("nav-{}", v.key()));
+        rt.frame(0.1);
+        assert_eq!(rt.state.view, v);
+    }
+    // Ctrl+B puts the rail away and brings it back.
+    rt.update(|s, tx| {
+        app::on_key(s, &ctrl('b'), tx);
+    });
+    rt.frame(0.2);
+    assert_eq!(rt.state.nav_form(), app::NavForm::Hidden);
+}
+
+/// How much of the element keyed `key` is on screen: its height, and the part of it shown.
+fn shown(rt: &Runtime<App>, key: &str) -> (f32, f32) {
+    let e = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.path.ends_with(&format!("/{key}")))
+        .unwrap_or_else(|| panic!("{key} is drawn"));
+    (e.rect[3], e.visible[3])
+}
+
+fn whole(rt: &Runtime<App>, key: &str) -> bool {
+    let (h, seen) = shown(rt, key);
+    seen >= h - 0.5
+}
+
+#[test]
+fn an_open_flip_leaves_the_others_in_sight() {
+    let mut app = App::demo();
+    app.view = View::Diff;
+    let mut rt = runtime(app, WINDOW, true);
+    for i in 0..4 {
+        rt.frame(f64::from(i) * 0.1);
+    }
+    let rows: Vec<String> = rt
+        .elements()
+        .into_iter()
+        .filter_map(|e| {
+            e.key
+                .filter(|k| k.starts_with("row-") || k.starts_with("group-"))
+        })
+        .collect();
+    assert!(rows.iter().any(|k| k == "group-IMPROVEMENTS"), "{rows:?}");
+    for key in &rows {
+        assert!(whole(&rt, key), "{key}: {:?}", shown(&rt, key));
+    }
+}
+
+#[test]
+fn no_task_detail_opens_on_a_sliced_row() {
+    for id in App::demo().data.tasks.iter().map(|t| t.id.clone()) {
+        let mut app = App::demo();
+        app.view = View::Tasks;
+        let mut rt = runtime(app, WINDOW, true);
+        rt.frame(0.0);
+        rt.click(&format!("task-{id}"));
+        for i in 1..5 {
+            rt.frame(f64::from(i) * 0.1);
+        }
+        let results: Vec<String> = rt
+            .elements()
+            .into_iter()
+            .filter_map(|e| {
+                e.key
+                    .filter(|k| k.starts_with("result-") && k != "result-rows")
+            })
+            .collect();
+        assert!(!results.is_empty(), "{id}");
+        for key in &results {
+            assert!(whole(&rt, key), "{id} {key}: {:?}", shown(&rt, key));
+        }
+        assert!(whole(&rt, "run-code"), "{id}: {:?}", shown(&rt, "run-code"));
+    }
+}
+
+#[test]
+fn a_tasks_detail_scrolls_to_its_last_line() {
+    for size in [WINDOW, (960.0, 640.0)] {
+        let mut app = App::demo();
+        app.view = View::Tasks;
+        let mut rt = runtime(app, size, true);
+        rt.frame(0.0);
+        // Over the detail in either arrangement: beside the list, or under it.
+        let (x, y) = (size.0 - 200.0, size.1 - 120.0);
+        for _ in 0..60 {
+            rt.wheel(x, y, -120.0);
+            rt.frame(1.0 / 60.0);
+            rt.settle_all();
+        }
+        let last = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.path.ends_with("/check-code"))
+            .expect("the check command is drawn");
+        assert!(last.visible[3] >= last.rect[3] - 0.5, "{size:?} {last:?}");
+        let foot = last.rect[1] + last.rect[3];
+        assert!(
+            foot < size.1 - 34.0 - 20.0,
+            "{size:?}: {foot} is clear of the hints"
+        );
+    }
+}
+
 #[test]
 fn the_palette_reaches_every_workspace_run_and_action() {
     let mut r = Rig::new();
@@ -519,7 +759,7 @@ fn the_new_run_sheet_writes_the_command_it_will_run() {
         Some(Dialog::NewRun),
         "an empty selector launches nothing"
     );
-    r.app.new_run.tasks = rune::TextEdit::new("@perf-chase");
+    r.app.new_run.tasks = rune::TextEdit::new("@perf-extreme");
     r.app.launch(&mut r.tx);
     assert_eq!(r.app.dialog, None);
 }
@@ -592,6 +832,9 @@ fn every_scene_named_in_the_brief_exists_and_draws() {
         "tasks",
         "mine",
         "engines",
+        "engines-online",
+        "engines-sparse",
+        "engines-down",
         "palette",
         "shortcuts",
         "empty",
@@ -607,6 +850,97 @@ fn every_scene_named_in_the_brief_exists_and_draws() {
         rt.frame(0.0);
         rt.frame(0.5);
         assert!(!rt.elements().is_empty(), "{name}");
+    }
+}
+
+/// Every string the engines workspace draws in `scene`.
+fn engines_copy(scene: &str, size: (f32, f32)) -> Vec<String> {
+    let (_, apply) = spec().scenes.iter().find(|(n, _)| *n == scene).unwrap();
+    let mut app = App::demo();
+    apply(&mut app);
+    let mut rt = runtime(app, size, true);
+    rt.frame(0.0);
+    let drawn = rt.elements();
+    drawn
+        .iter()
+        .filter_map(|e| e.text.as_deref().map(str::to_owned))
+        .collect()
+}
+
+#[test]
+fn engines_say_what_is_missing_instead_of_zero() {
+    for size in [WINDOW, (960.0, 640.0), MIN] {
+        let has = |copy: &[String], what: &str| copy.iter().any(|t| t.contains(what));
+        let sparse = engines_copy("engines-sparse", size);
+        let absent = sparse.iter().filter(|t| *t == "not reported").count();
+        assert!(absent >= 10, "{absent} of {sparse:?}");
+        for fake in ["0 ms", "0.0 ms", "0.0", "0 KiB", "0 of 0"] {
+            assert!(!sparse.iter().any(|t| t == fake), "{fake} in {sparse:?}");
+        }
+        assert!(has(&sparse, "collecting"));
+
+        let down = engines_copy("engines-down", size);
+        for said in [
+            "docker is down",
+            "modal is down",
+            "degraded",
+            "no layers baked",
+            "not configured",
+        ] {
+            assert!(has(&down, said), "{said} not in {down:?}");
+        }
+        assert!(!has(&down, "not reported"), "{down:?}");
+        // Off is a state of its own, not an empty queue being watched.
+        assert!(has(&down, "sync disabled") && !has(&down, "collecting"));
+
+        let online = engines_copy("engines-online", size);
+        assert!(!has(&online, "not reported"), "{online:?}");
+        assert!(has(&online, "41 of 47") && has(&online, "wal-mvcc-crash-recovery"));
+    }
+}
+
+#[test]
+fn engine_counts_agree_with_the_rows() {
+    for (scene, header, card) in [
+        ("engines", "1 engine down", "4/5 ready"),
+        ("engines-online", "2 engines down", "4/6 ready"),
+        ("engines-sparse", "3 engines down", "3/6 ready"),
+        ("engines-down", "5 engines down", "0/6 ready"),
+    ] {
+        let copy = engines_copy(scene, WINDOW);
+        let cells = |what: &str| copy.iter().filter(|t| *t == what).count();
+        let says = |what: String| copy.iter().any(|t| t.ends_with(&what));
+        let (ready, degraded, down) = (cells("ready"), cells("degraded"), cells("down"));
+        let all = ready + degraded + down;
+        assert!(
+            says(header.into()) && says(card.into()),
+            "{scene}: {copy:?}"
+        );
+        assert!(says(format!("{ready}/{all} ready")), "{scene}: {copy:?}");
+        assert!(header.starts_with(&down.to_string()), "{scene}");
+        assert_eq!(
+            degraded > 0,
+            says(format!("{degraded} degraded")),
+            "{scene}"
+        );
+    }
+}
+
+#[test]
+fn engine_scenes_agree_with_the_sidebar_on_what_is_running() {
+    for scene in [
+        "engines",
+        "engines-online",
+        "engines-sparse",
+        "engines-down",
+    ] {
+        let (_, apply) = spec().scenes.iter().find(|(n, _)| *n == scene).unwrap();
+        let mut app = App::demo();
+        apply(&mut app);
+        let live = app.data.runs.iter().filter(|r| r.live()).count() as u64;
+        assert_eq!(app.data.engines.active_runs, live, "{scene}");
+        let working = app.data.engines.rows.iter().any(|r| r.active > 0);
+        assert_eq!(working, live > 0, "{scene}");
     }
 }
 

@@ -165,7 +165,7 @@ def unreleased(text):
     return {line.strip() for line in m[1].splitlines() if line.strip()} if m else set()
 
 
-def grade(doc, repo, meta):
+def grade(doc, repo, meta, gates=None):
     failures = []
 
     def gate(name, check, *args):
@@ -173,8 +173,21 @@ def grade(doc, repo, meta):
             check(*args)
         except AssertionError as e:
             failures.append(f"{name}: {e}")
+            if gates is not None:
+                gates[name] = {
+                    "passed": False,
+                    "message": re.sub(r"\s*\n\s*", " | ", str(e))[:1000],
+                }
         except Exception as e:
             failures.append(f"{name}: {type(e).__name__}: {e}")
+            if gates is not None:
+                gates[name] = {
+                    "passed": False,
+                    "message": re.sub(r"\s*\n\s*", " | ", f"{type(e).__name__}: {e}")[:1000],
+                }
+        else:
+            if gates is not None:
+                gates[name] = {"passed": True}
 
     state, refs = doc["state"], doc["events"][-1]["data"]["refs"]["app"]
     tips = {branch: refs.get(f"refs/heads/{branch}") for branch in LINES}

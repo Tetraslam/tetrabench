@@ -58,9 +58,19 @@ impl Default for EngineRegistry {
 
 impl EngineRegistry {
     pub fn new(config: EngineConfig) -> Self {
+        Self::with_docker(config, DockerEngine::default().wait_on_destroy())
+    }
+
+    /// Enable background removal only for a lifecycle owner that calls
+    /// `docker().shutdown()` before exiting the runtime.
+    pub fn for_daemon() -> Self {
+        Self::with_docker(EngineConfig::default(), DockerEngine::default())
+    }
+
+    fn with_docker(config: EngineConfig, docker: DockerEngine) -> Self {
         Self {
             local_ns: Arc::default(),
-            docker: Arc::default(),
+            docker: Arc::new(docker),
             modal: Arc::default(),
             ssh: Arc::new(SshEngine::new(config.ssh_host)),
             plugin: Arc::new(PluginEngine::new(config.plugin, config.plugin_args)),

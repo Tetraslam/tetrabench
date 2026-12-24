@@ -165,18 +165,30 @@ async fn warm_oracle_trial_with_isolated_verifier() {
             .unwrap();
         let graded = started.elapsed();
         assert_eq!(fx.leftovers().await, 2, "checkout must not boot anything");
+        assert_eq!(fx.engine.pool_stats().busy, 2);
         let teardown = Instant::now();
-        let (a, b) = tokio::join!(sandbox.destroy(), grader.destroy());
-        a.unwrap();
-        b.unwrap();
-        timings.push((graded, checkout, teardown.elapsed()));
+        grader.destroy().await.unwrap();
+        let deferred = teardown.elapsed();
+        sandbox.destroy().await.unwrap();
+        let waited = teardown.elapsed();
+        fx.engine.drain_cleanup().await.unwrap();
+        timings.push((graded, checkout, deferred, waited, teardown.elapsed()));
         assert_eq!(fs::read_to_string(&reward).unwrap(), "{\"reward\":1}");
         assert_eq!(fx.leftovers().await, 0);
     }
     timings.sort();
-    for (graded, checkout, teardown) in &timings {
-        eprintln!("graded {graded:?}, of which checkout {checkout:?}; teardown {teardown:?}");
+    for (graded, checkout, deferred, waited, gone) in &timings {
+        eprintln!(
+            "graded {graded:?}, of which checkout {checkout:?}; \
+             verifier destroy {deferred:?}, agent with key {waited:?}, all gone {gone:?}"
+        );
     }
+    let counters = fx.engine.pool_counters();
+    assert_eq!((counters.hits, counters.misses), (10, 0));
+    assert_eq!(
+        (counters.booting, counters.images, counters.reaping),
+        (0, 1, 0)
+    );
     let pool = fx.engine.health().await.unwrap().pool.unwrap();
     assert_eq!((pool.idle, pool.busy), (0, 0));
 }
@@ -234,7 +246,7 @@ async fn cancel_removes_idle_busy_booting_and_orphaned_containers() {
         .prepare(fx.request("resumed", SandboxPhase::Agent))
         .await
         .unwrap();
-    resumed.destroy().await.unwrap();
+    resumed.destroy_and_wait().await.unwrap();
     assert_eq!(fx.leftovers().await, 0);
 }
 
@@ -277,7 +289,7 @@ async fn exec_streams_live_and_timeout_keeps_files_readable() {
         !survivors.contains("sleep 60") && survivors.contains("kept"),
         "{survivors}"
     );
-    sandbox.destroy().await.unwrap();
+    sandbox.destroy_and_wait().await.unwrap();
     assert_eq!(fx.leftovers().await, 0);
 }
 
@@ -357,4 +369,184 @@ async fn concurrent_misses_build_once_and_unsupported_requests_fail_closed() {
     req.network = NetworkPolicy::Allowlist(vec!["example.com".into()]);
     assert!(fx.engine.prepare(req).await.is_err());
     assert_eq!(fx.leftovers().await, 0);
+}
+
+#[test]
+fn only_harmless_variables_allow_deferred_removal() {
+    let env = |name: &str| BTreeMap::from([(name.to_owned(), "x".to_owned())]);
+    assert!(!may_hold_secrets(&BTreeMap::new()));
+    assert!(!may_hold_secrets(&env("TB_REWARD_DIR")));
+    assert!(may_hold_secrets(&env("OPENAI_API_KEY")));
+    assert!(may_hold_secrets(&env("TB_UNKNOWN")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sandboxes_with_credentials_are_gone_when_destroy_returns() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let secret = fx.dir.path().join("key");
+    fs::write(&secret, "s3cret").unwrap();
+    fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let mut mounted = fx.request("mounted", SandboxPhase::Agent);
+    mounted.mounts.push(MountSpec {
+        src: secret,
+        dst: "/run/key".into(),
+        read_only: true,
+        secret: true,
+    });
+    let mut env = fx.request("env", SandboxPhase::Agent);
+    env.env.insert("AGENT_KEY".into(), "s3cret".into());
+    for req in [mounted, env] {
+        let sandbox = fx.engine.prepare(req).await.unwrap();
+        sandbox.destroy().await.unwrap();
+        assert_eq!(fx.leftovers().await, 0);
+    }
+
+    // The daemon passes keys to the agent process only.
+    let sandbox = fx
+        .engine
+        .prepare(fx.request("exec", SandboxPhase::Agent))
+        .await
+        .unwrap();
+    let mut cmd = ExecRequest::shell("true");
+    cmd.env.insert("AGENT_KEY".into(), "s3cret".into());
+    sandbox.exec(cmd).await.unwrap();
+    sandbox.destroy().await.unwrap();
+    assert_eq!(fx.leftovers().await, 0);
+
+    // Waiting still works after the removal was handed over.
+    let sandbox = fx
+        .engine
+        .prepare(fx.request("plain", SandboxPhase::Agent))
+        .await
+        .unwrap();
+    sandbox.destroy().await.unwrap();
+    sandbox.destroy_and_wait().await.unwrap();
+    assert_eq!(fx.leftovers().await, 0);
+    assert_eq!(fx.engine.pool_stats().busy, 0);
+    // A one-shot CLI has no shutdown hook after `destroy`.
+    let sandbox = crate::EngineRegistry::default()
+        .get("docker")
+        .unwrap()
+        .prepare(fx.request("one-shot", SandboxPhase::Agent))
+        .await
+        .unwrap();
+    sandbox.destroy().await.unwrap();
+    assert_eq!(fx.leftovers().await, 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cleanup_survives_dropped_callers_and_failed_removals() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let engine = &fx.engine;
+    for trial in ["a", "b", "c"] {
+        let warm = fx.request(trial, SandboxPhase::Agent);
+        assert!(engine.warm(&warm).await.unwrap());
+    }
+    assert_eq!(engine.pool_stats().idle, 3);
+    engine.finish_run("another-run");
+    assert_eq!(engine.pool_stats().idle, 3);
+    engine.finish_run(&fx.run_id);
+    let counters = engine.pool_counters();
+    assert_eq!((engine.pool_stats().idle, counters.reaping), (0, 3));
+    // An abandoned wait must not abandon the removals.
+    let _ = tokio::time::timeout(Duration::from_millis(1), engine.drain_cleanup()).await;
+    engine.drain_cleanup().await.unwrap();
+    assert_eq!(fx.leftovers().await, 0);
+
+    // A caller that gives up during the boot still gets its container removed.
+    for wait in [5, 40, 150] {
+        let req = fx.request(&format!("abandoned-{wait}"), SandboxPhase::Agent);
+        let boot = tokio::time::timeout(Duration::from_millis(wait), engine.prepare(req)).await;
+        drop(boot);
+        engine.drain_cleanup().await.unwrap();
+        assert_eq!(fx.leftovers().await, 0, "gave up after {wait} ms");
+    }
+
+    // Dropped with no runtime around: recorded as failed, then retried.
+    let sandbox = engine
+        .prepare(fx.request("outside", SandboxPhase::Agent))
+        .await
+        .unwrap();
+    std::thread::spawn(move || drop(sandbox)).join().unwrap();
+    assert_eq!(
+        (engine.pool_counters().reaping, fx.leftovers().await),
+        (1, 1)
+    );
+    engine.drain_cleanup().await.unwrap();
+    assert_eq!(
+        (engine.pool_counters().reaping, fx.leftovers().await),
+        (0, 0)
+    );
+
+    // Sandboxes that were already destroyed are waited for but not reported.
+    let sandbox = engine
+        .prepare(fx.request("destroyed", SandboxPhase::Agent))
+        .await
+        .unwrap();
+    sandbox.destroy().await.unwrap();
+    let report = engine.cancel_run(&fx.run_id).await.unwrap();
+    assert_eq!((report.cancelled, report.errors.len()), (0, 0));
+    assert_eq!(fx.leftovers().await, 0);
+
+    engine
+        .warm(&fx.request("idle", SandboxPhase::Agent))
+        .await
+        .unwrap();
+    engine.shutdown().await.unwrap();
+    assert_eq!(fx.leftovers().await, 0);
+    let late = engine
+        .prepare(fx.request("late", SandboxPhase::Agent))
+        .await;
+    assert!(late.is_err());
+    assert_eq!(fx.leftovers().await, 0);
+}
+
+#[tokio::test]
+async fn drain_waits_for_a_boot_that_was_only_queued() {
+    // No daemon needed: the permit is what every boot takes before it is spawned.
+    let reaper = Arc::new(Reaper::new(Api::new("/nonexistent.sock".into())));
+    let permit = reaper.boot_permit().await.unwrap();
+    let owner = reaper.clone();
+    reaper.spawn(&Handle::current(), async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        // Cannot succeed without a daemon, so it must show up in the drain.
+        owner.bury("queued");
+        drop(permit);
+    });
+    let error = reaper.drain().await.unwrap_err().to_string();
+    assert!(error.contains("queued"), "{error}");
+    assert!(reaper.has_failed("queued"));
+    // Dropping a close half way loses nothing, and a finished one joins every task.
+    let _ = tokio::time::timeout(Duration::ZERO, reaper.close()).await;
+    assert!(reaper.close().await.is_err());
+    assert_eq!((reaper.running(), reaper.len()), (0, 1));
+    assert!(reaper.boot_permit().await.is_err());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_remembered_image_that_was_deleted_is_rebuilt() {
+    let Some(fx) = Fixture::new().await else {
+        return;
+    };
+    let dockerfile = fx.dir.path().join("environment/Dockerfile");
+    let unique = format!("FROM python:3.12-slim\nRUN echo {} > /id\n", fx.run_id);
+    fs::write(dockerfile, unique).unwrap();
+    for trial in ["first", "second"] {
+        let req = fx.request(trial, SandboxPhase::Agent);
+        let source = image::source(&req).unwrap();
+        let sandbox = fx.engine.prepare(req).await.unwrap();
+        sandbox.destroy_and_wait().await.unwrap();
+        let limit = Duration::from_secs(120);
+        let id = fx.engine.inner.images.ensure(&source, limit).await.unwrap();
+        let path = format!("/images/{id}?force=1");
+        let api = &fx.engine.inner.api;
+        api.call(Method::DELETE, &path, None).await.unwrap();
+    }
+    assert_eq!(fx.engine.pool_counters().misses, 2);
 }

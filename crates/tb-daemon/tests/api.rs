@@ -131,6 +131,33 @@ struct Events {
     pending: Vec<u8>,
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "loopback latency measurement"]
+async fn step_broadcast_to_http_chunk() -> Result<()> {
+    let fixture = Fixture::new().await?;
+    let mut stream = Events::open(&fixture).await?;
+    let mut times = Vec::new();
+    for seq in 1..=1000 {
+        let event = DaemonEvent::TrialStep {
+            run_id: "run".into(),
+            trial_id: "trial".into(),
+            step: Box::new(AtifStep::new(seq, StepKind::Assistant, "a".repeat(1024))),
+        };
+        let start = std::time::Instant::now();
+        fixture.state.emit(event);
+        let reply = stream.next().await?;
+        times.push(start.elapsed());
+        assert!(matches!(reply, DaemonEvent::TrialStep {step, ..} if step.step_id == seq));
+    }
+    times.sort();
+    eprintln!(
+        "broadcast through HTTP and JSON decode: n=1000 p50 {:?} p99 {:?} max {:?}",
+        times[499], times[989], times[999]
+    );
+    assert!(times[989] < Duration::from_millis(16));
+    Ok(())
+}
+
 impl Events {
     async fn open(f: &Fixture) -> Result<Self> {
         let response = f
@@ -377,6 +404,84 @@ async fn sql_is_read_only_and_tasks_are_discovered() -> Result<()> {
         .await?;
     assert_eq!(rows.rows.len(), 2);
     assert!(rows.truncated);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn engines_report_measured_telemetry() -> Result<()> {
+    let f = Fixture::new().await?;
+    let before: serde_json::Value = f.get("/engines").await?;
+    let empty = &before["telemetry"];
+    // Nothing has been measured, which must not read as zero.
+    assert!(empty["search_p99_ms"].is_null(), "{empty}");
+    assert!(empty["docker"]["oracle_trial_p50_ms"].is_null());
+    assert_eq!(empty["latency"], serde_json::json!({}));
+    assert_eq!(empty["layers"], serde_json::json!([]));
+    for counter in ["hits", "misses", "booting", "images", "reaping"] {
+        assert_eq!(empty["docker"][counter], 0, "{counter}");
+    }
+    assert!(empty["docker"]["hit_rate"].is_null());
+    let health: HealthResponse = f.get("/health").await?;
+    assert_eq!(health.pools.len(), 1);
+    assert_eq!(health.pools[0].engine, "docker");
+    assert!(health.pools[0].capacity > 0);
+    assert_eq!(empty["storage"]["configured"], false);
+    assert_eq!(empty["storage"]["synced_bytes"], 0);
+
+    let mut events = Events::open(&f).await?;
+    let id = f.create(&["alpha"]).await?;
+    assert_eq!(events.finish(&id).await?.passed, 1);
+    let _: Vec<SearchHit> = f.get("/search?q=solving").await?;
+    let modal = RunRecord {
+        run_id: "remote".into(),
+        status: RunStatus::Running,
+        spec: RunSpec {
+            tasks: vec!["alpha".into()],
+            engine: "modal".into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    f.state.db.upsert_run(&modal)?;
+    let mut trial = modal.spec.expand(&modal.run_id)?.next().unwrap();
+    trial.status = TrialStatus::Preparing;
+    trial.started_at = Some("2026-01-01T00:00:00Z".into());
+    f.state.db.upsert_trial(&trial)?;
+
+    let after: serde_json::Value = f.get("/engines").await?;
+    let t = &after["telemetry"];
+    let positive = |value: &serde_json::Value| value.as_f64().is_some_and(|v| v > 0.);
+    for phase in ["setup", "agent", "verify"] {
+        let phase = &t["latency"]["local-ns"][phase];
+        assert_eq!(phase["samples"], 1, "{t}");
+        assert!(
+            positive(&phase["p50_ms"]) && positive(&phase["p99_ms"]),
+            "{t}"
+        );
+    }
+    assert_eq!(
+        t["setup_p50_ms"]["local-ns"],
+        t["latency"]["local-ns"]["setup"]["p50_ms"]
+    );
+    assert_eq!(t["local_ns"]["namespaces"], true);
+    assert!(t["local_ns"]["reflink"].is_boolean());
+    assert!(positive(&t["search_p99_ms"]), "{t}");
+    assert!(positive(&t["local_ns"]["spawn_p50_ms"]), "{t}");
+    assert!(positive(&t["local_ns"]["free_bytes"]), "{t}");
+    assert!(t["local_ns"]["filesystem"].is_string());
+    // Probed for the first request; the second one came too soon after it.
+    assert_eq!(t["local_ns"]["spawns_ms"].as_array().unwrap().len(), 1);
+    let remote = &t["modal"]["in_flight"][0];
+    assert_eq!(remote["trial_id"], trial.trial_id);
+    assert!(positive(&remote["age_secs"]));
+
+    // Clients that only know the frozen contract still parse it.
+    let status: EngineStatusResponse = serde_json::from_value(after)?;
+    let modal = status.engines.iter().find(|e| e.kind == "modal").unwrap();
+    assert_eq!(modal.active, 1);
+    let docker = status.engines.iter().find(|e| e.kind == "docker").unwrap();
+    // With or without a Docker daemon on this machine.
+    assert!(docker.pool.is_some());
     Ok(())
 }
 

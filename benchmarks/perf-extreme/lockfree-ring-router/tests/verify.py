@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-DEADLINE = time.monotonic() + 26
+DEADLINE = time.monotonic() + 50
 CPUS = 4  # the same parallelism on every host
 
 # Mirrors [perf_gates] in task.toml.

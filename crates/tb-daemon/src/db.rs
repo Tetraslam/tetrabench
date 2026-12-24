@@ -35,7 +35,7 @@ use tb_core::{
     task::TaskSpec,
 };
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const MAX_IDLE_READERS: usize = 8;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -64,6 +64,15 @@ const RANK_WINDOW: usize = 512;
 /// for a word in all of 100k steps. Phrases more common than this are left out
 /// of the ranking (never out of the match); they would barely affect it.
 const COMMON_PHRASE: usize = 2048;
+
+/// Each prefix index also serves words one letter shorter. Without one, FTS5 merges
+/// the matches of every word that starts with the prefix, up to 100 ms for 100k steps.
+const SEARCH_INDEX: &str = "
+CREATE VIRTUAL TABLE steps_fts USING fts5(
+  scope, body, content='documents', content_rowid='doc_id', prefix='3 5 7',
+  tokenize='unicode61 remove_diacritics 2'
+);
+";
 
 const SCHEMA: &str = "
 CREATE TABLE counters(
@@ -232,10 +241,6 @@ CREATE TABLE documents(
 CREATE INDEX documents_trial ON documents(trial_id, source, step_id, chunk);
 CREATE INDEX documents_task ON documents(task_key);
 
-CREATE VIRTUAL TABLE steps_fts USING fts5(
-  scope, body, content='documents', content_rowid='doc_id', prefix='3',
-  tokenize='unicode61 remove_diacritics 2'
-);
 CREATE TRIGGER documents_ai AFTER INSERT ON documents BEGIN
   INSERT INTO steps_fts(rowid, scope, body) VALUES(new.doc_id, new.scope, new.body);
 END;
@@ -314,6 +319,26 @@ fn not_found(kind: &'static str, id: &str) -> anyhow::Error {
         id: id.into(),
     }
     .into()
+}
+
+/// How long one finished trial took.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Timing {
+    pub engine: String,
+    pub harness: String,
+    pub passed: bool,
+    pub setup_ms: u64,
+    pub agent_ms: u64,
+    pub verify_ms: u64,
+}
+
+/// A started trial of a running run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StartedTrial {
+    pub trial_id: String,
+    pub run_id: String,
+    pub task_id: String,
+    pub started_at: Option<String>,
 }
 
 #[derive(Clone)]
@@ -783,6 +808,50 @@ impl Db {
         })
     }
 
+    /// Finished trials among the `limit` most recently added ones.
+    pub fn recent_timings(&self, limit: usize) -> Result<Vec<Timing>> {
+        self.read(|tx| {
+            // The inner limit bounds the scan, however few trials have finished.
+            let mut query = tx.prepare_cached(
+                "SELECT engine, harness, passed, setup_ms, agent_ms, verify_ms
+                 FROM (SELECT * FROM trials ORDER BY trial_key DESC LIMIT ?1) WHERE finished",
+            )?;
+            let rows = query.query_map([sql_len(limit)], |row| {
+                Ok(Timing {
+                    engine: row.get(0)?,
+                    harness: row.get(1)?,
+                    passed: row.get(2)?,
+                    setup_ms: row.get(3)?,
+                    agent_ms: row.get(4)?,
+                    verify_ms: row.get(5)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
+    /// Trials on `engine` that were started and have no result yet, oldest first.
+    pub fn trials_in_flight(&self, engine: &str) -> Result<Vec<StartedTrial>> {
+        self.read(|tx| {
+            let mut query = tx.prepare_cached(
+                "SELECT t.trial_id, t.run_id, t.task_id, t.started_at
+                 FROM runs r JOIN trials t ON t.run_id = r.run_id
+                 WHERE r.status = 'running' AND r.engine = ?1
+                   AND NOT t.finished AND t.status <> 'queued'
+                 ORDER BY t.started_at, t.trial_id",
+            )?;
+            let rows = query.query_map([engine], |row| {
+                Ok(StartedTrial {
+                    trial_id: row.get(0)?,
+                    run_id: row.get(1)?,
+                    task_id: row.get(2)?,
+                    started_at: row.get(3)?,
+                })
+            })?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+
     /// `bytes` covers the database and its write-ahead log.
     pub fn stats(&self) -> Result<DbStats> {
         let mut wal = self.inner.path.clone().into_os_string();
@@ -837,37 +906,63 @@ impl Db {
 
             let mut place =
                 tx.prepare_cached("SELECT trial_id, step_id FROM documents WHERE doc_id = ?1")?;
-            let mut detail = tx.prepare_cached(
-                "SELECT d.run_id, d.trial_id, d.task_id, d.step_id, d.source,
-                   snippet(steps_fts, 1, '', '', '…', 24)
-                 FROM steps_fts JOIN documents d ON d.doc_id = steps_fts.rowid
-                 WHERE steps_fts MATCH ?1 AND steps_fts.rowid = ?2",
-            )?;
             // A long step has several chunks but should be one hit.
             let mut seen = HashSet::new();
-            let mut hits = Vec::with_capacity(limit.min(ranked.len()));
+            let mut best = Vec::with_capacity(limit.min(ranked.len()));
             for (doc, rank) in ranked {
                 let (trial, step): (Option<String>, Option<u64>) =
                     place.query_row([doc], |row| Ok((row.get(0)?, row.get(1)?)))?;
                 if step.is_some() && !seen.insert((trial, step)) {
                     continue;
                 }
-                hits.push(detail.query_row(params![expr, doc], |row| {
-                    Ok(SearchHit {
-                        run_id: row.get(0)?,
-                        trial_id: row.get(1)?,
-                        task_id: row.get(2)?,
-                        step_id: row.get(3)?,
-                        source: row.get(4)?,
-                        snippet: row.get(5)?,
-                        rank,
-                    })
-                })?);
-                if hits.len() == limit {
+                best.push((doc, rank));
+                if best.len() == limit {
                     break;
                 }
             }
-            Ok(hits)
+            let docs = || best.iter().map(|(doc, _)| *doc);
+            let (Some(oldest), Some(newest)) = (docs().min(), docs().max()) else {
+                return Ok(Vec::new());
+            };
+            // One pass over at most RANK_WINDOW matches. Asking for one row at a time
+            // would set up the whole match again for each. The `+` keeps `IN` out of FTS5.
+            let mut found: HashMap<i64, SearchHit> = tx
+                .prepare_cached(
+                    "SELECT d.doc_id, d.run_id, d.trial_id, d.task_id, d.step_id, d.source,
+                       snippet(steps_fts, 1, '', '', '…', 24)
+                     FROM steps_fts CROSS JOIN documents d ON d.doc_id = steps_fts.rowid
+                     WHERE steps_fts MATCH ?1 AND steps_fts.rowid BETWEEN ?2 AND ?3
+                       AND +steps_fts.rowid IN (SELECT value FROM json_each(?4))",
+                )?
+                .query_map(
+                    params![
+                        expr,
+                        oldest,
+                        newest,
+                        serde_json::to_string(&docs().collect::<Vec<_>>())?
+                    ],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            SearchHit {
+                                run_id: row.get(1)?,
+                                trial_id: row.get(2)?,
+                                task_id: row.get(3)?,
+                                step_id: row.get(4)?,
+                                source: row.get(5)?,
+                                snippet: row.get(6)?,
+                                rank: 0.0,
+                            },
+                        ))
+                    },
+                )?
+                .collect::<rusqlite::Result<_>>()?;
+            best.into_iter()
+                .map(|(doc, rank)| {
+                    let hit = found.remove(&doc).context("search hit disappeared")?;
+                    Ok(SearchHit { rank, ..hit })
+                })
+                .collect()
         })
     }
 
@@ -933,7 +1028,14 @@ fn open_writer(path: &Path) -> Result<Connection> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.query_row("PRAGMA user_version", [], |row| row.get(0))?;
     if version == 0 {
+        tx.execute_batch(SEARCH_INDEX)?;
         tx.execute_batch(SCHEMA)?;
+        tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    } else if version == 1 {
+        // Only the search index changed, and `documents` has its text.
+        tx.execute_batch("DROP TABLE steps_fts;")?;
+        tx.execute_batch(SEARCH_INDEX)?;
+        tx.execute_batch("INSERT INTO steps_fts(steps_fts) VALUES('rebuild');")?;
         tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     } else {
         ensure!(
@@ -1474,6 +1576,51 @@ mod tests {
     }
 
     #[test]
+    fn timings_and_trials_in_flight() {
+        let (_dir, db) = db();
+        for (id, engine, status) in [
+            ("live", "modal", RunStatus::Running),
+            ("dead", "modal", RunStatus::Failed),
+            ("local", "docker", RunStatus::Running),
+        ] {
+            let mut run = run(id);
+            run.spec.engine = engine.into();
+            run.status = status;
+            db.upsert_run(&run).unwrap();
+            for (name, status) in [
+                ("queued", TrialStatus::Queued),
+                ("started", TrialStatus::Preparing),
+                ("passed", TrialStatus::Passed),
+            ] {
+                let mut t = trial(id, &format!("{id}-{name}"));
+                t.engine_kind = engine.into();
+                t.status = status;
+                (t.setup_ms, t.agent_ms, t.verify_ms) = (1, 20, 300);
+                db.upsert_trial(&t).unwrap();
+            }
+        }
+        let open = db.trials_in_flight("modal").unwrap();
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!(open[0].trial_id, "live-started");
+
+        let timings = db.recent_timings(100).unwrap();
+        assert_eq!(timings.len(), 3);
+        assert_eq!(
+            timings[0],
+            Timing {
+                engine: "docker".into(),
+                harness: "claude-code".into(),
+                passed: true,
+                setup_ms: 1,
+                agent_ms: 20,
+                verify_ms: 300,
+            }
+        );
+        // Counts trials added, not trials returned.
+        assert_eq!(db.recent_timings(3).unwrap().len(), 1);
+    }
+
+    #[test]
     fn records_roundtrip_and_reopen() {
         let (dir, db, mut t) = seeded();
         t.status = TrialStatus::Failed;
@@ -1514,6 +1661,84 @@ mod tests {
             .pragma_update(None, "user_version", 99)
             .unwrap();
         assert!(Db::open(&path).is_err());
+    }
+
+    /// Turns the database back into what version 1 wrote.
+    fn downgrade(db: &Db) {
+        let old = SEARCH_INDEX.replace("prefix='3 5 7'", "prefix='3'");
+        assert_ne!(old, SEARCH_INDEX);
+        lock(&db.inner.writer)
+            .execute_batch(&format!(
+                "DROP TABLE steps_fts; {old} PRAGMA user_version = 1;
+                 INSERT INTO steps_fts(steps_fts) VALUES('rebuild');"
+            ))
+            .unwrap();
+    }
+
+    #[test]
+    fn version_1_migrates_once_and_keeps_everything() {
+        let (dir, db, t) = seeded();
+        db.index_steps(
+            &t,
+            &[say(1, "migration survivor"), say(2, "Survivors survive")],
+        )
+        .unwrap();
+        db.index_text(&t, "agent.log", "one survivor logged")
+            .unwrap();
+        db.mark_indexed("r", "stamp").unwrap();
+        downgrade(&db);
+        let state = |db: &Db| {
+            let rows = ["runs", "trials", "steps", "documents"].map(|table| {
+                let sql = format!("SELECT * FROM {table} ORDER BY 1");
+                json!(db.execute_readonly_sql(&sql).unwrap().rows)
+            });
+            let hits = [
+                "survivor",
+                "surviv",
+                "survivor*",
+                "sur*",
+                "\"one survivor\"",
+            ]
+            .map(|q| [None, Some("r")].map(|run| find(db, q, run)));
+            assert!(hits.iter().flatten().all(|hits| !hits.is_empty()));
+            (rows, json!(hits), db.fingerprint("r").unwrap())
+        };
+        let before = state(&db);
+        drop(db);
+
+        let path = dir.path().join("nested/index.db");
+        let db = Db::open(&path).unwrap();
+        assert_eq!(state(&db), before);
+        check_index(&db);
+        // An emptied index stays empty, so opening version 2 does not rebuild it.
+        lock(&db.inner.writer)
+            .execute_batch("INSERT INTO steps_fts(steps_fts) VALUES('delete-all')")
+            .unwrap();
+        drop(db);
+        assert!(find(&Db::open(&path).unwrap(), "survivor", None).is_empty());
+    }
+
+    #[test]
+    fn failed_migration_leaves_version_1() {
+        let (dir, db, _) = seeded();
+        downgrade(&db);
+        lock(&db.inner.writer)
+            .execute_batch("ALTER TABLE documents RENAME TO hidden")
+            .unwrap();
+        drop(db);
+        let path = dir.path().join("nested/index.db");
+        assert!(Db::open(&path).is_err());
+        let conn = Connection::open(&path).unwrap();
+        let (version, ddl): (i64, String) = conn
+            .query_row(
+                "SELECT user_version, sql FROM pragma_user_version, sqlite_master
+                 WHERE name = 'steps_fts'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(version, 1);
+        assert!(ddl.contains("prefix='3',"), "{ddl}");
     }
 
     #[test]

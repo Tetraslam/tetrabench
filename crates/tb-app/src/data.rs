@@ -252,21 +252,85 @@ pub struct MineSession {
     pub drafted: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Slot {
-    Idle,
-    Busy,
-    Booting,
+/// A measurement, or which of the two ways there is none: a missing number is never a zero.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Reading<T> {
+    /// The daemon does not send this one.
+    #[default]
+    Absent,
+    /// The daemon sends it and has nothing measured yet.
+    Pending,
+    Taken(T),
 }
 
+impl<T> Reading<T> {
+    pub fn taken(&self) -> Option<&T> {
+        match self {
+            Self::Taken(v) => Some(v),
+            _ => None,
+        }
+    }
+}
+
+impl<T> From<T> for Reading<T> {
+    fn from(v: T) -> Self {
+        Self::Taken(v)
+    }
+}
+
+/// Recent samples of one reading, oldest first. NaN marks a stretch with nothing to measure.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct History {
+    pub samples: Vec<f32>,
+    /// The daemon kept these; otherwise they are what this window saw, one per poll.
+    pub from_daemon: bool,
+}
+
+impl History {
+    pub const CAP: usize = 48;
+
+    /// Samples that measured something.
+    pub fn measured(&self) -> usize {
+        self.samples.iter().filter(|v| v.is_finite()).count()
+    }
+
+    /// Takes the daemon's own series when it sends one, else appends this poll's sample.
+    pub fn record(&mut self, series: Option<Vec<f32>>, sample: Option<f32>) {
+        if let Some(series) = series {
+            self.samples = series;
+            self.from_daemon = true;
+        } else {
+            if std::mem::take(&mut self.from_daemon) {
+                self.samples.clear();
+            }
+            self.samples.extend(sample);
+        }
+        let over = self.samples.len().saturating_sub(Self::CAP);
+        self.samples.drain(..over);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// Checked out by a trial.
+    Busy,
+    /// Warm, waiting for its trial.
+    Idle,
+    Booting,
+    /// Room for a warm container that nothing has asked for.
+    Empty,
+}
+
+/// One trial out on Modal. Fields the daemon leaves out stay `None`.
 #[derive(Clone, Debug, Default)]
 pub struct Sandbox {
     pub id: String,
     pub task: String,
-    pub state: String,
-    pub age_secs: u64,
-    pub cpu: f32,
-    pub region: String,
+    pub run: Option<String>,
+    pub state: Option<String>,
+    pub age_secs: Option<u64>,
+    pub cpu: Option<f32>,
+    pub region: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -274,54 +338,118 @@ pub struct Layer {
     pub harness: String,
     pub version: String,
     pub digest: String,
-    pub size_mib: f32,
-    pub hits: u64,
-    pub built_unix: i64,
+    pub bytes: Option<u64>,
+    pub hits: Option<u64>,
+    pub used_unix: Option<i64>,
+    pub in_use: bool,
+    pub built_unix: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct EngineRow {
     pub kind: String,
     pub available: bool,
+    /// Why it is down, or what it does without; empty when all is well.
     pub note: String,
     pub active: u64,
-    pub p50_ms: f32,
+    /// Trial start to agent start.
+    pub p50_ms: Reading<f32>,
+    pub p99_ms: Reading<f32>,
+}
+
+/// What an engine is good for right now. Everything that says or counts it asks here.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EngineState {
+    Ready,
+    /// Usable, without something it should have; the note says what.
+    Degraded,
+    Down,
+}
+
+impl EngineState {
+    pub const fn word(self) -> &'static str {
+        match self {
+            Self::Ready => "ready",
+            Self::Degraded => "degraded",
+            Self::Down => "down",
+        }
+    }
+}
+
+impl EngineRow {
+    pub fn state(&self) -> EngineState {
+        match (self.available, self.note.is_empty()) {
+            (false, _) => EngineState::Down,
+            (true, false) => EngineState::Degraded,
+            (true, true) => EngineState::Ready,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct Engines {
+    // From `/api/health`; an empty version means it has not answered yet.
     pub version: String,
     pub uptime_secs: u64,
     pub active_runs: u64,
     pub db: DbStats,
-    pub events_per_sec: f32,
-    pub search_p99_ms: f32,
+
+    // From `/api/engines`.
+    /// It has answered at least once, so what is absent is absent from the daemon.
+    pub polled: bool,
+    /// Why the latest poll failed; every reading below is then an older one.
+    pub fault: Option<String>,
+    /// The daemon measures itself, beyond the status every version sends.
+    pub telemetry: bool,
+    pub events_per_sec: Reading<f32>,
+    pub search_p99_ms: Reading<f32>,
     pub rows: Vec<EngineRow>,
+    /// Docker's containers: those checked out, then the warm pool's slots.
     pub pool: Vec<Slot>,
-    pub pool_hit_rate: f32,
-    /// Warm-pool hit rate over the last hour, oldest first.
-    pub pool_hits: Vec<f32>,
-    pub warm_trial_p50_ms: f32,
-    pub btrfs: bool,
-    pub ns_subvolume: String,
-    pub ns_snapshots: u64,
-    pub ns_spawn_p50_ms: f32,
-    /// Sandbox spawn latency samples, oldest first.
-    pub ns_spawns: Vec<f32>,
-    pub ns_free_gib: f32,
-    pub sandboxes: Vec<Sandbox>,
+    pub pool_hit_rate: Reading<f32>,
+    /// Checkouts since the daemon started that found a warm container, of how many.
+    pub pool_checkouts: Reading<(u64, u64)>,
+    pub pool_hits: History,
+    /// Passed oracle trials on Docker, cold starts included.
+    pub oracle_p50_ms: Reading<f32>,
+    pub ns_isolated: Reading<bool>,
+    pub ns_filesystem: Reading<String>,
+    /// Whether staging clones files there instead of copying them.
+    pub ns_reflink: Option<bool>,
+    pub ns_base: Reading<String>,
+    /// Sandbox directories on disk, live or left behind.
+    pub ns_snapshots: Reading<u64>,
+    pub ns_free_bytes: Reading<u64>,
+    pub ns_spawn_p50_ms: Reading<f32>,
+    pub ns_spawns: History,
+    pub sandboxes: Option<Vec<Sandbox>>,
+    /// `None` until an upload has reached storage or failed to.
     pub tigris_healthy: Option<bool>,
-    pub tigris_bucket: String,
+    pub tigris_configured: Option<bool>,
+    pub tigris_bucket: Reading<String>,
     pub pending_uploads: u64,
-    pub synced_mib: f32,
-    /// Upload queue depth, oldest first.
-    pub queue: Vec<f32>,
-    pub layers: Vec<Layer>,
+    /// Uploaded since the daemon started.
+    pub synced_bytes: Reading<u64>,
+    /// Upload queue depth.
+    pub queue: History,
+    pub layers: Option<Vec<Layer>>,
 }
 
 impl Engines {
     pub fn busy(&self) -> usize {
-        self.pool.iter().filter(|s| **s == Slot::Busy).count()
+        self.slots(Slot::Busy)
+    }
+
+    pub fn slots(&self, slot: Slot) -> usize {
+        self.pool.iter().filter(|s| **s == slot).count()
+    }
+
+    pub fn in_state(&self, state: EngineState) -> usize {
+        self.rows.iter().filter(|r| r.state() == state).count()
+    }
+
+    pub fn row(&self, kind: &str) -> Option<&EngineRow> {
+        self.rows.iter().find(|r| r.kind == kind)
     }
 }
 

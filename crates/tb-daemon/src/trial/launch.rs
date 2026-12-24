@@ -224,6 +224,10 @@ fn set_effort(harness: &str, ctx: &mut HarnessRunContext, effort: &str) {
 }
 
 impl Launch {
+    pub fn has_credentials(&self) -> bool {
+        self.staged.is_some() || !self.env.is_empty()
+    }
+
     pub fn redactor(&self, bundle: Option<&ResolvedModBundle>) -> Redactor {
         let files = bundle.map(|bundle| bundle.secrets.files().values());
         let values = self

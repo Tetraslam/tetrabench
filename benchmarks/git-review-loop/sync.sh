@@ -10,7 +10,7 @@ for task in "$src" ci-flaky-and-rebase-recovery clean-bisect-and-backport; do
     install -m 644 ../_forge/server.py "$ws/server.py"
     sha256sum "$ws/server.py" | cut -d' ' -f1 > "$task/tests/server.sha256"
     if [[ $task != "$src" ]]; then
-        for file in environment/Dockerfile environment/workspace/{bootstrap.py,activate,entrypoint} tests/{test.sh,verify.py}; do
+        for file in environment/Dockerfile environment/workspace/{bootstrap.py,activate,entrypoint} tests/{Dockerfile,test.sh,verify.py}; do
             cp "$src/$file" "$task/$file"
         done
     fi

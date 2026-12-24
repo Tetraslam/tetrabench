@@ -1,4 +1,5 @@
 use anyhow::{Context, Result, ensure};
+use axum::serve::ListenerExt;
 use clap::Parser;
 use std::{
     fs::{self, DirBuilder, File, Permissions},
@@ -153,30 +154,44 @@ async fn serve(
 ) -> Result<()> {
     let app = router(state.clone());
     tracing::info!(bind = %tcp.local_addr()?, socket = %state.config.daemon.socket.display(), "listening");
+    // Concurrent SSE streams should not wait for delayed TCP acknowledgments.
+    let tcp = tcp.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            tracing::debug!(%error, "cannot disable Nagle's algorithm");
+        }
+    });
     let stop = state.shutdown.clone();
     let tcp = axum::serve(tcp, app.clone()).with_graceful_shutdown(stop.clone().cancelled_owned());
     let unix = axum::serve(unix, app).with_graceful_shutdown(stop.clone().cancelled_owned());
-    let drain = async {
-        shutdown.await;
-        stop.cancel();
-        scheduler::shutdown(state.clone()).await;
-        if tokio::time::timeout(Duration::from_secs(15), state.drain())
-            .await
-            .is_err()
-        {
-            tracing::warn!("timed out draining uploads and notifications");
-        }
-        Ok::<_, std::io::Error>(())
-    };
-    let servers = async { tokio::try_join!(tcp, unix, drain) };
+    let servers = async { tokio::try_join!(tcp, unix) };
     tokio::pin!(servers);
-    tokio::select! {
-        result = &mut servers => { result?; }
-        _ = stop.cancelled() => {
-            tokio::time::timeout(Duration::from_secs(180), servers).await.context("shutdown timed out")??;
+    let early = tokio::select! {
+        result = &mut servers => Some(result),
+        () = shutdown => None,
+        () = stop.cancelled() => None,
+    };
+    stop.cancel();
+    let transports = async {
+        match early {
+            Some(result) => result.context("serve transports"),
+            None => tokio::time::timeout(Duration::from_secs(180), servers)
+                .await
+                .context("shutdown timed out")?
+                .context("serve transports"),
         }
+    };
+    // A stuck client must not cancel the scheduler's Docker cleanup barrier.
+    let (result, ()) = tokio::join!(transports, scheduler::shutdown(state.clone()));
+    // HTTP task audits can outlive the scheduler. Never abandon their queued
+    // removals when the runtime drops, even if an unrelated upload timed out.
+    state.engines.docker().drain_cleanup().await?;
+    if tokio::time::timeout(Duration::from_secs(15), state.drain())
+        .await
+        .is_err()
+    {
+        tracing::warn!("timed out draining uploads and notifications");
     }
-    Ok(())
+    result.map(|_| ())
 }
 
 #[cfg(test)]

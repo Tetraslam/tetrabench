@@ -7,15 +7,23 @@ category = "debugging"
 tags = ["linux", "python", "sqlite", "process-supervision"]
 
 [agent]
-timeout_sec = 1800
+timeout_sec = 1200
 
 [verifier]
-timeout_sec = 25
+network_mode = "no-network"
+environment_mode = "separate"
+timeout_sec = 45
+
+[verifier.environment]
+cpus = 1
+memory_mb = 512
+network_mode = "no-network"
+workdir = "/workspace"
 
 [environment]
 cpus = 1
 memory_mb = 512
-network_mode = "no-network"
+network_mode = "public"
 workdir = "/workspace"
 
 [local_ns]

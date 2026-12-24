@@ -1,4 +1,41 @@
 //! Both binaries share the parser, transport and output policy.
+
+fn credentials() -> &'static offline::Rewriter {
+    static KEYS: std::sync::OnceLock<offline::Rewriter> = std::sync::OnceLock::new();
+    KEYS.get_or_init(offline::Rewriter::provider_env)
+}
+
+fn emit(mut stream: impl std::io::Write, text: std::fmt::Arguments<'_>) {
+    // Also covers human output, streamed events and task failures that exit
+    // before the final JSON envelope.
+    let result = if credentials().is_empty() {
+        stream.write_fmt(text)
+    } else {
+        stream.write_all(credentials().text(&text.to_string()).as_bytes())
+    };
+    // A reader such as `head` can close early. Keep the verifier's exit status.
+    if let Err(error) = result
+        && error.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        std::eprintln!("tb: cannot write output: {error}");
+    }
+}
+
+macro_rules! print {
+    ($($args:tt)*) => { $crate::emit(std::io::stdout(), format_args!($($args)*)) };
+}
+macro_rules! eprint {
+    ($($args:tt)*) => { $crate::emit(std::io::stderr(), format_args!($($args)*)) };
+}
+macro_rules! eprintln {
+    () => { eprint!("\n") };
+    ($($args:tt)*) => { eprint!("{}\n", format_args!($($args)*)) };
+}
+macro_rules! println {
+    () => { print!("\n") };
+    ($($args:tt)*) => { print!("{}\n", format_args!($($args)*)) };
+}
+
 mod adapters;
 mod client;
 mod inspect;
@@ -74,16 +111,28 @@ enum Command {
 }
 
 pub fn run() -> ExitCode {
+    let credentials = credentials();
     let machine = env::args_os()
         .skip(1)
         .take_while(|a| a != "--")
         .any(|a| a == "--json");
+    // Clap quotes rejected arguments, and successful arguments can become run metadata.
+    if env::args_os()
+        .skip(1)
+        .any(|a| credentials.contains(a.as_encoded_bytes()))
+    {
+        return failure(machine, "credentials must be supplied by reference", 2);
+    }
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
-        Err(e) if machine => {
+        Err(e) if machine || credentials.contains(e.to_string().as_bytes()) => {
             let code = e.exit_code();
+            let message = credentials.text(&e.to_string());
+            if !machine {
+                return failure(false, &message, code as u8);
+            }
             let key = if code == 0 { "text" } else { "error" };
-            println!("{}", json!({(key):e.to_string()}));
+            println!("{}", json!({(key):message}));
             return ExitCode::from(code as u8);
         }
         Err(e) => e.exit(),
@@ -96,15 +145,17 @@ pub fn run() -> ExitCode {
             }
             ExitCode::SUCCESS
         }
-        Err(e) => {
-            if machine {
-                println!("{}", json!({"error":format!("{e:#}")}));
-            } else {
-                eprintln!("tb: {e:#}");
-            }
-            ExitCode::FAILURE
-        }
+        Err(e) => failure(machine, &credentials.text(&format!("{e:#}")), 1),
     }
+}
+
+fn failure(machine: bool, message: &str, code: u8) -> ExitCode {
+    if machine {
+        println!("{}", json!({"error":message}));
+    } else {
+        eprintln!("tb: {message}");
+    }
+    ExitCode::from(code)
 }
 
 fn dispatch(cli: Cli) -> Result<Value> {

@@ -2,7 +2,7 @@
 //! heat-grid. Every cell is one run's attempts at one task; Enter on it opens the trace.
 
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
-use rune_ui::{Button, ButtonSize, ConfirmButton, Paint, interact, ornament};
+use rune_ui::{Button, ConfirmButton, Paint, interact, ornament};
 use tb_core::RunStatus;
 
 use super::Hint;
@@ -28,15 +28,20 @@ pub struct State {
     pub pane: Pane,
 }
 
-const RAIL_W: f32 = 300.0;
+const RAIL_W: f32 = 328.0;
 const RAIL_ROW: f32 = 32.0;
-const TASK_W: f32 = 236.0;
-const CELL_H: f32 = 26.0;
+/// Room for a 31-character task id in 12 pt mono, and a gutter.
+const TASK_W: f32 = 232.0;
+const CELL_H: f32 = 25.0;
 const CELL_GAP: f32 = 2.0;
-const MARGIN_W: f32 = 84.0;
-const COL_PASS: f32 = 42.0;
-const COL_COST: f32 = 58.0;
-const COL_AGE: f32 = 34.0;
+const HEAD_H: f32 = 58.0;
+const FOOT_H: f32 = 30.0;
+const SUITE_H: f32 = 24.0;
+const MARGIN_W: f32 = 66.0;
+const METER_W: f32 = 24.0;
+const COL_PASS: f32 = 38.0;
+const COL_COST: f32 = 52.0;
+const COL_AGE: f32 = 32.0;
 
 /// Under this pane width the rail gives its room to the matrix.
 const NARROW: f32 = 980.0;
@@ -45,8 +50,30 @@ fn narrow(s: &App) -> bool {
     s.pane_w() < NARROW
 }
 
+/// The task column gives way only when the cells would be too narrow to hold their figures.
 fn task_w(s: &App) -> f32 {
-    if narrow(s) { 190.0 } else { TASK_W }
+    if s.pane_w() < 800.0 { 176.0 } else { TASK_W }
+}
+
+/// Width of one run's column in the matrix.
+fn cell_w(s: &App) -> f32 {
+    let n = s.data.runs.len().max(1) as f32;
+    let rail = if narrow(s) { 0.0 } else { RAIL_W + 1.0 };
+    let room = s.pane_w() - rail - 2.0 * ui::PAD - task_w(s) - MARGIN_W - CELL_GAP;
+    (room / n - CELL_GAP).max(0.0)
+}
+
+/// Whether another run goes by the same name, so a name alone does not say which is meant.
+pub fn namesake(s: &App, run: &Run) -> bool {
+    s.data
+        .runs
+        .iter()
+        .any(|r| r.id != run.id && r.name == run.name)
+}
+
+/// The end of a run's id beside its name, where the name is shared.
+pub fn id_mark(s: &App, p: Paint, run: &Run) -> Option<El> {
+    namesake(s, run).then(|| ui::word(p, ui::short_id(&run.id), p.muted()))
 }
 
 pub fn view(s: &App, p: Paint) -> El {
@@ -57,11 +84,11 @@ pub fn view(s: &App, p: Paint) -> El {
     r.child(main(s, p))
 }
 
-fn status_mark(p: Paint, run: &Run) -> El {
+fn status_mark(p: Paint, run: &Run, stale: bool) -> El {
     let v = verdict(p);
     let slot = |mark: El| row().w(16.0).h(16.0).center().child(mark);
     match run.status {
-        RunStatus::Running => slot(ui::live_dot(v.live, 7.0)),
+        RunStatus::Running => slot(ui::run_dot(p, stale, 7.0)),
         RunStatus::Queued => slot(el().size(7.0, 7.0).radius(3.5).border(1.0, p.faint())),
         RunStatus::Completed => slot(ui::dot(p.faint(), 5.0)),
         RunStatus::Failed => slot(ui::dot(v.fail, 7.0)),
@@ -85,7 +112,8 @@ fn rail(s: &App, p: Paint) -> El {
         .child(label("cost", COL_COST))
         .child(label("age", COL_AGE));
     let context = if live > 0 {
-        format!("{n} · {live} running")
+        let was = if s.offline() { "was " } else { "" };
+        format!("{n} · {live} {was}running")
     } else {
         n.to_string()
     };
@@ -97,7 +125,8 @@ fn rail(s: &App, p: Paint) -> El {
         .child(ui::header(p, "rail-title", "Runs", &context, vec![]))
         .child(ui::hrule(p))
         .child(head)
-        .child(
+        .child(ui::scroller(
+            p,
             col()
                 .key("rail-scroll")
                 .w_full()
@@ -117,7 +146,7 @@ fn rail(s: &App, p: Paint) -> El {
                             move |s: &App, i| rail_row(s, p, i),
                         ),
                 ),
-        )
+        ))
 }
 
 fn rail_row(s: &App, p: Paint, i: usize) -> El {
@@ -126,7 +155,7 @@ fn rail_row(s: &App, p: Paint, i: usize) -> El {
     let st = run.stats();
     let (on_ink, on_muted) = ornament::selected_inks(p);
     let ink = if on { on_ink } else { p.text() };
-    let quiet = if on { on_muted } else { p.faint() };
+    let quiet = if on { on_muted } else { p.muted() };
     let id = run.id.clone();
     let mut r = row()
         .key(format!("run-{}", run.id))
@@ -141,24 +170,32 @@ fn rail_row(s: &App, p: Paint, i: usize) -> El {
     } else {
         interact::hover_row(r, p, 0.0)
     };
-    r.role("row")
+    r.press(p.k.c.pressed)
+        .role("row")
         .label(format!("{} {}", run.id, run.name))
         .on_press(move |s: &mut App| {
             if let Some(i) = s.data.run_index(&id) {
-                s.runs.run = i;
+                s.select_run(i);
                 s.runs.pane = Pane::Rail;
-                s.cancel.disarm();
             }
         })
-        .child(status_mark(p, run))
+        .child(status_mark(p, run, s.offline()))
         .child(
-            text(run.name.clone())
-                .font(if on { p.strong() } else { p.row_title() })
-                .color(ink)
-                .truncate()
+            row()
                 .grow(1.0)
                 .shrink()
-                .min_w(0.0),
+                .min_w(0.0)
+                .gap(7.0)
+                .items_baseline()
+                .child(
+                    text(run.name.clone())
+                        .font(if on { p.strong() } else { p.row_title() })
+                        .color(ink)
+                        .truncate()
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .children(id_mark(s, p, run)),
         )
         .child(
             row().w(COL_PASS).justify_end().child(
@@ -195,24 +232,29 @@ fn main(s: &App, p: Paint) -> El {
         return el();
     };
     let st = run.stats();
-    let v = verdict(p);
-    let mut context = format!(
-        "{} · {} · {} · {} · k={}",
-        run.id, run.model, run.harness, run.engine, run.k
-    );
+    // Most telling first: what does not fit is dropped from the end.
+    let mut facts = vec![
+        run.id.clone(),
+        run.model.clone(),
+        run.harness.clone(),
+        format!("k={}", run.k),
+    ];
     if run.mod_name != "none" && !run.mod_name.is_empty() {
-        context.push_str(&format!(" · mod {}", run.mod_name));
+        facts.push(format!("mod {}", run.mod_name));
     }
-    if !run.git_sha.is_empty() {
-        context.push_str(&format!(" · {}", run.git_sha));
-    }
+    facts.push(run.engine.clone());
+    facts.push(run.git_sha.clone());
+    facts.retain(|f| !f.is_empty());
     let mut actions = Vec::new();
+    if narrow(s) && s.data.runs.len() > 1 {
+        actions.push(switcher(s, p));
+    }
     if run.live() {
         actions.push(
             row()
                 .gap(7.0)
                 .center_y()
-                .child(ui::live_dot(v.live, 6.0))
+                .child(ui::run_dot(p, s.offline(), 6.0))
                 .child(
                     text(format!("{}/{} trials", st.scored, st.trials))
                         .font(ui::fig(p, 11.5))
@@ -225,6 +267,8 @@ fn main(s: &App, p: Paint) -> El {
                 &mut s.cancel
             })
             .confirm_label("Press x to cancel")
+            .danger_at_rest(true)
+            .disabled(s.offline())
             .on_confirm(|s: &mut App, tx: &mut Tx| s.cancel_selected(tx))
             .build(p),
         );
@@ -233,7 +277,6 @@ fn main(s: &App, p: Paint) -> El {
         actions.push(
             Button::new("Compare")
                 .key("compare")
-                .size(ButtonSize::Small)
                 .help("Against the previous run on this model")
                 .on_press_tx(|s: &mut App, tx: &mut Tx| s.compare_previous(tx))
                 .build(p),
@@ -310,11 +353,103 @@ fn main(s: &App, p: Paint) -> El {
         .min_w(0.0)
         .h_full()
         .min_h(0.0)
-        .child(ui::header(p, "run-head", &run.name, &context, actions))
+        .child(ui::header_with(
+            p,
+            "run-head",
+            &run.name,
+            ui::facts(p, &facts),
+            actions,
+        ))
         .child(ui::hrule(p))
-        .child(row().w_full().px(ui::PAD).py(16.0).child(strip))
+        .child(
+            row()
+                .w_full()
+                .h(STRIP_H)
+                .px(ui::PAD)
+                .center_y()
+                .child(strip),
+        )
         .child(ui::hrule(p))
         .child(matrix(s, p))
+}
+
+/// Height of the five figures over the matrix.
+const STRIP_H: f32 = 92.0;
+
+/// Steps through the runs by hand where there is no room for the rail that lists them.
+fn switcher(s: &App, p: Paint) -> El {
+    let n = s.data.runs.len();
+    let at = s.runs.run;
+    let arrow = |key: &str, glyph: &str, said: &str, to: Option<usize>| {
+        let b = row()
+            .key(key.to_owned())
+            .role("button")
+            .label(said.to_owned())
+            .size(24.0, 24.0)
+            .center()
+            .child(
+                text(glyph.to_owned())
+                    .font(ui::fig(p, 13.0))
+                    .color(if to.is_some() { p.text() } else { p.faint() })
+                    .nowrap(),
+            );
+        match to {
+            Some(to) => ui::tactile(b, p).on_press(move |s: &mut App| s.select_run(to)),
+            None => b.disabled(true),
+        }
+    };
+    row()
+        .key("run-switcher")
+        .role("group")
+        .label("Pick a run")
+        .h(28.0)
+        .px(2.0)
+        .center_y()
+        .border(p.hair.max(0.5), p.spec.border_strong)
+        .radius(p.m.radii.sm)
+        .child(arrow(
+            "run-prev",
+            "\u{2190}",
+            "Newer run",
+            at.checked_sub(1),
+        ))
+        .child(
+            text(format!("run {}/{n}", at + 1))
+                .font(ui::fig(p, 11.5))
+                .color(p.muted())
+                .nowrap(),
+        )
+        .child(arrow(
+            "run-next",
+            "\u{2192}",
+            "Older run",
+            Some(at + 1).filter(|i| *i < n),
+        ))
+}
+
+/// A harness in few enough letters to stand under its model.
+fn harness_short(h: &str) -> &str {
+    match h {
+        "claude-code" => "claude",
+        h => h,
+    }
+}
+
+/// A model's name on as many lines as its column needs, two at most, broken after a hyphen.
+fn name_lines(model: &str, width: f32) -> Vec<String> {
+    // Inter at 11.5 pt averages under 6.4 points a letter in these names.
+    let fits = (width / 6.4).floor() as usize;
+    if model.chars().count() <= fits {
+        return vec![model.to_owned()];
+    }
+    let at = model
+        .rmatch_indices('-')
+        .map(|(i, _)| i + 1)
+        .find(|&i| i <= fits && i < model.len());
+    match at {
+        Some(i) => vec![model[..i].to_owned(), model[i..].to_owned()],
+        None => vec![model.to_owned()],
+    }
 }
 
 fn matrix(s: &App, p: Paint) -> El {
@@ -322,11 +457,13 @@ fn matrix(s: &App, p: Paint) -> El {
     let runs = &s.data.runs;
     let in_matrix = s.runs.pane == Pane::Matrix || narrow(s);
 
-    // Column heads: the model, and under it the harness. The selected run's is underlined.
+    // Column heads: the model, and under it the run's age and harness, which tell two runs of
+    // one model apart. The selected run's is underlined.
+    let width = cell_w(s);
     let mut head = row()
         .key("matrix-head")
         .w_full()
-        .h(40.0)
+        .h(HEAD_H)
         .px(ui::PAD)
         .gap(CELL_GAP)
         .items_end()
@@ -338,8 +475,20 @@ fn matrix(s: &App, p: Paint) -> El {
         );
     for (ci, run) in runs.iter().enumerate() {
         let on = ci == s.runs.run;
+        let names = name_lines(&run.model, width).into_iter().map(|line| {
+            text(line)
+                .font(ui::sans(p, 11.5, if on { 600.0 } else { 450.0 }).lh(14.0))
+                .color(if on { p.text() } else { p.muted() })
+                .truncate()
+                .max_w_full()
+        });
+        let age = ui::age(s.data.now_unix, run.started_unix);
+        let mut under = format!("{age} · {}", harness_short(&run.harness));
+        if under.chars().count() as f32 * 6.0 > width {
+            under = age;
+        }
         head = head.child(
-            col()
+            ui::tactile(col(), p)
                 .key(format!("mhead-{}", run.id))
                 .grow(1.0)
                 .flex_basis(0.0)
@@ -353,25 +502,9 @@ fn matrix(s: &App, p: Paint) -> El {
                 )
                 .role("button")
                 .label(format!("Select {}", run.name))
-                .on_press(move |s: &mut App| s.runs.run = ci)
-                .child(
-                    text(run.model.clone())
-                        .font(ui::sans(p, 11.5, if on { 600.0 } else { 450.0 }))
-                        .color(if on { p.text() } else { p.muted() })
-                        .truncate()
-                        .max_w_full(),
-                )
-                .child(
-                    text(format!(
-                        "{} · {}",
-                        ui::age(s.data.now_unix, run.started_unix),
-                        run.harness
-                    ))
-                    .font(ui::fig(p, 10.0))
-                    .color(p.faint())
-                    .truncate()
-                    .max_w_full(),
-                ),
+                .on_press(move |s: &mut App| s.select_run(ci))
+                .children(names)
+                .child(text(under).font(ui::fig(p, 10.0)).color(p.muted()).nowrap()),
         );
     }
     head = head.child(
@@ -379,35 +512,54 @@ fn matrix(s: &App, p: Paint) -> El {
             .w(MARGIN_W)
             .pb(7.0)
             .justify_end()
-            .child(ui::eyebrow(p, "all runs")),
+            // The oracle is the ceiling, not a contender: it is in no figure of this column.
+            .child(ui::eyebrow(
+                p,
+                if runs.iter().any(|r| r.harness == "oracle") {
+                    "ex oracle"
+                } else {
+                    "all runs"
+                },
+            )),
     );
 
     let mut rows = col()
         .key("matrix-rows")
         .w_full()
         .px(ui::PAD)
-        .pb(14.0)
+        .pb(6.0)
         .gap(CELL_GAP)
         .instant_changes();
     let mut suite = "";
+    // Where each row ends, so the viewport can be cut between two of them.
+    let (mut foot_at, mut feet) = (0.0, Vec::with_capacity(tasks.len()));
     for (ti, task) in tasks.iter().enumerate() {
         let this = s.data.suite_of(task);
         if this != suite {
             suite = this;
             let n = tasks.iter().filter(|t| s.data.suite_of(t) == this).count();
+            let above = if ti == 0 { 2.0 } else { 6.0 };
+            foot_at += above + SUITE_H + CELL_GAP;
             rows = rows.child(
                 row()
                     .key(format!("suite-{this}"))
                     .w_full()
-                    .h(24.0)
-                    .mt(if ti == 0 { 2.0 } else { 8.0 })
+                    .h(SUITE_H)
+                    .mt(above)
                     .gap(10.0)
                     .center_y()
                     .child(ui::eyebrow(p, this))
                     .child(row().grow(1.0).child(ui::hrule(p)))
-                    .child(ui::word(p, &format!("{n} tasks"), p.faint())),
+                    .child(ui::word(
+                        p,
+                        &format!("{n} {}", if n == 1 { "task" } else { "tasks" }),
+                        p.muted(),
+                    )),
             );
         }
+        foot_at += CELL_H;
+        feet.push(foot_at + CELL_GAP);
+        foot_at += CELL_GAP;
         rows = rows.child(task_row(s, p, ti, task, in_matrix));
     }
 
@@ -415,13 +567,18 @@ fn matrix(s: &App, p: Paint) -> El {
     let mut foot = row()
         .key("matrix-foot")
         .w_full()
-        .h(30.0)
+        .h(FOOT_H)
         .px(ui::PAD)
         .gap(CELL_GAP)
         .center_y()
         .child(row().w(task_w(s)).child(ui::eyebrow(p, "attempts passed")));
+    let (mut passed, mut scored) = (0, 0);
     for run in runs {
         let st = run.stats();
+        if run.harness != "oracle" {
+            passed += st.passed;
+            scored += st.scored;
+        }
         foot = foot.child(
             row()
                 .grow(1.0)
@@ -436,7 +593,15 @@ fn matrix(s: &App, p: Paint) -> El {
                 ),
         );
     }
-    foot = foot.child(row().w(MARGIN_W));
+    // The margin's own total, over the runs the margin counts.
+    foot = foot.child(
+        row()
+            .key("foot-all")
+            .w(MARGIN_W)
+            .justify_end()
+            .child(ui::word(p, &format!("{passed}/{scored}"), p.text())),
+    );
+    let room = s.pane_h() - ui::BAR_H - STRIP_H - HEAD_H - FOOT_H - 3.0;
 
     col()
         .key("matrix")
@@ -444,15 +609,18 @@ fn matrix(s: &App, p: Paint) -> El {
         .grow(1.0)
         .min_h(0.0)
         .child(head)
-        .child(
+        .child(ui::scroller(
+            p,
             col()
                 .key("matrix-scroll")
                 .w_full()
-                .grow(1.0)
+                .h(ui::whole_rows(&feet, 0.0..0.0, room.max(CELL_H)))
+                .shrink()
                 .min_h(0.0)
                 .scroll(ScrollSpec::default())
                 .child(rows),
-        )
+        ))
+        .child(el().grow(1.0))
         .child(ui::hrule(p))
         .child(foot)
 }
@@ -466,7 +634,7 @@ fn task_row(s: &App, p: Paint, ti: usize, task: &str, in_matrix: bool) -> El {
         .gap(CELL_GAP)
         .center_y()
         .child(
-            row().w(task_w(s)).pr(12.0).child(
+            row().w(task_w(s)).pr(6.0).child(
                 text(task.to_owned())
                     .font(ui::fig(p, 12.0))
                     .color(if cursor_row && in_matrix {
@@ -495,12 +663,12 @@ fn task_row(s: &App, p: Paint, ti: usize, task: &str, in_matrix: bool) -> El {
             .justify_end()
             .center_y()
             .child(match overall {
-                Some(v) => ui::meter(p, v, 36.0, 3.0, p.muted()),
+                Some(v) => ui::meter(p, v, METER_W, 3.0, p.muted()),
                 None => el(),
             })
             .child(
-                row().w(32.0).justify_end().child(
-                    text(overall.map_or_else(|| "–".to_owned(), ui::rate))
+                row().w(30.0).justify_end().child(
+                    text(overall.map_or_else(|| "–".to_owned(), ui::mean_rate))
                         .font(ui::fig(p, 11.5))
                         .color(p.muted())
                         .nowrap(),
@@ -514,16 +682,17 @@ fn cell(s: &App, p: Paint, ti: usize, ci: usize, task: &str, c: Cell, in_matrix:
     let on_col = s.runs.run == ci;
     let cursor = in_matrix && on_col && s.runs.task == ti;
     let (ink, fill) = ui::heat(p, c.rate());
+    let stale = s.offline();
     let content = if let Some(steps) = c.live_steps {
         // Running now: where the attempt has got to, not a measurement.
         row()
             .gap(6.0)
             .center_y()
-            .child(ui::live_dot(v.live, 5.0))
+            .child(ui::run_dot(p, stale, 5.0))
             .child(
                 text(format!("step {steps}"))
                     .font(ui::fig(p, 11.5))
-                    .color(v.live)
+                    .color(if stale { p.muted() } else { v.live })
                     .nowrap(),
             )
     } else if c.total == 0 {
@@ -532,7 +701,7 @@ fn cell(s: &App, p: Paint, ti: usize, ci: usize, task: &str, c: Cell, in_matrix:
         row().child(
             text("queued")
                 .font(ui::fig(p, 11.0))
-                .color(p.faint())
+                .color(p.muted())
                 .nowrap(),
         )
     } else {
@@ -566,7 +735,9 @@ fn cell(s: &App, p: Paint, ti: usize, ci: usize, task: &str, c: Cell, in_matrix:
                 .center(),
             p.m.radii.sm,
         )
-        .fill(if c.live_steps.is_some() {
+        .fill(if c.live_steps.is_some() && stale {
+            p.spec.bg_card
+        } else if c.live_steps.is_some() {
             rune_ui::color::mix_srgb(p.spec.bg_card, v.live, 0.1)
         } else {
             fill
@@ -574,8 +745,9 @@ fn cell(s: &App, p: Paint, ti: usize, ci: usize, task: &str, c: Cell, in_matrix:
         .role("gridcell")
         .label(label)
         .hover(p.k.c.hover)
+        .press(p.k.c.pressed)
         .on_press(move |s: &mut App, tx: &mut Tx| {
-            s.runs.run = ci;
+            s.select_run(ci);
             s.runs.task = ti;
             s.runs.pane = Pane::Matrix;
             open(s, &task_id, tx);
@@ -657,13 +829,10 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
 }
 
 pub fn hints(s: &App) -> Vec<Hint> {
-    let mut out: Vec<Hint> = match s.runs.pane {
-        Pane::Rail => vec![(&["J", "K"], "run"), (&["L"], "matrix")],
-        Pane::Matrix => vec![
-            (&["J", "K"], "task"),
-            (&["H", "L"], "run"),
-            (&["\u{21b5}"], "open trace"),
-        ],
+    let mut out: Vec<Hint> = if s.runs.pane == Pane::Matrix || narrow(s) {
+        vec![(&["h", "j", "k", "l"], "cell"), (&["\u{21b5}"], "inspect")]
+    } else {
+        vec![(&["j", "k"], "run"), (&["l"], "matrix")]
     };
     out.push((&["D"], "compare"));
     out.push((&["N"], "new run"));
@@ -671,4 +840,41 @@ pub fn hints(s: &App) -> Vec<Hint> {
         out.push((&["X"], "cancel"));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_that_share_a_name_are_told_apart_by_id() {
+        let mut s = App::demo();
+        let marked = |s: &App| -> Vec<bool> {
+            s.data
+                .runs
+                .iter()
+                .map(|r| namesake(s, r))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&s).iter().filter(|m| **m).count(), 2);
+        // The daemon names a run after its selector, so there they often all share one.
+        for (i, r) in s.data.runs.iter_mut().enumerate() {
+            r.name = "systems-hard".to_owned();
+            r.id = format!("20261225-03561{i}-ab12cd3{i}");
+        }
+        assert!(marked(&s).iter().all(|m| *m));
+        let mut ids: Vec<&str> = s.data.runs.iter().map(|r| ui::short_id(&r.id)).collect();
+        ids.dedup();
+        assert_eq!(ids.len(), s.data.runs.len());
+    }
+
+    #[test]
+    fn a_long_model_name_breaks_after_a_hyphen() {
+        assert_eq!(name_lines("oracle", 90.0), ["oracle"]);
+        assert_eq!(
+            name_lines("deepseek-v4.1-flash", 90.0),
+            ["deepseek-v4.1-", "flash"]
+        );
+        assert_eq!(name_lines("onewordthatistoolong", 60.0).len(), 1);
+    }
 }

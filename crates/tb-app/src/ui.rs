@@ -2,10 +2,13 @@
 //! engraved labels, tabular figures, hairline panels, code wells, diffs and unit formatting.
 
 use rune::tok::TextStyle;
-use rune::{Color, El, LoopSpec, Shape, canvas, col, el, row, text};
+use rune::{Color, El, LoopSpec, Shape, Tx, canvas, col, el, row, text};
+use rune_kit::{ScrollBar, ScrollBarStyle};
 use rune_ui::color::mix_srgb;
-use rune_ui::{Paint, surface};
+use rune_ui::{Button, Paint, surface};
+use tb_core::GateResult;
 
+use crate::app::App;
 use crate::theme::{Verdict, verdict};
 
 /// Inset shared by every pane's content.
@@ -51,14 +54,15 @@ pub fn title(p: Paint, size: f32) -> TextStyle {
     f
 }
 
-/// An engraved label: small, upright, tracked capitals in the quiet ink.
+/// An engraved label: small, upright, tracked capitals in the muted ink. It names the figure
+/// under it, so it has to be readable.
 pub fn eyebrow(p: Paint, copy: &str) -> El {
     let mut f = p.meta();
     f.size = 10.5;
     f.weight = 550.0;
     f.tracking = 0.7;
     f.line_height = 14.0;
-    text(copy.to_uppercase()).font(f).color(p.faint()).nowrap()
+    text(copy.to_uppercase()).font(f).color(p.muted()).nowrap()
 }
 
 pub fn hrule(p: Paint) -> El {
@@ -85,6 +89,112 @@ pub fn dot(color: Color, size: f32) -> El {
 /// A dot that breathes: something is running right now.
 pub fn live_dot(color: Color, size: f32) -> El {
     dot(color, size).looping(PULSE)
+}
+
+/// A dot with nothing behind it any more: what was running when the daemon was last heard from.
+pub fn stale_dot(p: Paint, size: f32) -> El {
+    el().size(size, size)
+        .radius(size / 2.0)
+        .border(1.0, p.muted())
+        .a11y_hidden()
+}
+
+/// The mark of something running, or of something that was when the daemon went away.
+pub fn run_dot(p: Paint, stale: bool, size: f32) -> El {
+    if stale {
+        stale_dot(p, size)
+    } else {
+        live_dot(verdict(p).live, size)
+    }
+}
+
+/// A scroll viewport with the instrument's thumb at its edge: a hairline that is there whenever
+/// something is out of sight, and only then.
+pub fn scroller(p: Paint, viewport: El) -> El {
+    viewport.scroll_bar_styled(
+        ScrollBarStyle::native(p.faint(), p.muted())
+            .inside()
+            .width(3.0)
+            .hover_width(5.0)
+            .always_visible(),
+    )
+}
+
+/// Keeps `slot` at the height `block` is laid out at. A move without a resize, as in a scroll,
+/// rebuilds nothing.
+pub fn measured(block: El, slot: fn(&mut App) -> &mut f32) -> El {
+    block.on_layout_tx(move |s: &mut App, [_, _, _, h]: [f32; 4], tx: &mut Tx| {
+        let slot = slot(s);
+        if (*slot - h).abs() < 0.5 {
+            tx.live_only();
+        } else {
+            *slot = h;
+        }
+    })
+}
+
+/// How much of `room` a list should show so that it ends between two rows, given each row's
+/// foot. Where `room` ends inside `flowing`, content with no rows to end between, all of it.
+pub fn whole_rows(feet: &[f32], flowing: std::ops::Range<f32>, room: f32) -> f32 {
+    match feet.last() {
+        Some(&all) if all > room && !flowing.contains(&room) => feet
+            .iter()
+            .rev()
+            .copied()
+            .find(|f| *f <= room)
+            .unwrap_or(room),
+        _ => room,
+    }
+}
+
+/// The primary action: the theme's teal wash and ink inside a teal hairline.
+pub fn primary(p: Paint, button: Button) -> El {
+    button
+        .tone(rune_ui::ButtonTone::Primary)
+        .build(p)
+        .border(p.spec.border_width.max(1.0), p.accent().alpha(0.55))
+}
+
+/// Facts in order of worth, on one line. Those that do not fit are left off whole, last first;
+/// none is cut short.
+pub fn facts(p: Paint, facts: &[String]) -> El {
+    let f = fig(p, 11.5);
+    let mut line = row()
+        .key("facts")
+        .grow(1.0)
+        .shrink()
+        .flex_basis(0.0)
+        .min_w(0.0)
+        .h(f.line_height)
+        .flex_wrap()
+        .clip_soft(0.0);
+    for (i, fact) in facts.iter().enumerate() {
+        let copy = if i == 0 {
+            fact.clone()
+        } else {
+            format!(" \u{b7} {fact}")
+        };
+        line = line.child(
+            row()
+                .h(f.line_height)
+                .child(text(copy).font(f).color(p.muted()).nowrap()),
+        );
+    }
+    line
+}
+
+/// A run id short enough to tell two runs apart in a row: `r-0418` as it is, and the random
+/// tail of the daemon's `20261225-035612-ab12cd34`.
+pub fn short_id(id: &str) -> &str {
+    if id.len() <= 12 {
+        return id;
+    }
+    id.rsplit('-').find(|s| !s.is_empty()).unwrap_or(id)
+}
+
+/// A hand-built control's hover and press, washed over whatever it is filled with.
+pub fn tactile(control: El, p: Paint) -> El {
+    control.hover(p.k.c.hover).press(p.k.c.pressed)
 }
 
 pub fn keys(p: Paint, key: &str, caps: &[&str]) -> El {
@@ -130,7 +240,7 @@ pub fn stat_ink(
         c = c.child(
             text(note.to_owned())
                 .font(fig(p, 11.0))
-                .color(p.faint())
+                .color(p.muted())
                 .truncate(),
         );
     }
@@ -176,6 +286,11 @@ pub fn well(p: Paint, content: El) -> El {
         .border(p.hair.max(0.5), p.spec.border)
 }
 
+/// `… 1 more line`, `… 12 more lines`.
+pub fn more_lines(n: usize) -> String {
+    format!("… {n} more line{}", if n == 1 { "" } else { "s" })
+}
+
 /// Monospace lines in a well, cut to `max_lines` with a count of what was left out.
 pub fn code(p: Paint, key: &str, src: &str, max_lines: Option<usize>, ink: Color) -> El {
     let f = fig(p, 12.0);
@@ -198,9 +313,9 @@ pub fn code(p: Paint, key: &str, src: &str, max_lines: Option<usize>, ink: Color
     }
     if shown < total {
         block = block.child(
-            text(format!("… {} more lines", total - shown))
+            text(more_lines(total - shown))
                 .font(f)
-                .color(p.faint())
+                .color(p.muted())
                 .nowrap(),
         );
     }
@@ -259,9 +374,9 @@ pub fn diff(p: Paint, key: &str, patch: &str, max_lines: Option<usize>) -> El {
     if shown < total {
         block = block.child(
             row().px(12.0).child(
-                text(format!("… {} more lines", total - shown))
+                text(more_lines(total - shown))
                     .font(f)
-                    .color(p.faint())
+                    .color(p.muted())
                     .nowrap(),
             ),
         );
@@ -287,11 +402,21 @@ pub fn word(p: Paint, copy: &str, ink: Color) -> El {
     text(copy.to_owned()).font(fig(p, 11.5)).color(ink).nowrap()
 }
 
-/// Tags as quiet mono words separated by thin space.
+/// Tags as quiet mono words with a dot between each.
 pub fn tags(p: Paint, tags: &[String]) -> El {
-    let mut r = row().gap(8.0).min_w(0.0);
-    for t in tags {
-        r = r.child(word(p, t, p.faint()));
+    dotted(p, tags, p.muted())
+}
+
+/// Short mono phrases set one after another, a dot between each, over as many lines as they
+/// need. The dot stays with the phrase before it, so no line starts on one.
+pub fn dotted(p: Paint, tags: &[String], ink: Color) -> El {
+    let mut r = row().w_full().flex_wrap().min_w(0.0);
+    for (i, t) in tags.iter().enumerate() {
+        let mut tag = row().child(word(p, t, ink));
+        if i + 1 < tags.len() {
+            tag = tag.child(word(p, " \u{b7} ", p.faint()));
+        }
+        r = r.child(tag);
     }
     r
 }
@@ -347,6 +472,18 @@ pub fn interval(p: Paint, lo: f64, hi: f64, at: f64, width: f32, ink: Color) -> 
 
 /// A pane's first row: its title, a line of context, and whatever acts on it.
 pub fn header(p: Paint, key: &str, heading: &str, context: &str, trailing: Vec<El>) -> El {
+    let context = text(context.to_owned())
+        .font(fig(p, 11.5))
+        .color(p.muted())
+        .truncate()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0);
+    header_with(p, key, heading, context, trailing)
+}
+
+/// [`header`] with a context line of the caller's own, which takes the room left over.
+pub fn header_with(p: Paint, key: &str, heading: &str, context: El, trailing: Vec<El>) -> El {
     let mut r = row()
         .key(key.to_owned())
         .w_full()
@@ -362,36 +499,20 @@ pub fn header(p: Paint, key: &str, heading: &str, context: &str, trailing: Vec<E
                 .color(p.text())
                 .nowrap(),
         )
-        .child(
-            text(context.to_owned())
-                .font(fig(p, 11.5))
-                .color(p.faint())
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
+        .child(context);
     for t in trailing {
         r = r.child(t);
     }
     r
 }
 
-/// `$0.014`, `$0.21`, `$12.40`: three places under ten cents, two above.
+/// `$0.014`, `$0.21`, `$12.40`: three places under ten cents, two above and for nothing at all.
 pub fn usd(v: f64) -> String {
-    if v == 0.0 {
-        "$0".to_owned()
-    } else if v.abs() < 0.1 {
+    if v != 0.0 && v.abs() < 0.1 {
         format!("${v:.3}")
     } else {
         format!("${v:.2}")
     }
-}
-
-/// A signed dollar delta: `+$0.021`, `-$0.30`.
-pub fn usd_delta(v: f64) -> String {
-    let sign = if v < 0.0 { "\u{2212}" } else { "+" };
-    format!("{sign}{}", usd(v.abs()))
 }
 
 /// `412 ms`, `3.2 s`, `4m 12s`, `1h 07m`.
@@ -401,6 +522,14 @@ pub fn dur(ms: u64) -> String {
         1000..=59_999 => format!("{:.1} s", ms as f64 / 1000.0),
         60_000..=3_599_999 => format!("{}m {:02}s", ms / 60_000, ms % 60_000 / 1000),
         _ => format!("{}h {:02}m", ms / 3_600_000, ms % 3_600_000 / 60_000),
+    }
+}
+
+/// [`dur`] for a column of long ones, where seconds are noise: `53m`, `1h 54m`.
+pub fn dur_coarse(ms: u64) -> String {
+    match ms {
+        60_000..=3_599_999 => format!("{}m", ms / 60_000),
+        _ => dur(ms),
     }
 }
 
@@ -430,6 +559,11 @@ pub fn rate(v: f64) -> String {
     }
 }
 
+/// A mean of rates, to the places a mean has: `1.00`, `0.67`.
+pub fn mean_rate(v: f64) -> String {
+    format!("{v:.2}")
+}
+
 pub fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -455,17 +589,121 @@ pub fn bytes(n: u64) -> String {
     }
 }
 
+/// `1,420`, `0.95`: at most three decimals, none of them idle. What three would round away to
+/// nothing keeps its size: `1e-5`.
+pub fn number(v: f64) -> String {
+    if v.fract() == 0.0 && v.abs() < 1e15 {
+        let digits = thousands(v.abs() as u64);
+        return if v < 0.0 {
+            format!("\u{2212}{digits}")
+        } else {
+            digits
+        };
+    }
+    if v.abs() < 0.001 {
+        return format!("{v:.1e}").replace(".0e", "e");
+    }
+    let s = format!("{v:.3}");
+    s.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// What a gate read against its bar: `41 ms \u{2264} 250 ms`, `0.99 x \u{2265} 0.95 x`. The sign
+/// is the gate's rule, not whether it held. The wire has no direction, but the verdict gives it
+/// away unless the reading sits exactly on the bar: `200 of 200 / bar 200`.
+pub fn gate_reading(g: &GateResult) -> String {
+    let unit = g.unit.as_deref().unwrap_or_default();
+    let figure = |v: f64| match unit {
+        "" => number(v),
+        u => format!("{} {u}", number(v)),
+    };
+    // "163 of 200" already names its whole.
+    let bar = |t: f64| match unit.starts_with("of ") {
+        true => number(t),
+        false => figure(t),
+    };
+    match (g.value, g.threshold) {
+        (Some(v), Some(t)) if v == t => format!("{} / bar {}", figure(v), bar(t)),
+        (Some(v), Some(t)) => {
+            let sign = if (v < t) == g.passed {
+                '\u{2264}'
+            } else {
+                '\u{2265}'
+            };
+            format!("{} {sign} {}", figure(v), bar(t))
+        }
+        (Some(v), None) => figure(v),
+        (None, Some(t)) => format!("bar {}", bar(t)),
+        (None, None) => String::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_gate_reads_against_its_bar() {
+        let g = |passed, value, threshold, unit: &str| {
+            gate_reading(&GateResult {
+                passed,
+                value,
+                threshold,
+                unit: Some(unit.into()),
+                message: None,
+            })
+        };
+        assert_eq!(
+            g(true, Some(41.0), Some(250.0), "ms"),
+            "41 ms \u{2264} 250 ms"
+        );
+        assert_eq!(
+            g(false, Some(300.0), Some(250.0), "ms"),
+            "300 ms \u{2264} 250 ms"
+        );
+        assert_eq!(
+            g(true, Some(0.99), Some(0.95), "x"),
+            "0.99 x \u{2265} 0.95 x"
+        );
+        assert_eq!(
+            g(false, Some(163.0), Some(200.0), "of 200"),
+            "163 of 200 \u{2265} 200"
+        );
+        assert_eq!(
+            g(true, Some(200.0), Some(200.0), "of 200"),
+            "200 of 200 / bar 200"
+        );
+        assert_eq!(g(true, Some(1420.0), None, ""), "1,420");
+        assert_eq!(g(true, None, Some(5.0), "s"), "bar 5 s");
+        assert_eq!(g(true, None, None, "s"), "");
+        assert_eq!(
+            g(true, Some(0.000_003_2), Some(0.000_01), ""),
+            "3.2e-6 \u{2264} 1e-5"
+        );
+    }
+
+    #[test]
+    fn a_list_is_cut_between_rows() {
+        let feet = [50.0, 77.0, 104.0, 163.0];
+        let none = 0.0..0.0;
+        assert_eq!(whole_rows(&feet, none.clone(), 200.0), 200.0);
+        assert_eq!(whole_rows(&feet, none.clone(), 150.0), 104.0);
+        assert_eq!(whole_rows(&feet, none.clone(), 104.0), 104.0);
+        assert_eq!(whole_rows(&[], none, 90.0), 90.0);
+        // Prose or a patch has no rows: the room is used whole.
+        assert_eq!(whole_rows(&feet, 104.0..163.0, 150.0), 150.0);
+    }
 
     #[test]
     fn units_read_exactly() {
         assert_eq!(usd(0.0142), "$0.014");
         assert_eq!(usd(0.214), "$0.21");
         assert_eq!(usd(12.4), "$12.40");
-        assert_eq!(usd(0.0), "$0");
-        assert_eq!(usd_delta(-0.3), "\u{2212}$0.30");
+        assert_eq!(usd(0.0), "$0.00");
+        assert_eq!(dur_coarse(53 * 60_000), "53m");
+        assert_eq!(dur_coarse(114 * 60_000), "1h 54m");
+        assert_eq!(mean_rate(1.0), "1.00");
+        assert_eq!(short_id("r-0418"), "r-0418");
+        assert_eq!(short_id("20261225-035612-ab12cd34"), "ab12cd34");
         assert_eq!(dur(412), "412 ms");
         assert_eq!(dur(3_210), "3.2 s");
         assert_eq!(dur(252_000), "4m 12s");

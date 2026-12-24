@@ -92,7 +92,7 @@ def run(task, config, case, mutant, tmp):
     reward = logs / "verifier/reward.json"
     reward.write_text('{"reward":1,"passed":true,"metrics":{},"gates":{}}')
     start = time.monotonic()
-    script("tests/test.sh", min(30, config["verifier"]["timeout_sec"]))
+    script("tests/test.sh", config["verifier"]["timeout_sec"])
     elapsed = time.monotonic() - start
     result = json.loads(reward.read_text())
     print(task.name, case, f"{elapsed:.3f}s", json.dumps(result), flush=True)

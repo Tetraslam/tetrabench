@@ -4,6 +4,7 @@
 //! only through `RunLayout`, which validates them, and through [`files`], which refuses
 //! symlinks.
 
+mod engines;
 mod files;
 mod http;
 mod mine;
@@ -14,7 +15,7 @@ mod trials;
 
 use crate::AppState;
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::State,
     middleware,
     response::sse::{Event, KeepAlive, Sse},
@@ -22,19 +23,19 @@ use axum::{
 };
 use futures_util::Stream;
 use http::{ApiError, ApiResult, Body, Params, blocking};
-use std::{convert::Infallible, time::Duration};
-use tb_core::{EngineStatusResponse, HealthResponse, SearchHit, SearchQuery};
+use std::{
+    convert::Infallible,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+use tb_core::{HealthResponse, SearchHit, SearchQuery};
 use tb_core::{SqlRequest, SqlResponse};
-use tb_engines::SandboxEngine;
 use tokio::sync::broadcast::error::RecvError;
 
 const KEEP_ALIVE: Duration = Duration::from_secs(15);
-/// `tb` gives daemon discovery 100 ms before falling back to offline mode.
-const POOL_BUDGET: Duration = Duration::from_millis(40);
-/// Below the clients' four second request timeout.
-const ENGINE_BUDGET: Duration = Duration::from_secs(3);
 
 pub fn router(state: AppState) -> Router {
+    let telemetry = engines::Telemetry::start(&state);
     Router::new()
         .route("/api/health", get(health))
         .route("/api/runs", get(runs::list).post(runs::create))
@@ -56,9 +57,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mine/sessions", get(mine::sessions))
         .route("/api/mine/sessions/{id}", get(mine::session))
         .route("/api/mine/draft", post(mine::draft))
-        .route("/api/engines", get(engines))
+        .route("/api/engines", get(engines::status))
         .route("/api/events", get(events))
-        .layer(axum::Extension(tasks::Indexed::default()))
+        .layer(Extension(tasks::Indexed::default()))
+        .layer(Extension(telemetry))
         .fallback(async || ApiError::not_found("no such endpoint"))
         .method_not_allowed_fallback(async || {
             ApiError::new(
@@ -73,40 +75,33 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
+/// `tb` gives daemon discovery 100 ms before falling back to offline mode, so this asks
+/// nothing of any engine's backend.
 async fn health(State(state): State<AppState>) -> ApiResult<Json<HealthResponse>> {
-    let pool = tokio::time::timeout(POOL_BUDGET, state.engines.docker().health());
     let db = state.db.clone();
-    let (pool, db) = tokio::join!(pool, blocking(move || Ok(db.stats()?)));
+    let db = blocking(move || Ok(db.stats()?)).await?;
     Ok(Json(HealthResponse {
         version: env!("CARGO_PKG_VERSION").into(),
         uptime_secs: state.started.elapsed().as_secs(),
         active_runs: state.scheduler.active(),
-        pools: pool
-            .ok()
-            .and_then(Result::ok)
-            .and_then(|h| h.pool)
-            .into_iter()
-            .collect(),
-        db: db?,
+        pools: vec![state.engines.docker().pool_stats()],
+        db,
     }))
-}
-
-async fn engines(State(state): State<AppState>) -> Json<EngineStatusResponse> {
-    let engines = state.engines.health(ENGINE_BUDGET).await;
-    let (tigris_healthy, pending_uploads) = state.sync_status();
-    Json(EngineStatusResponse {
-        engines: engines.into_iter().map(Into::into).collect(),
-        tigris_healthy,
-        pending_uploads,
-    })
 }
 
 async fn search(
     State(state): State<AppState>,
+    Extension(telemetry): Extension<Arc<engines::Telemetry>>,
     Params(mut query): Params<SearchQuery>,
 ) -> ApiResult<Json<Vec<SearchHit>>> {
     query.limit = Some(query.limit.unwrap_or(50).min(1000));
-    let hits = blocking(move || state.db.search(&query).map_err(ApiError::bad_query)).await?;
+    let hits = blocking(move || {
+        let started = Instant::now();
+        let hits = state.db.search(&query).map_err(ApiError::bad_query)?;
+        telemetry.searched(started.elapsed());
+        Ok(hits)
+    })
+    .await?;
     Ok(Json(hits))
 }
 

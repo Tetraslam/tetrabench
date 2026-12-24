@@ -2,8 +2,7 @@
 
 use rune::{El, Tx, col, row, text};
 use rune_ui::{
-    Button, ButtonTone, ModalPanel, ModalSheet, ModalWidth, Paint, ScrimBounds, Segmented,
-    TextField, ornament,
+    Button, ModalPanel, ModalSheet, ModalWidth, Paint, ScrimBounds, Segmented, TextField, ornament,
 };
 
 use crate::app::{ATTEMPTS, App, Dialog, ENGINES, HARNESSES};
@@ -56,6 +55,10 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
                 (&["G", "E"], "Engines"),
             ],
         ),
+        (
+            "Tasks & Mine",
+            &[(&["O"], "Oracle check"), (&["S"], "Copy shell command")],
+        ),
     ],
     &[
         (
@@ -68,7 +71,7 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
                 (&["\u{21b5}"], "Open what is selected"),
                 (&["Esc"], "Back or close"),
                 (&["Tab"], "Next tab"),
-                (&["/"], "Search the trajectory"),
+                (&["/"], "Search or filter"),
             ],
         ),
         (
@@ -97,13 +100,26 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
             "Trajectory",
             &[
                 (&["F"], "Follow a live trial"),
-                (&["M"], "Next search match"),
                 (&[",", "."], "Prev, next attempt"),
             ],
         ),
         (
-            "Tasks & Mine",
-            &[(&["O"], "Oracle check"), (&["S"], "Copy shell command")],
+            "Typing a search",
+            &[
+                (&["\u{21b5}"], "Next or best match"),
+                (&["Shift", "\u{21b5}"], "Previous match"),
+                (&["Tab"], "To the results"),
+                (&["\u{2193}"], "To the trace"),
+            ],
+        ),
+        (
+            "With a search on",
+            &[
+                (&["M"], "Next match"),
+                (&["Shift", "M"], "Previous match"),
+                (&["O"], "Results elsewhere"),
+                (&["A"], "This run or all runs"),
+            ],
         ),
     ],
 ];
@@ -244,12 +260,12 @@ fn new_run(s: &App, p: Paint) -> El {
                 })
                 .build(p),
         )
-        .button(
+        .button(ui::primary(
+            p,
             Button::new("Launch")
                 .key("new-run-launch")
-                .tone(ButtonTone::Primary)
-                .on_press_tx(|s: &mut App, tx: &mut Tx| s.launch(tx))
-                .build(p),
-        )
+                .disabled(s.offline())
+                .on_press_tx(|s: &mut App, tx: &mut Tx| s.launch(tx)),
+        ))
         .build(p)
 }

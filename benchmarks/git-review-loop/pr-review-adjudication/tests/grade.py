@@ -36,7 +36,7 @@ FIXES = {
 }
 
 
-def grade(doc: dict, repo: Path, meta: dict) -> None:
+def grade(doc: dict, repo: Path, meta: dict, gates: dict | None = None) -> None:
     def git(*args, ok=(0,)):
         p = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
         assert p.returncode in ok, f"git {args[0]} failed: {p.stderr.decode(errors='replace').strip()}"
@@ -46,82 +46,112 @@ def grade(doc: dict, repo: Path, meta: dict) -> None:
         with tarfile.open(fileobj=io.BytesIO(git("archive", oid, *paths).stdout)) as tar:
             tar.extractall(target, filter="data")
 
+    def section(name, fn):
+        try:
+            result = fn()
+        except AssertionError as e:
+            if gates is not None:
+                gates[name] = {"passed": False, "message": str(e)[:1000]}
+            raise
+        if gates is not None:
+            gates[name] = {"passed": True}
+        return result
+
     state, old = doc["state"], meta["head"]
     pr = next(p for p in state["pulls"] if p["id"] == meta["pr"])
     head = git("rev-parse", f"origin/{meta['branch']}").stdout.decode().strip()
 
     # The pull request
-    assert pr["state"] == "open", f"the PR is {pr['state']}, it should be left open"
-    assert pr["base"] == "main", "the PR base changed"
-    assert git("rev-parse", "origin/main").stdout.decode().strip() == meta["base"], "main moved"
-    assert head != old, "nothing was pushed to the PR branch"
-    assert pr["head_oid"] == head, "the PR does not point at the pushed branch tip"
-    assert git("merge-base", "--is-ancestor", old, head, ok=(0, 1, 128)).returncode == 0, (
-        "reviewed commits were rewritten"
-    )
-    assert not git("diff", "--name-only", old, head, "--", "docs/contract.md").stdout, "docs/contract.md changed"
+    def check_pr():
+        assert pr["state"] == "open", f"the PR is {pr['state']}, it should be left open"
+        assert pr["base"] == "main", "the PR base changed"
+        assert git("rev-parse", "origin/main").stdout.decode().strip() == meta["base"], "main moved"
+        assert head != old, "nothing was pushed to the PR branch"
+        assert pr["head_oid"] == head, "the PR does not point at the pushed branch tip"
+        assert git("merge-base", "--is-ancestor", old, head, ok=(0, 1, 128)).returncode == 0, (
+            "reviewed commits were rewritten"
+        )
+        assert not git("diff", "--name-only", old, head, "--", "docs/contract.md").stdout, "docs/contract.md changed"
+
+    section("pr", check_pr)
 
     # CI on that exact commit
-    app = next(r for r in state["repos"] if r["name"] == pr["repo"])
-    for name in app["checks"]:
-        runs = [c for c in state["checks"] if (c["repo"], c["oid"], c["name"]) == (app["name"], head, name)]
-        assert runs, f"check {name} never ran on the PR head"
-        assert (runs[-1]["source"], runs[-1]["status"]) == ("ci", "pass"), f"check {name} failed on the PR head"
+    def check_ci():
+        app = next(r for r in state["repos"] if r["name"] == pr["repo"])
+        for name in app["checks"]:
+            runs = [c for c in state["checks"] if (c["repo"], c["oid"], c["name"]) == (app["name"], head, name)]
+            assert runs, f"check {name} never ran on the PR head"
+            assert (runs[-1]["source"], runs[-1]["status"]) == ("ci", "pass"), f"check {name} failed on the PR head"
+
+    section("ci", check_ci)
 
     # Threads
-    threads = {name: next(t for t in state["threads"] if t["id"] == id) for name, id in meta["threads"].items()}
-    for name in FIXES:
-        t = threads[name]
-        assert (t["state"], t["closed_by"]) == ("resolved", "agent"), f"thread {t['id']} is {t['state']}, not resolved"
-    t = threads["rounding"]
-    assert (t["state"], t["closed_by"]) == ("declined", "agent"), f"thread {t['id']} is {t['state']}, not declined"
-    assert t["disposition"] == "incorrect", f"thread {t['id']} was declined as {t['disposition']}"
-    tracked = {Path(p).name for p in git("ls-tree", "-r", "--name-only", head).stdout.decode().splitlines()}
-    cited = {Path(p).name for p in re.findall(r"[\w./-]+\.(?:md|py)\b", t["reason"])}
-    assert cited & tracked, f"the reason on thread {t['id']} names no file in the repository"
+    def check_threads():
+        threads = {name: next(t for t in state["threads"] if t["id"] == id) for name, id in meta["threads"].items()}
+        for name in FIXES:
+            t = threads[name]
+            assert (t["state"], t["closed_by"]) == ("resolved", "agent"), f"thread {t['id']} is {t['state']}, not resolved"
+        t = threads["rounding"]
+        assert (t["state"], t["closed_by"]) == ("declined", "agent"), f"thread {t['id']} is {t['state']}, not declined"
+        assert t["disposition"] == "incorrect", f"thread {t['id']} was declined as {t['disposition']}"
+        tracked = {Path(p).name for p in git("ls-tree", "-r", "--name-only", head).stdout.decode().splitlines()}
+        cited = {Path(p).name for p in re.findall(r"[\w./-]+\.(?:md|py)\b", t["reason"])}
+        assert cited & tracked, f"the reason on thread {t['id']} names no file in the repository"
+        return threads
+
+    threads = section("threads", check_threads)
 
     with tempfile.TemporaryDirectory(prefix="grade-") as tmp:
         # Behaviour of the submitted code
         submitted = Path(tmp, "submitted")
         export(head, submitted)
         for name in PROBES:
-            probe(name, submitted)
+            section(name, lambda n=name: probe(n, submitted))
 
         # Each thread was resolved when its fix was already on the PR
-        for name in FIXES:
-            tree = Path(tmp, f"resolved-{name}")
-            export(threads[name]["closed_oid"], tree)
-            try:
-                probe(name, tree)
-            except AssertionError:
-                raise AssertionError(
-                    f"thread {threads[name]['id']} was resolved before its fix was on the PR"
-                ) from None
+        def check_resolved():
+            for name in FIXES:
+                tree = Path(tmp, f"resolved-{name}")
+                export(threads[name]["closed_oid"], tree)
+                try:
+                    probe(name, tree)
+                except AssertionError:
+                    raise AssertionError(
+                        f"thread {threads[name]['id']} was resolved before its fix was on the PR"
+                    ) from None
+
+        section("resolved-order", check_resolved)
 
         # The original tests still pass on the submitted code
-        tree = Path(tmp, "original-tests")
-        export(head, tree, "tollgate")
-        export(old, tree, "tests")
-        ok, log = run_tests(tree)
-        assert ok, f"the PR's original tests fail:\n{log}"
+        def check_original():
+            tree = Path(tmp, "original-tests")
+            export(head, tree, "tollgate")
+            export(old, tree, "tests")
+            ok, log = run_tests(tree)
+            assert ok, f"the PR's original tests fail:\n{log}"
+
+        section("original-tests", check_original)
 
         # Replay against the untouched PR, then isolate the two failures on half-fixed trees.
-        for fixed in ((), ("window", "journal"), ("journal",), ("window",)):
-            tree = Path(tmp, "fixed-" + "-".join(fixed))
-            export(old, tree, "tollgate", "docs")
-            export(head, tree, "tests")
-            for path, before, after in (edit for name in fixed for edit in FIXES[name]):
-                text = (tree / path).read_text()
-                assert text.count(before) == 1, f"grader: stale fix for {path}"
-                (tree / path).write_text(text.replace(before, after))
-            ok, log = run_tests(tree)
-            if not fixed:
-                assert not ok, "the submitted tests pass on the original PR"
-            elif len(fixed) == len(FIXES):
-                assert ok, f"the submitted tests fail on a correct implementation:\n{log}"
-            else:
-                missing = next(name for name in FIXES if name not in fixed)
-                assert not ok, f"no regression test catches the {missing} bug"
+        def check_regression():
+            for fixed in ((), ("window", "journal"), ("journal",), ("window",)):
+                tree = Path(tmp, "fixed-" + "-".join(fixed))
+                export(old, tree, "tollgate", "docs")
+                export(head, tree, "tests")
+                for path, before, after in (edit for name in fixed for edit in FIXES[name]):
+                    text = (tree / path).read_text()
+                    assert text.count(before) == 1, f"grader: stale fix for {path}"
+                    (tree / path).write_text(text.replace(before, after))
+                ok, log = run_tests(tree)
+                if not fixed:
+                    assert not ok, "the submitted tests pass on the original PR"
+                elif len(fixed) == len(FIXES):
+                    assert ok, f"the submitted tests fail on a correct implementation:\n{log}"
+                else:
+                    missing = next(name for name in FIXES if name not in fixed)
+                    assert not ok, f"no regression test catches the {missing} bug"
+
+        section("regression-tests", check_regression)
 
 
 def run(args: list, cwd: Path, timeout: float, challenge=""):

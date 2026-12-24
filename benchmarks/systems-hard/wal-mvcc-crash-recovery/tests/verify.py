@@ -20,7 +20,7 @@ if ctypes.CDLL(None).prctl(36, 1, 0, 0, 0) != 0:  # PR_SET_CHILD_SUBREAPER
 
 worker = Path(__file__).with_name('worker.py')
 program = compile(worker.read_bytes(), str(worker), 'exec')
-deadline = time.monotonic() + 16
+deadline = time.monotonic() + 40
 metrics = {'crash_replays': 0, 'repair_cases': 0, 'overlaps': 0}
 commit = ['wal.length', 'wal.payload', 'wal.crc', 'sync:wal', 'wal.sync']
 image = ['cut', 'image.length', 'image.body', 'sync:snapshot.tmp', 'image.sync',

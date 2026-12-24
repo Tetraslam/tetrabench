@@ -296,4 +296,8 @@ git diff --cached --binary --no-ext-diff --no-textconv -- ."#,
         anyhow::bail!("interactive shell unavailable for this engine")
     }
     async fn destroy(&self) -> Result<()>;
+    /// Keep credential leases alive until the sandbox is physically gone.
+    async fn destroy_and_wait(&self) -> Result<()> {
+        self.destroy().await
+    }
 }

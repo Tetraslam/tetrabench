@@ -15,11 +15,13 @@ use anyhow::{Context, Result, ensure};
 use hyper::{Method, StatusCode};
 use serde_json::{Value, json};
 use tb_core::UserSpec;
+use tokio::sync::OwnedMutexGuard;
 
 use super::{
     LABEL_MANAGED, LABEL_PHASE, LABEL_RUN, LABEL_TRIAL,
     api::{Api, has_status},
     archive, image,
+    reaper::{Reaper, Removal},
 };
 use crate::traits::{MountSpec, NetworkPolicy, SandboxPhase, SandboxRequest};
 
@@ -31,7 +33,7 @@ const KEEPALIVE: &str = "while :; do sleep 86400 & wait $!; done";
 /// Everything that is baked into a container at creation.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct Key {
-    image: String,
+    pub image: String,
     network: &'static str,
     mounts: Vec<MountSpec>,
     user: Option<String>,
@@ -133,26 +135,28 @@ impl Key {
     }
 }
 
-/// Owns one container: dropping it without `remove` still deletes it.
+/// Owns one container. Dropping it hands it to the reaper.
 pub(super) struct Container {
     api: Api,
+    reaper: Arc<Reaper>,
     pub id: String,
-    removed: AtomicBool,
+    buried: AtomicBool,
 }
 
 impl Container {
-    pub async fn boot(api: &Api, key: &Key) -> Result<Self> {
+    pub async fn boot(api: &Api, reaper: &Arc<Reaper>, key: &Key) -> Result<Self> {
         let created: Value = api
             .json(Method::POST, "/containers/create", Some(&key.spec()))
             .await
             .context("create container")?;
         let container = Self {
             api: api.clone(),
+            reaper: reaper.clone(),
             id: created["Id"]
                 .as_str()
                 .context("container has no Id")?
                 .to_owned(),
-            removed: AtomicBool::new(false),
+            buried: AtomicBool::new(false),
         };
         let started = async {
             let dirs = key.log_dirs();
@@ -179,35 +183,30 @@ impl Container {
         }
     }
 
+    /// Starts the removal without waiting for it.
+    pub fn bury(&self) -> Removal {
+        self.buried.store(true, Ordering::Release);
+        self.reaper.bury(&self.id)
+    }
+
+    /// Returns once the container is gone.
     pub async fn remove(&self) -> Result<()> {
-        if !self.removed.load(Ordering::Acquire) {
-            self.api.remove(&self.id).await?;
-            self.removed.store(true, Ordering::Release);
+        if self.buried.load(Ordering::Acquire) {
+            return self.reaper.settle(&self.id).await;
         }
-        Ok(())
+        self.bury().wait().await
     }
 }
 
 impl Drop for Container {
     fn drop(&mut self) {
-        if *self.removed.get_mut() {
-            return;
-        }
-        let (api, id) = (self.api.clone(), std::mem::take(&mut self.id));
-        match tokio::runtime::Handle::try_current() {
-            Ok(runtime) => {
-                runtime.spawn(async move {
-                    if let Err(error) = api.remove(&id).await {
-                        tracing::warn!(%id, %error, "failed to remove dropped container");
-                    }
-                });
-            }
-            Err(_) => tracing::warn!(%id, "container leaked: dropped outside the runtime"),
+        if !*self.buried.get_mut() || self.reaper.has_failed(&self.id) {
+            self.reaper.bury(&self.id);
         }
     }
 }
 
-type Slot = Arc<tokio::sync::Mutex<Option<Container>>>;
+pub(super) type Slot = Arc<tokio::sync::Mutex<Option<Container>>>;
 
 /// Idle containers, at most one per key. A slot's lock is held while it boots, so
 /// a checkout that arrives early waits for that boot instead of starting another.
@@ -224,15 +223,17 @@ impl WarmPool {
         }
     }
 
-    /// Reserves a slot to boot into, or `None` when full or already warm.
-    pub fn reserve(&self, key: &Key) -> Option<Slot> {
+    /// Reserves a slot to boot into, or `None` when full or already warm. It comes
+    /// locked, so nobody can see it before its boot has ended.
+    pub fn reserve(&self, key: &Key) -> Option<(Slot, OwnedMutexGuard<Option<Container>>)> {
         let mut slots = self.slots.lock().expect("warm pool");
         if slots.len() >= self.capacity || slots.contains_key(key) {
             return None;
         }
         let slot = Slot::default();
+        let guard = slot.clone().try_lock_owned().expect("new slot");
         slots.insert(key.clone(), slot.clone());
-        Some(slot)
+        Some((slot, guard))
     }
 
     pub fn take(&self, key: &Key) -> Option<Slot> {
@@ -255,7 +256,13 @@ impl WarmPool {
             .collect()
     }
 
-    pub fn len(&self) -> usize {
-        self.slots.lock().expect("warm pool").len()
+    /// Slots that hold a container, and slots that are still waiting for one.
+    pub fn idle_and_booting(&self) -> (u64, u64) {
+        let slots = self.slots.lock().expect("warm pool");
+        let idle = slots
+            .values()
+            .filter(|slot| slot.try_lock().is_ok_and(|held| held.is_some()))
+            .count();
+        (idle as u64, (slots.len() - idle) as u64)
     }
 }

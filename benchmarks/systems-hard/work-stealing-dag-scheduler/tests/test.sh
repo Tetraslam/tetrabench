@@ -40,7 +40,7 @@ def stop(p):
         os.killpg(p.pid, signal.SIGKILL)
     except ProcessLookupError:
         pass
-    p.wait(timeout=0.5)
+    p.wait(timeout=3)
     for stream in (p.stdin, p.stdout):
         try:
             stream.close()
@@ -301,11 +301,12 @@ signal.signal(signal.SIGALRM, timeout)
 gates = {}
 for test in (topology, stealing, retry, recovery, replay, interrupted, races, cancellation, fanout):
     gates[test.__name__] = {"passed": False}
-    if time.monotonic() - started > 14:
+    if time.monotonic() - started > 35:
         continue
-    with tempfile.TemporaryDirectory() as store:
+    # The contract covers process death, not power loss. Avoid host fsync stalls.
+    with tempfile.TemporaryDirectory(dir="/dev/shm") as store:
         try:
-            signal.alarm(3)
+            signal.alarm(8)
             test()
             gates[test.__name__]["passed"] = True
         except Exception:

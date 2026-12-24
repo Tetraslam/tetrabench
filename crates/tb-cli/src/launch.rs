@@ -243,6 +243,7 @@ impl Run {
                     && self.mod_set.is_empty()),
             "mod overrides require a source"
         );
+        let mut bindings = Vec::new();
         for name in &mut spec.mods {
             *name = stack_name(name, self)?;
             if name == "none" {
@@ -261,10 +262,26 @@ impl Run {
                 .filter(|a| !matches!(a.as_str(), "oracle" | "custom"))
             {
                 let bundle = resolve_mod(name, agent)?;
+                bindings.extend(
+                    bundle
+                        .secrets
+                        .env
+                        .values()
+                        .chain(bundle.secrets.files().values())
+                        .cloned(),
+                );
                 if spec.harnesses.len() == 1 {
                     spec.mod_digests.insert(name.clone(), bundle.mod_digest);
                 }
             }
+        }
+        if !bindings.is_empty() {
+            let redact =
+                offline::Rewriter::redacting(bindings.iter().map(|secret| secret.expose()));
+            ensure!(
+                !redact.contains(&serde_json::to_vec(&spec)?),
+                "run metadata contains a resolved credential"
+            );
         }
         spec.expand("validate")?;
         Ok(spec)

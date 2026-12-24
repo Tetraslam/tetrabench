@@ -286,18 +286,6 @@ impl Harness {
             );
             command = Some(args.remove(0));
         }
-        if let Some(effort) = &config.reasoning_effort {
-            match name {
-                "claude-code" => args.extend(["--effort".into(), effort.clone()]),
-                "pi" => args.extend(["--thinking".into(), effort.clone()]),
-                "codex" => args.extend([
-                    "-c".into(),
-                    format!("model_reasoning_effort={}", Value::from(effort.as_str())),
-                ]),
-                // OpenCode takes it as a model variant; see `invoke`.
-                _ => {}
-            }
-        }
         let mut secrets = BTreeMap::new();
         for (key, reference) in &config.secrets {
             secrets.insert(key.clone(), auth.resolve(reference)?);
@@ -418,7 +406,7 @@ impl Plan {
             for stack in spec.mods.iter().filter(|stack| !is_bare(stack)) {
                 ensure!(harness.is_agent(), "{name} does not support mods");
                 let bundle = crate::launch::resolve_mod(stack, name)
-                    .with_context(|| format!("cannot resolve mod {stack} for {name}"))?;
+                    .with_context(|| format!("cannot resolve mod for {name}"))?;
                 secrets.extend(bundle.secrets.env.values().cloned());
                 secrets.extend(bundle.secrets.files().values().cloned());
                 bundles.insert((name.clone(), stack.clone()), Arc::new(bundle));
@@ -430,8 +418,13 @@ impl Plan {
         let scratch = config.paths.cache_dir.join("offline");
         fs::create_dir_all(&scratch)
             .with_context(|| format!("cannot create {}", scratch.display()))?;
+        let redact = Rewriter::redacting(secrets.iter().map(SecretString::expose));
+        ensure!(
+            !redact.contains(&serde_json::to_vec(&spec)?),
+            "run metadata contains a resolved credential"
+        );
         Ok(Self {
-            redact: Rewriter::redacting(secrets.iter().map(SecretString::expose)),
+            redact,
             spec,
             config,
             engine,
@@ -988,7 +981,9 @@ impl AgentRun<'_> {
             secrets.extend(staging.env);
         }
         secrets.extend(harness.secrets.clone());
-        if harness.adapter.name() == "opencode"
+        // Adapters translate the suffix to their CLI's effort flag. An
+        // explicit matrix variant takes precedence over the config default.
+        if harness.is_agent()
             && let Some(effort) = &harness.config.reasoning_effort
             && !ctx.model.contains('#')
         {
@@ -1096,7 +1091,7 @@ impl AgentRun<'_> {
         let usage = blocking(move || {
             let parsed = adapter.finalize_trajectory(&log, &extra);
             let (mut trajectory, usage) = parsed.unwrap_or_else(|error| {
-                tracing::warn!(trial = session, "unusable trajectory: {error:#}");
+                tracing::warn!(trial = session, "unusable trajectory");
                 let message = format!("The agent log could not be parsed: {error:#}");
                 let trajectory = AtifTrajectory {
                     session_id: session,
@@ -1229,7 +1224,7 @@ fn store_artifact(
     let excluded = |pattern: &String| {
         glob(pattern.as_bytes(), path.as_bytes()) || glob(pattern.as_bytes(), base.as_bytes())
     };
-    if exclude.iter().any(excluded) {
+    if exclude.iter().any(excluded) || redact.contains(name.as_os_str().as_encoded_bytes()) {
         return Ok(());
     }
     let kind = fs::symlink_metadata(source)?.file_type();
@@ -1322,12 +1317,47 @@ fn workspace_diff(scratch: &Path, redact: &Rewriter) -> Result<Vec<u8>> {
 // ---------------------------------------------------------------------------
 
 /// Replaces fixed byte strings, longest first.
-struct Rewriter {
+pub(crate) struct Rewriter {
     pairs: Vec<(Vec<u8>, Vec<u8>)>,
     first: [bool; 256],
 }
 
 impl Rewriter {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pairs.is_empty()
+    }
+
+    pub(crate) fn provider_env() -> Self {
+        let keys = [
+            Provider::OpenRouter,
+            Provider::Anthropic,
+            Provider::OpenAi,
+            Provider::LiteLlm,
+        ]
+        .into_iter()
+        .filter_map(Provider::key_env)
+        .filter_map(|name| std::env::var(name).ok())
+        .collect::<Vec<_>>();
+        // A short placeholder such as "x" must not rewrite JSON field names
+        // or make commands containing that character impossible to invoke.
+        Self::redacting(
+            keys.iter()
+                .map(String::as_str)
+                .filter(|v| v.trim().len() >= 8),
+        )
+    }
+
+    pub(crate) fn contains(&self, data: &[u8]) -> bool {
+        !self.pairs.is_empty()
+            && data.iter().enumerate().any(|(at, &byte)| {
+                self.first[usize::from(byte)]
+                    && self
+                        .pairs
+                        .iter()
+                        .any(|(from, _)| data[at..].starts_with(from))
+            })
+    }
+
     fn new(pairs: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) -> Self {
         let mut pairs: Vec<_> = pairs
             .into_iter()
@@ -1344,7 +1374,7 @@ impl Rewriter {
 
     /// Covers each secret as it is, JSON-escaped and URL-encoded. For credential files it
     /// also covers the parts an agent would print separately.
-    fn redacting<'a>(secrets: impl IntoIterator<Item = &'a str>) -> Self {
+    pub(crate) fn redacting<'a>(secrets: impl IntoIterator<Item = &'a str>) -> Self {
         fn leaves(value: &Value, out: &mut Vec<String>) {
             match value {
                 // Long enough to be a token rather than a setting.
@@ -1365,13 +1395,19 @@ impl Rewriter {
             values.push(secret.to_owned());
             match serde_json::from_str::<Value>(secret) {
                 Ok(value) if value.is_object() || value.is_array() => leaves(&value, &mut values),
-                _ if secret.contains('\n') => values.extend(
+                _ => {}
+            }
+            // Lines flush independently, even when a credential spans chunks.
+            if secret.contains('\n') {
+                values.extend(
                     secret
                         .lines()
-                        .map(|line| line.trim().to_owned())
-                        .filter(|line| line.len() >= 12),
-                ),
-                _ => {}
+                        .map(str::trim)
+                        .filter(|s| {
+                            !s.is_empty() && !matches!(*s, "{" | "}" | "[" | "]" | "}," | "],")
+                        })
+                        .map(str::to_owned),
+                );
             }
         }
         Self::new(values.into_iter().flat_map(|value| {
@@ -1406,16 +1442,30 @@ impl Rewriter {
         out
     }
 
-    fn text(&self, text: &str) -> String {
+    pub(crate) fn text(&self, text: &str) -> String {
+        if self.pairs.is_empty() {
+            return text.to_owned();
+        }
         String::from_utf8_lossy(&self.apply(text.as_bytes())).into_owned()
     }
 
-    /// Rewrites string values. Keys and numbers stay, so typed records still parse.
-    fn json(&self, value: &mut Value) {
+    /// Tool arguments and reward gate names can contain user-controlled keys.
+    pub(crate) fn json(&self, value: &mut Value) {
+        if self.pairs.is_empty() {
+            return;
+        }
         match value {
             Value::String(text) => *text = self.text(text),
             Value::Array(items) => items.iter_mut().for_each(|item| self.json(item)),
-            Value::Object(map) => map.values_mut().for_each(|item| self.json(item)),
+            Value::Object(map) => {
+                map.values_mut().for_each(|item| self.json(item));
+                if map.keys().any(|key| self.contains(key.as_bytes())) {
+                    *map = std::mem::take(map)
+                        .into_iter()
+                        .map(|(k, v)| (self.text(&k), v))
+                        .collect();
+                }
+            }
             _ => {}
         }
     }
@@ -1772,10 +1822,38 @@ echo "{\"reward\":$r}" > /logs/verifier/reward.json"#;
     }
 
     #[tokio::test]
+    async fn split_lines_and_untrusted_keys_are_redacted() {
+        let redact = Rewriter::redacting(["firstpart\nlastpart"]);
+        let (tx, rx) = mpsc::channel(3);
+        for (stderr, data) in [
+            (false, "firstpart\nla"),
+            (true, "firstpart\n"),
+            (false, "stpart"),
+        ] {
+            tx.send(StreamChunk {
+                stderr,
+                data: data.as_bytes().to_vec(),
+            })
+            .await
+            .unwrap();
+        }
+        drop(tx);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("agent.log");
+        let log = record_log(rx, path.clone(), &redact).await.unwrap();
+        assert_eq!(log, "[REDACTED]\n".repeat(3));
+        assert_eq!(fs::read_to_string(path).unwrap(), log);
+        let mut payload = json!({"tool_args":{"firstpart":"lastpart"}});
+        redact.json(&mut payload);
+        assert_eq!(payload, json!({"tool_args":{"[REDACTED]":"[REDACTED]"}}));
+    }
+
+    #[tokio::test]
     async fn matrix_writes_the_contract_without_secrets() {
         let fixture = Fixture::new(
             r#"echo "value: $FIXTURE_VALUE"; mkdir out
 printf '%s' "$FIXTURE_VALUE" | tee out/text leaked >/dev/null
+mkdir "out/${FIXTURE_VALUE%%/*}"; touch "out/$FIXTURE_VALUE"
 printf '\0%s' "$FIXTURE_VALUE" > binary; echo 41 > answer"#,
         );
         let result = fixture
@@ -1816,6 +1894,7 @@ printf '\0%s' "$FIXTURE_VALUE" > binary; echo 41 > answer"#,
         let mut written = Vec::new();
         files(layout.dir(), &mut written);
         for path in written {
+            assert!(!path.to_string_lossy().contains(SECRET));
             let bytes = fs::read(&path).unwrap();
             let leaked = bytes
                 .windows(13)

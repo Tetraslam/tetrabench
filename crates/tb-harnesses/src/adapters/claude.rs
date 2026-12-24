@@ -22,6 +22,9 @@ pub(super) fn build(ctx: &HarnessRunContext) -> Result<HarnessInvocation> {
             route.model,
         ],
     );
+    if let Some(effort) = route.effort_in(&["low", "medium", "high", "xhigh", "max"])? {
+        push_args(&mut run, ["--effort", effort]);
+    }
     // Claude Code refuses --dangerously-skip-permissions as root without this.
     run.env
         .entry("IS_SANDBOX".to_owned())
@@ -49,6 +52,7 @@ pub(super) fn build(ctx: &HarnessRunContext) -> Result<HarnessInvocation> {
             "ANTHROPIC_DEFAULT_HAIKU_MODEL",
             "ANTHROPIC_DEFAULT_SONNET_MODEL",
             "ANTHROPIC_DEFAULT_OPUS_MODEL",
+            "ANTHROPIC_DEFAULT_FABLE_MODEL",
             "CLAUDE_CODE_SUBAGENT_MODEL",
         ] {
             run.env

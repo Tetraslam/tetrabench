@@ -49,6 +49,7 @@ impl HarnessRunContext {
             _ => None,
         };
         if let Some(name) = endpoint {
+            crate::auth::validate_endpoint(&route.base_url)?;
             self.env.insert(name.into(), route.base_url.clone());
         }
         let key = match (harness.name(), route.provider) {
@@ -130,6 +131,11 @@ impl AgentHarness for Builtin {
         self.package
     }
     fn build_invocation(&self, ctx: &HarnessRunContext) -> Result<HarnessInvocation> {
+        for name in ["LLAMA_BASE_URL", "LITELLM_BASE_URL"] {
+            if let Some(url) = ctx.env.get(name).filter(|url| !url.is_empty()) {
+                crate::auth::validate_endpoint(url)?;
+            }
+        }
         let mut invocation = adapters::build(self.name, ctx)?;
         if !ctx.config_files.is_empty() {
             let root = ctx

@@ -69,6 +69,7 @@ struct Active {
     token: CancellationToken,
     /// Fires once the run directory is unlocked and the run is no longer listed.
     done: CancellationToken,
+    docker: bool,
 }
 
 impl Scheduler {
@@ -103,6 +104,7 @@ impl Registration {
         let active = Active {
             token,
             done: CancellationToken::new(),
+            docker: engine == "docker",
         };
         let mut runs = state.scheduler.lock();
         // `shutdown` cancels before it takes this lock, so no run slips past it.
@@ -145,28 +147,34 @@ pub async fn create_run(state: AppState, spec: RunSpec) -> Result<String> {
     Ok(run_id)
 }
 
-/// Stops a run and waits briefly for it to settle. Cancelling a finished run does nothing.
+/// Stops a run. Docker cancellation is a barrier for tracked container removals.
 /// A run left unfinished by an earlier daemon is cleaned up and marked cancelled.
 pub async fn cancel_run(state: AppState, id: &str) -> Result<RunSummary> {
-    let done = match state.scheduler.get(id) {
+    let active = match state.scheduler.get(id) {
         Some(active) => {
             active.token.cancel();
-            active.done
+            active
         }
         None => {
             let run = stored_run(&state, id).await?;
             if run.status.is_terminal() {
+                if run.spec.engine == "docker" {
+                    state.engines.docker().drain_cleanup().await?;
+                }
                 return summary(&state, id).await;
             }
             let registration = Registration::new(&state, id, &run.spec.engine)?;
             registration.active.token.cancel();
-            let done = registration.active.done.clone();
+            let active = registration.active.clone();
             let (job, pending) = reopen(&state, run, &registration, is_open).await?;
             tokio::spawn(job.drive(pending, registration));
-            done
+            active
         }
     };
-    if timeout(CANCEL_WAIT, done.cancelled()).await.is_err() {
+    if active.docker {
+        active.done.cancelled().await;
+        state.engines.docker().drain_cleanup().await?;
+    } else if timeout(CANCEL_WAIT, active.done.cancelled()).await.is_err() {
         tracing::warn!(run_id = id, "run is still stopping");
     }
     summary(&state, id).await
@@ -188,6 +196,10 @@ pub async fn resume_run(state: AppState, id: &str) -> Result<RunSummary> {
         return summary(&state, id).await;
     }
     let (job, pending) = reopen(&state, run, &registration, needs_retry).await?;
+    if registration.active.docker {
+        // Clear stale labels from a previous daemon before reusing trial IDs.
+        job.sweep(state.engines.docker()).await;
+    }
     tokio::spawn(job.drive(pending, registration));
     summary(&state, id).await
 }
@@ -246,12 +258,22 @@ pub async fn recover(state: AppState) {
 pub async fn shutdown(state: AppState) {
     state.shutdown.cancel();
     let runs: Vec<Active> = state.scheduler.lock().values().cloned().collect();
-    let settled = join_all(runs.iter().map(|run| run.done.cancelled()));
-    if timeout(SHUTDOWN_WAIT, settled).await.is_err() {
+    let docker = join_all(
+        runs.iter()
+            .filter(|run| run.docker)
+            .map(|run| run.done.cancelled()),
+    );
+    let others = join_all(
+        runs.iter()
+            .filter(|run| !run.docker)
+            .map(|run| run.done.cancelled()),
+    );
+    let (_, settled) = tokio::join!(docker, timeout(SHUTDOWN_WAIT, others));
+    if settled.is_err() {
         tracing::warn!("some runs did not stop in time; resume them after a restart");
     }
     if let Err(error) = state.engines.docker().shutdown().await {
-        tracing::debug!(%error, "could not drain the warm pool");
+        tracing::error!(%error, "could not drain Docker cleanup");
     }
 }
 
@@ -491,25 +513,44 @@ impl Job {
             .unwrap_or(self.config.defaults.concurrency)
             .clamp(1, MAX_TRIALS as u32) as usize;
         let slots = Arc::new(Semaphore::new(limit));
-        let mut queue = pending.into_iter().peekable();
+        let mut queue = pending.into_iter();
+        let mut warming = JoinSet::new();
+        // Keep at least two pairs ahead: a single warm trial can finish faster
+        // than the following pair boots. Bound speculation by pool capacity.
+        let lookahead = if engine.kind() == "docker" {
+            limit
+                .max(2)
+                .min(self.state.engines.docker().pool_stats().capacity as usize / 2)
+        } else {
+            0
+        };
+        let mut prefetched = 0;
         let mut running = JoinSet::new();
         let mut swept = false;
         loop {
             // A slot is taken before its task exists, so at most `limit` tasks do.
             while !self.token.is_cancelled()
-                && queue.peek().is_some()
+                && !queue.as_slice().is_empty()
                 && let Ok(slot) = slots.clone().try_acquire_owned()
                 && let Some(item) = queue.next()
             {
                 let job = self.clone();
+                if prefetched > 0 {
+                    prefetched -= 1;
+                } else {
+                    self.warm_verifier(&item.trial, &mut warming);
+                }
                 running.spawn(async move {
                     let _slot = slot;
                     job.run_trial(item.trial).await;
                 });
-                if slots.available_permits() == 0
-                    && let Some(next) = queue.peek()
-                {
-                    self.warm_agent(&next.trial);
+            }
+            while warming.try_join_next().is_some() {}
+            if !self.token.is_cancelled() {
+                for next in queue.as_slice().iter().take(lookahead).skip(prefetched) {
+                    self.warm_agent(&next.trial, &mut warming);
+                    self.warm_verifier(&next.trial, &mut warming);
+                    prefetched += 1;
                 }
             }
             if running.is_empty() {
@@ -518,6 +559,7 @@ impl Job {
             tokio::select! {
                 _ = self.token.cancelled(), if !swept => {
                     swept = true;
+                    warming.shutdown().await;
                     self.sweep(engine.as_ref()).await;
                 }
                 Some(joined) = running.join_next() => {
@@ -528,19 +570,27 @@ impl Job {
                 }
             }
         }
+        warming.shutdown().await;
         for item in queue {
             self.skip(item).await;
         }
         // Catches sandboxes that raced the first sweep, and unused warm containers.
-        if self.token.is_cancelled() || engine.kind() == "docker" {
+        if self.token.is_cancelled() {
             self.sweep(engine.as_ref()).await;
+        } else if engine.kind() == "docker" {
+            self.state.engines.docker().finish_run(&self.run.run_id);
         }
         Ok(Outcome::Settled)
     }
 
     async fn sweep(&self, engine: &dyn SandboxEngine) {
         let run_id = &self.run.run_id;
-        match timeout(SWEEP_TIMEOUT, engine.cancel_run(run_id)).await {
+        let swept = if engine.kind() == "docker" {
+            Ok(engine.cancel_run(run_id).await)
+        } else {
+            timeout(SWEEP_TIMEOUT, engine.cancel_run(run_id)).await
+        };
+        match swept {
             Ok(Ok(report)) => {
                 for error in report.errors {
                     tracing::warn!(run_id, "sandbox cleanup: {error}");
@@ -558,10 +608,8 @@ impl Job {
         };
         self.conclude(&mut trial, result);
         self.finish(trial).await;
-        if self.run.spec.engine == "docker"
-            && let Ok(health) = self.state.engines.docker().health().await
-            && let Some(pool) = health.pool
-        {
+        if self.run.spec.engine == "docker" {
+            let pool = self.state.engines.docker().pool_stats();
             self.state.emit(DaemonEvent::PoolUpdated(pool));
         }
     }
@@ -573,7 +621,6 @@ impl Job {
             .with_context(|| format!("task {} is not loaded", trial.task_id))?;
         let layout = self.writer.layout().trial(&trial.trial_id)?;
         let bundle = self.bundles.get(&trial.mod_name, &trial.harness);
-        let warming = self.warm_verifier(task, trial);
         let work = crate::trial::execute(
             self.state.clone(),
             &self.run,
@@ -587,21 +634,17 @@ impl Job {
             self.token.cancelled().await;
             tokio::time::sleep(CANCEL_GRACE).await;
         };
-        let result = tokio::select! {
+        tokio::select! {
             result = AssertUnwindSafe(work).catch_unwind() => {
                 result.unwrap_or_else(|_| Err(anyhow!("the trial panicked")))
             }
             _ = abandoned => Err(anyhow!("the trial did not stop after being cancelled")),
-        };
-        if let Some(warming) = warming {
-            warming.abort();
         }
-        result
     }
 
     /// Boots the container of the trial that is next in line, while all slots are busy.
     /// Skipped when the trial will mount credentials, whose directory does not exist yet.
-    fn warm_agent(self: &Arc<Self>, trial: &TrialRecord) {
+    fn warm_agent(&self, trial: &TrialRecord, warming: &mut JoinSet<()>) {
         let login = self
             .config
             .harnesses
@@ -621,8 +664,7 @@ impl Job {
             return;
         };
         let (state, run, trial) = (self.state.clone(), self.run.clone(), trial.clone());
-        let token = self.token.clone();
-        tokio::spawn(token.run_until_cancelled_owned(async move {
+        warming.spawn(async move {
             let warmed = async {
                 let layer = match lookup(&trial.harness)?.package() {
                     Some(_) => {
@@ -639,20 +681,20 @@ impl Job {
             if let Err(error) = warmed.await {
                 tracing::debug!(trial_id = trial.trial_id, "agent not warmed: {error:#}");
             }
-        }));
+        });
     }
 
     /// Boots the verifier's container while the agent works, so grading starts at once.
     /// The request must match the one the grader makes.
-    fn warm_verifier(
-        &self,
-        task: &Arc<TaskSpec>,
-        trial: &TrialRecord,
-    ) -> Option<tokio::task::JoinHandle<()>> {
-        if self.run.spec.engine != "docker"
-            || task.config.effective_grader().kind == GraderKind::LlmJudge
-        {
-            return None;
+    fn warm_verifier(&self, trial: &TrialRecord, warming: &mut JoinSet<()>) {
+        if self.run.spec.engine != "docker" {
+            return;
+        }
+        let Some(task) = self.tasks.get(&trial.task_id) else {
+            return;
+        };
+        if task.config.effective_grader().kind == GraderKind::LlmJudge {
+            return;
         }
         let state = self.state.clone();
         let request = SandboxRequest::new(
@@ -661,7 +703,7 @@ impl Job {
             task.as_ref().clone(),
             SandboxPhase::Verifier,
         );
-        Some(tokio::spawn(async move {
+        warming.spawn(async move {
             // Only an optimization: the grader reports a real failure itself.
             if let Err(error) = state.engines.docker().warm(&request).await {
                 tracing::debug!(
@@ -669,7 +711,7 @@ impl Job {
                     "verifier not warmed: {error:#}"
                 );
             }
-        }))
+        });
     }
 
     /// Replaces any earlier attempt with a fresh trial directory and announces the start.
@@ -679,9 +721,12 @@ impl Job {
         let (job, record) = (self.clone(), trial.clone());
         spawn_blocking(move || {
             let layout = job.writer.layout().trial(&record.trial_id)?;
-            layout.create()?;
-            fs::remove_dir_all(layout.dir())?;
-            layout.create()?;
+            if layout.dir().try_exists()? {
+                // Validate the path before removing a previous attempt.
+                layout.create()?;
+                fs::remove_dir_all(layout.dir())?;
+            }
+            // write_record creates the directory and rejects symlinks.
             layout.write_record(&record)?;
             job.state.db.upsert_trial(&record)
         })

@@ -15,6 +15,7 @@ use std::fs;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -65,6 +66,7 @@ struct Inner {
     /// Outcome of the last contact with storage by an upload.
     healthy: Mutex<Option<bool>>,
     pending: TaskTracker,
+    bytes_synced: AtomicU64,
     /// Runs upload one at a time, so an older upload cannot overwrite a newer manifest.
     turn: tokio::sync::Mutex<()>,
     /// Client for the last used settings, kept for its connection pool.
@@ -76,6 +78,11 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl SyncService {
+    /// Successfully uploaded blob bytes since startup, excluding manifests and cache hits.
+    pub fn bytes_synced(&self) -> u64 {
+        self.inner.bytes_synced.load(Ordering::Relaxed)
+    }
+
     /// Whether storage was reachable at the last upload (`None` before the first), and how many
     /// runs are queued or uploading.
     pub fn status(&self) -> (Option<bool>, u64) {
@@ -117,7 +124,14 @@ impl SyncService {
                 return Err(error);
             }
         };
-        let result = push(&*store, &config.storage.prefix, layout.dir(), run).await;
+        let result = push(
+            &*store,
+            &config.storage.prefix,
+            layout.dir(),
+            run,
+            &self.inner.bytes_synced,
+        )
+        .await;
         match &result {
             Ok(_) => *lock(&self.inner.healthy) = Some(true),
             Err(error) => {
@@ -301,6 +315,7 @@ async fn push(
     prefix: &str,
     dir: &Path,
     run: &RunRecord,
+    uploaded: &AtomicU64,
 ) -> Result<Manifest> {
     let root = dir.to_path_buf();
     let (files, generation) = tokio::task::spawn_blocking(move || {
@@ -330,13 +345,13 @@ async fn push(
     let (small, large): (Vec<_>, Vec<_>) =
         files.into_iter().partition(|file| file.len <= SMALL_FILE);
     let mut stored: BTreeMap<String, BlobRef> = stream::iter(small)
-        .map(|file| put_small(store, prefix, &known, file))
+        .map(|file| put_small(store, prefix, &known, file, uploaded))
         .buffer_unordered(FILE_CONCURRENCY)
         .try_collect()
         .await?;
     // One at a time: each already sends several parts at once.
     for file in large {
-        let (name, blob) = put_large(store, prefix, &known, file).await?;
+        let (name, blob) = put_large(store, prefix, &known, file, uploaded).await?;
         stored.insert(name, blob);
     }
 
@@ -408,6 +423,7 @@ async fn put_small(
     prefix: &str,
     known: &HashSet<BlobRef>,
     file: LocalFile,
+    uploaded: &AtomicU64,
 ) -> Result<(String, BlobRef)> {
     let path = file.path;
     // Hash and send the same buffer, so a file being appended to still matches its key.
@@ -426,6 +442,7 @@ async fn put_small(
             .put(&key, bytes.into())
             .await
             .with_context(|| format!("cannot upload {}", file.name))?;
+        uploaded.fetch_add(blob.size, Ordering::Relaxed);
     }
     Ok((file.name, blob))
 }
@@ -435,6 +452,7 @@ async fn put_large(
     prefix: &str,
     known: &HashSet<BlobRef>,
     file: LocalFile,
+    uploaded: &AtomicU64,
 ) -> Result<(String, BlobRef)> {
     let path = file.path.clone();
     let blob = tokio::task::spawn_blocking(move || {
@@ -461,6 +479,7 @@ async fn put_large(
         .finish()
         .await
         .with_context(|| format!("cannot upload {}", file.name))?;
+    uploaded.fetch_add(blob.size, Ordering::Relaxed);
     Ok((file.name, blob))
 }
 
@@ -720,6 +739,10 @@ mod tests {
         assert_eq!(manifest.files.len(), 5);
         // Two identical logs share a blob: four blobs and the manifest.
         assert_eq!(fx.keys().await.len(), 5);
+        let sent = fx.service.bytes_synced();
+        assert!(sent > big.len() as u64);
+        fx.upload().await.unwrap();
+        assert_eq!(fx.service.bytes_synced(), sent);
 
         fs::rename(fx.dir(), fx.root.path().join("original")).unwrap();
         let restored = fx.service.download(&fx.config, "r1").await.unwrap();

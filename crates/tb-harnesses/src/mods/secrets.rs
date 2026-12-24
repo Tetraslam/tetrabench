@@ -32,6 +32,15 @@ impl SecretStaging {
         Ok(dir)
     }
 
+    pub(super) fn has_reference(value: &Value) -> bool {
+        match value {
+            Value::String(s) => s.contains("{file:") || s.contains("{opa:"),
+            Value::Array(list) => list.iter().any(Self::has_reference),
+            Value::Object(map) => map.values().any(Self::has_reference),
+            _ => false,
+        }
+    }
+
     /// Only commit bindings when the entire component can run.
     pub(super) fn rewrite(&mut self, value: &mut Value, opts: &ModResolveOptions) -> Result<bool> {
         let mut pending = BTreeMap::new();

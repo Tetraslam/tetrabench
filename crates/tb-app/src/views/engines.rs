@@ -1,13 +1,14 @@
 //! Engines & Workers: the daemon, its sandboxes, its caches and its uploads as one ruled panel
 //! of readings. A healthy system is quiet: teal is work in flight, amber a missed target, red a
-//! fault. A reading nobody has taken is a dash, never a zero.
+//! fault. A reading the daemon does not send says so, one it has not taken yet says why, and
+//! neither is ever drawn as a zero.
 
 use rune::{Align, Color, El, LoopSpec, ScrollSpec, Shape, Tx, canvas_with, col, el, row, text};
 use rune_ui::{Paint, Toast, interact, ornament};
 
 use super::Hint;
 use crate::app::{App, Conn, Press};
-use crate::data::{EngineRow, Engines, Layer, Sandbox, Slot};
+use crate::data::{EngineRow, EngineState, Engines, History, Layer, Reading, Sandbox, Slot};
 use crate::theme::verdict;
 use crate::ui;
 
@@ -32,10 +33,38 @@ const SPAWN_TARGET_MS: f32 = 35.0;
 
 const BOOTING: LoopSpec = LoopSpec::opacity(1.6, 0.0, 1.0, 0.35);
 
+/// Rest between one answer and the next question. Asking makes the daemon check every engine,
+/// which can start processes; the pool itself is pushed as it changes.
+const POLL_SECS: f64 = 10.0;
+
+const ABSENT: &str = "not reported";
+
 #[derive(Default)]
 pub struct State {
     /// The engine row the cursor is on.
     row: usize,
+    /// A poll is out and unanswered.
+    asked: bool,
+    due: f64,
+}
+
+impl State {
+    /// Whether to poll now. True once per answer, so a slow daemon is never asked twice.
+    pub fn ask(&mut self, now: f64) -> bool {
+        let ask = !self.asked && now >= self.due;
+        self.asked |= ask;
+        ask
+    }
+
+    pub fn answered(&mut self, now: f64) {
+        self.asked = false;
+        self.due = now + POLL_SECS;
+    }
+
+    /// When to look again; never while an answer, which wakes the window itself, is on its way.
+    pub fn due(&self) -> f64 {
+        if self.asked { f64::INFINITY } else { self.due }
+    }
 }
 
 /// What every section draws from.
@@ -60,23 +89,40 @@ impl Panel<'_> {
         }
     }
 
-    fn count(&self, n: u64) -> String {
-        if self.seen {
-            ui::thousands(n)
-        } else {
-            DASH.to_owned()
+    /// A count out of `/api/health`.
+    fn count(&self, n: u64) -> Said {
+        Said::new(self.seen, || ui::thousands(n))
+    }
+
+    /// The reading as printed, or the words for not having one. `pending` says why the daemon
+    /// has nothing measured yet.
+    fn said<T>(
+        &self,
+        r: &Reading<T>,
+        show: impl FnOnce(&T) -> String,
+        pending: &'static str,
+    ) -> Said {
+        match r {
+            Reading::Taken(v) => Said::Figure(show(v)),
+            _ if !self.e.polled => Said::Quiet(DASH),
+            Reading::Pending => Said::Quiet(pending),
+            Reading::Absent => Said::Quiet(ABSENT),
         }
     }
 
-    /// Text ink for a reading that met its target, amber for one that did not.
-    fn judged(&self, met: bool) -> Color {
-        if !self.seen {
-            self.p.faint()
-        } else if met {
+    /// Text ink for a reading that met its target or was never taken, amber for a miss.
+    fn judged(&self, r: &Reading<f32>, met: impl FnOnce(f32) -> bool) -> Color {
+        if r.taken().is_none_or(|&v| met(v)) {
             self.p.text()
         } else {
             verdict(self.p).warn
         }
+    }
+
+    /// Why an engine cannot be used, if the daemon says it cannot.
+    fn down(&self, kind: &str) -> Option<&str> {
+        let row = self.e.row(kind).filter(|r| !r.available)?;
+        Some(cause(&row.note))
     }
 
     fn pulse(&self, el: El) -> El {
@@ -88,13 +134,48 @@ impl Panel<'_> {
     }
 }
 
-/// A measured quantity, or `None` when it was never taken.
-fn taken(v: f32) -> Option<f32> {
-    (v.is_finite() && v > 0.0).then_some(v)
+/// What a cell prints: a figure in its own ink, or quiet words where there is none.
+enum Said {
+    Figure(String),
+    Quiet(&'static str),
+}
+
+impl Said {
+    fn new(seen: bool, show: impl FnOnce() -> String) -> Self {
+        if seen {
+            Self::Figure(show())
+        } else {
+            Self::Quiet(DASH)
+        }
+    }
+
+    fn el(self, p: Paint, size: f32, ink: Color) -> El {
+        match self {
+            Self::Figure(v) => text(v).font(ui::fig_strong(p, size)).color(ink),
+            Self::Quiet(DASH) => text(DASH).font(ui::fig(p, size)).color(p.faint()),
+            Self::Quiet(words) => text(words).font(ui::fig(p, 11.5)).color(p.faint()),
+        }
+        .nowrap()
+    }
 }
 
 fn ms(v: f32) -> String {
-    taken(v).map_or_else(|| DASH.to_owned(), |v| ui::dur(v.round() as u64))
+    if v < 10.0 {
+        format!("{v:.1} ms")
+    } else {
+        ui::dur(v.round() as u64)
+    }
+}
+
+/// An error without the errno tail that repeats it.
+fn cause(note: &str) -> &str {
+    let note = note.trim();
+    let note = note.rfind(" (os error ").map_or(note, |at| &note[..at]);
+    if note.is_empty() {
+        "no cause given"
+    } else {
+        note
+    }
 }
 
 /// `3d 04h 17m`, `4h 17m`, `17m 05s`.
@@ -125,6 +206,15 @@ fn short_digest(digest: &str) -> String {
     }
 }
 
+/// The first eight characters of an id, enough to tell the trials in flight apart.
+fn short_id(id: &str) -> String {
+    id.strip_prefix("sb-")
+        .unwrap_or(id)
+        .chars()
+        .take(8)
+        .collect()
+}
+
 pub fn view(s: &App, p: Paint) -> El {
     let e = &s.data.engines;
     let k = Panel {
@@ -134,13 +224,51 @@ pub fn view(s: &App, p: Paint) -> El {
         seen: !e.version.is_empty(),
         current: matches!(s.conn, Conn::Demo | Conn::Online { .. }),
     };
-    let faults = e.rows.iter().filter(|r| !r.available).count();
-    let context = match (k.seen, faults) {
-        (false, _) => "no readings yet".to_owned(),
-        (true, 0) => "all engines ready".to_owned(),
-        (true, 1) => "1 engine down".to_owned(),
-        (true, n) => format!("{n} engines down"),
-    };
+    let v = verdict(p);
+    // Colour is for now: a snapshot from before the daemon went away is history.
+    let inked = |ink: Color| if k.current { ink } else { p.muted() };
+    let (down, degraded) = (
+        e.in_state(EngineState::Down),
+        e.in_state(EngineState::Degraded),
+    );
+    let mut status = Vec::new();
+    if down > 0 {
+        status.push((format!("{} down", counted(down, "engine")), inked(v.fail)));
+    }
+    if degraded > 0 {
+        let what = if down > 0 {
+            format!("{degraded} degraded")
+        } else {
+            format!("{} degraded", counted(degraded, "engine"))
+        };
+        status.push((what, inked(v.warn)));
+    }
+    if status.is_empty() {
+        let quiet = match (e.polled, e.rows.is_empty()) {
+            (false, _) => "no readings yet",
+            (true, true) => "no engines",
+            (true, false) => "all engines ready",
+        };
+        status.push((quiet.to_owned(), p.muted()));
+    }
+    let mut context = row().grow(1.0).min_w(0.0).gap(12.0).children(
+        status
+            .iter()
+            .map(|(what, ink)| ui::word(p, what, *ink))
+            .collect::<Vec<_>>(),
+    );
+    if e.polled && !e.telemetry {
+        let sends = format!("tbd {} sends status only", e.version);
+        context = context.child(ui::word(p, &sends, p.muted()));
+    }
+    // Offline has a banner of its own.
+    let fault = e.fault.as_ref().filter(|_| k.current).map(|why| {
+        text(format!("last poll failed: {why}"))
+            .font(ui::fig(p, 11.5))
+            .color(verdict(p).warn)
+            .truncate()
+            .max_w(420.0)
+    });
     let paired = s.pane_w() >= 2.0 * CELL_MIN;
     let grid = col()
         .key("engines-grid")
@@ -163,12 +291,12 @@ pub fn view(s: &App, p: Paint) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(ui::header(
+        .child(ui::header_with(
             p,
             "engines-head",
             "Engines & Workers",
-            &context,
-            vec![],
+            context,
+            fault.into_iter().collect(),
         ))
         .child(ui::hrule(p))
         .child(
@@ -210,11 +338,17 @@ fn band(key: &str, grow: f32, paired: bool, left: El, right: El, p: Paint) -> El
     }
 }
 
+/// Small print that carries a fact: a target, a span, a count.
 fn note(p: Paint, copy: impl Into<String>) -> El {
     text(copy.into())
         .font(ui::fig(p, 11.0))
-        .color(p.faint())
+        .color(p.muted())
         .nowrap()
+}
+
+/// Small print that only describes.
+fn caption(p: Paint, copy: &str) -> El {
+    note(p, copy).color(p.faint())
 }
 
 /// One reading of the top strip: engraved label, figure, and the target it is held to.
@@ -227,20 +361,6 @@ fn gauge(p: Paint, label: &str, value: El, under: Option<El>) -> El {
         .child(ui::eyebrow(p, label))
         .child(row().h(21.0).gap(7.0).center_y().child(value))
         .child(row().h(15.0).gap(6.0).center_y().children(under))
-}
-
-/// The ink for a reading: a dash is always faint, whatever the figure would have been.
-fn ink_for(p: Paint, value: &str, ink: Color) -> Color {
-    if value == DASH { p.faint() } else { ink }
-}
-
-fn figure(p: Paint, value: impl Into<String>, ink: Color) -> El {
-    let value = value.into();
-    let ink = ink_for(p, &value, ink);
-    text(value)
-        .font(ui::fig_strong(p, 14.0))
-        .color(ink)
-        .nowrap()
 }
 
 fn strip(cells: Vec<El>) -> El {
@@ -256,21 +376,7 @@ fn daemon(s: &App, k: Panel) -> El {
         Conn::Online { .. } => (ui::dot(v.pass, 6.0), "online", p.text()),
         Conn::Offline { .. } => (ui::dot(v.warn, 6.0), "offline", v.warn),
     };
-    let version = match &s.conn {
-        Conn::Online { version } if !k.seen => version.as_str(),
-        _ if k.seen => e.version.as_str(),
-        _ => DASH,
-    };
-    let up = if k.seen {
-        uptime(e.uptime_secs)
-    } else {
-        DASH.to_owned()
-    };
-    let rate = if k.seen {
-        format!("{:.1}", e.events_per_sec)
-    } else {
-        DASH.to_owned()
-    };
+    let rate = k.said(&e.events_per_sec, |v| format!("{v:.1}"), "sampling");
     let health = row().gap(7.0).center_y().child(mark).child(
         text(word)
             .font(ui::sans(p, 13.0, 550.0))
@@ -296,17 +402,18 @@ fn daemon(s: &App, k: Panel) -> El {
             },
         ));
     }
+    let plain = |label: &str, said: Said| gauge(p, label, said.el(p, 14.0, p.text()), None);
     body = body.child(strip(vec![
         gauge(p, "health", health, None),
-        gauge(p, "version", figure(p, version, p.text()), None),
-        gauge(p, "uptime", figure(p, up, p.text()), None),
+        plain("version", Said::new(k.seen, || e.version.clone())),
+        plain("uptime", Said::new(k.seen, || uptime(e.uptime_secs))),
         gauge(
             p,
             "active runs",
-            figure(p, k.count(e.active_runs), runs_ink),
+            k.count(e.active_runs).el(p, 14.0, runs_ink),
             None,
         ),
-        gauge(p, "events/s", figure(p, rate, p.text()), None),
+        plain("events/s", rate),
     ]));
     let address = s
         .daemon
@@ -317,32 +424,32 @@ fn daemon(s: &App, k: Panel) -> El {
 
 fn store(k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let search = taken(e.search_p99_ms);
-    let value = search.map_or_else(|| DASH.to_owned(), |v| format!("{v:.1} ms"));
-    let ink = k.judged(search.is_none_or(|v| v < SEARCH_TARGET_MS));
-    let target = row()
-        .gap(6.0)
-        .center_y()
-        .children(search.map(|v| against(p, v, SEARCH_TARGET_MS, 32.0)))
-        .child(note(p, "< 5 ms"));
-    let size = if k.seen {
-        ui::bytes(e.db.bytes)
-    } else {
-        DASH.to_owned()
-    };
-    let plain = |label: &str, v: String| gauge(p, label, figure(p, v, p.text()), None);
+    let search = &e.search_p99_ms;
+    let value = k.said(search, |v| format!("{v:.1} ms"), "no searches").el(
+        p,
+        14.0,
+        k.judged(search, |v| v < SEARCH_TARGET_MS),
+    );
+    let target = search.taken().map(|&v| {
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(against(p, v, SEARCH_TARGET_MS, 32.0))
+            .child(note(p, "< 5 ms"))
+    });
+    let plain = |label: &str, said: Said| gauge(p, label, said.el(p, 14.0, p.text()), None);
     let body = strip(vec![
-        gauge(p, "search p99", figure(p, value, ink), Some(target)),
+        gauge(p, "search p99", value, target),
         plain("runs", k.count(e.db.runs)),
         plain("trials", k.count(e.db.trials)),
         plain("steps", k.count(e.db.steps)),
-        plain("size", size),
+        plain("size", Said::new(k.seen, || ui::bytes(e.db.bytes))),
     ]);
     ui::section(
         p,
         "store",
         "Run store",
-        Some(note(p, "sqlite + fts5")),
+        Some(caption(p, "sqlite + fts5")),
         body,
     )
 }
@@ -358,10 +465,29 @@ fn against(p: Paint, value: f32, target: f32, width: f32) -> El {
     ui::meter(p, frac, width, 3.0, ink)
 }
 
+/// `s` in at most `room` characters, cut in the middle. A cut always hides three or more: for
+/// fewer, the ellipsis would cost about what it saves.
+fn elide(s: &str, room: usize) -> String {
+    let n = s.chars().count();
+    if n <= room {
+        return s.to_owned();
+    }
+    // The ellipsis takes one of the characters kept.
+    let keep = room.saturating_sub(1).min(n.saturating_sub(3));
+    let tail = keep.div_ceil(2);
+    let head: String = s.chars().take(keep - tail).collect();
+    let tail: String = s.chars().skip(n - tail).collect();
+    format!("{head}\u{2026}{tail}")
+}
+
 /// A labelled fact on the shared ledger rail.
-fn fact(p: Paint, label: &str, value: impl Into<String>, ink: Color) -> El {
-    let value = value.into();
-    let ink = ink_for(p, &value, ink);
+fn fact(p: Paint, label: &str, value: Said, ink: Color) -> El {
+    // What the label and the gap leave, in figures 7.2 points wide.
+    let room = (LEDGER_W - 12.0 - 6.5 * label.chars().count() as f32) / 7.2;
+    let (value, ink) = match value {
+        Said::Figure(v) => (elide(&v, room as usize), ink),
+        Said::Quiet(words) => (words.to_owned(), p.faint()),
+    };
     row()
         .key(label.to_owned())
         .w(LEDGER_W)
@@ -386,57 +512,97 @@ fn fact(p: Paint, label: &str, value: impl Into<String>, ink: Color) -> El {
         )
 }
 
+/// A line or three of explanation, as wide as the ledger.
+fn aside(p: Paint, copy: impl Into<String>) -> El {
+    text(copy.into())
+        .font(ui::fig(p, 11.0))
+        .color(p.muted())
+        .max_lines(3)
+        .w_full()
+}
+
 /// The figure an instrument is about, over its recent history.
 struct Readout<'a> {
     label: &'a str,
-    value: String,
+    value: Said,
     unit: &'a str,
     ink: Color,
     target: &'a str,
-    values: &'a [f32],
+    history: &'a History,
     datum: Option<f32>,
-    span: &'a str,
+    /// What the samples are, for the axis: `12 probes`.
+    span: String,
+    /// Why there is no figure, when there is none.
+    missing: String,
     show: fn(f32) -> String,
 }
 
 fn readout(p: Paint, r: Readout) -> El {
-    let mut value = row().grow(1.0).gap(5.0).items_baseline().child(
-        text(r.value)
+    let c = col()
+        .grow(1.0)
+        .min_w(0.0)
+        .gap(2.0)
+        .child(ui::eyebrow(p, r.label));
+    let value = match r.value {
+        Said::Figure(v) => v,
+        Said::Quiet(DASH) => {
+            return c.child(text(DASH).font(ui::fig(p, 24.0)).color(p.faint()).nowrap());
+        }
+        Said::Quiet(words) => {
+            let words = text(words).font(ui::fig(p, 13.0)).color(p.muted()).nowrap();
+            return c
+                .child(row().h(24.0).center_y().child(words))
+                .child(aside(p, r.missing));
+        }
+    };
+    let mut figure = row().grow(1.0).gap(5.0).items_baseline().child(
+        text(value)
             .font(ui::fig_strong(p, 24.0))
             .color(r.ink)
             .nowrap(),
     );
     if !r.unit.is_empty() {
-        value = value.child(
+        figure = figure.child(
             text(r.unit.to_owned())
                 .font(ui::fig(p, 12.0))
                 .color(p.muted())
                 .nowrap(),
         );
     }
-    let mut c = col()
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(2.0)
-        .child(ui::eyebrow(p, r.label))
-        .child(
-            row()
-                .w_full()
-                .items_baseline()
-                .child(value)
-                .child(note(p, r.target)),
-        );
-    if r.values.len() > 1 {
-        let (lo, hi) = extent(r.values);
-        c = c.child(trend(p, r.values, r.datum)).child(
-            row()
-                .w_full()
-                .child(note(p, r.span))
-                .child(el().grow(1.0))
-                .child(note(p, format!("{} to {}", (r.show)(lo), (r.show)(hi)))),
-        );
-    }
-    c
+    let c = c.child(
+        row()
+            .w_full()
+            .items_baseline()
+            .child(figure)
+            .child(note(p, r.target)),
+    );
+    let samples = &r.history.samples;
+    let (plot, range) = if r.history.measured() > 1 {
+        let (lo, hi) = extent(samples);
+        let (lo, hi) = ((r.show)(lo), (r.show)(hi));
+        let range = if lo == hi {
+            format!("steady at {lo}")
+        } else {
+            format!("{lo} to {hi}")
+        };
+        (trend(p, samples, r.datum), range)
+    } else {
+        // The plot's own height, so the second sample moves nothing.
+        let base = col().w_full().h(TREND_H).justify_end().child(ui::hrule(p));
+        (base, "collecting".to_owned())
+    };
+    c.child(plot).child(
+        row()
+            .w_full()
+            .child(note(p, r.span))
+            .child(el().grow(1.0))
+            .child(note(p, range)),
+    )
+}
+
+/// `1 engine`, `12 polls`.
+fn counted(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
 fn extent(values: &[f32]) -> (f32, f32) {
@@ -446,9 +612,19 @@ fn extent(values: &[f32]) -> (f32, f32) {
         .fold((f32::MAX, f32::MIN), |(lo, hi), &v| (lo.min(v), hi.max(v)))
 }
 
+/// The runs of measured samples between gaps, each with where it starts.
+fn stretches(values: &[f32]) -> impl Iterator<Item = (usize, &[f32])> {
+    let mut at = 0;
+    values.split(|v| !v.is_finite()).filter_map(move |s| {
+        let start = at;
+        at += s.len() + 1;
+        (!s.is_empty()).then_some((start, s))
+    })
+}
+
 /// A sparkline as wide as its cell, with a rule at `datum` and a point on the latest reading.
 fn trend(p: Paint, values: &[f32], datum: Option<f32>) -> El {
-    let values: Vec<f32> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    let values = values.to_vec();
     let (mut lo, mut hi) = extent(&values);
     if let Some(d) = datum {
         lo = lo.min(d);
@@ -460,18 +636,24 @@ fn trend(p: Paint, values: &[f32], datum: Option<f32>) -> El {
         let span = (hi - lo).max(f32::EPSILON);
         let y = |v: f32| 4.0 + (1.0 - (v - lo) / span) * (h - 8.0);
         let step = (w - 3.0).max(1.0) / (values.len().max(2) - 1) as f32;
-        let points: Vec<[f32; 2]> = values
-            .iter()
-            .enumerate()
-            .map(|(i, &v)| [i as f32 * step, y(v)])
-            .collect();
         let mut shape = Shape::new();
         if let Some(d) = datum {
             shape = shape.rect([0.0, y(d).round(), w, hair], rule);
         }
-        let last = points.last().copied();
-        if points.len() > 1 {
-            shape = shape.stroke(points, 1.25, line);
+        // One stroke per unbroken stretch; a lone sample between gaps is a point.
+        let mut last = None;
+        for (start, stretch) in stretches(&values) {
+            let points: Vec<[f32; 2]> = stretch
+                .iter()
+                .enumerate()
+                .map(|(i, &v)| [(start + i) as f32 * step, y(v)])
+                .collect();
+            last = points.last().copied();
+            if let [[x, y]] = points[..] {
+                shape = shape.rounded_rect([x - 1.0, y - 1.0, 2.0, 2.0], 1.0, line);
+            } else {
+                shape = shape.stroke(points, 1.25, line);
+            }
         }
         if let Some([x, y]) = last {
             shape = shape.rounded_rect([x - 2.0, y - 2.0, 4.0, 4.0], 2.0, end);
@@ -494,56 +676,75 @@ fn instrument(ledger: El, readout: El) -> El {
 
 fn pool(k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let of = |slot: Slot| e.pool.iter().filter(|s| **s == slot).count();
-    let (busy, idle, booting) = (e.busy(), of(Slot::Idle), of(Slot::Booting));
-    let counts = (!e.pool.is_empty()).then(|| {
-        let busy_ink = if busy > 0 { k.live() } else { p.faint() };
+    let [busy, idle, booting, empty] =
+        [Slot::Busy, Slot::Idle, Slot::Booting, Slot::Empty].map(|s| e.slots(s));
+    let down = k.down("docker");
+    let counts = (!e.pool.is_empty() && down.is_none()).then(|| {
+        let busy_ink = if busy > 0 { k.live() } else { p.muted() };
+        let rest = format!(" · {idle}/{} warm", idle + booting + empty);
         row()
             .child(ui::word(p, &format!("{busy} busy"), busy_ink))
-            .child(ui::word(
-                p,
-                &format!(
-                    " · {idle} idle · {booting} booting · {} slots",
-                    e.pool.len()
-                ),
-                p.muted(),
-            ))
+            .child(ui::word(p, &rest, p.muted()))
     });
-    let warm = taken(e.warm_trial_p50_ms);
     let mut ledger = col().gap(8.0);
-    ledger = if e.pool.is_empty() {
-        ledger.child(note(p, if k.seen { "no warm containers" } else { DASH }))
-    } else {
-        ledger.child(slots(k))
+    ledger = match down {
+        Some(why) => ledger.child(fault(p, "docker is down", why)),
+        None if !e.pool.is_empty() => ledger.child(slots(k)),
+        None if e.polled => ledger.child(aside(p, "no warm pool reported")),
+        None => ledger.child(note(p, DASH)),
     };
-    ledger = ledger.child(
-        col()
-            .child(fact(
-                p,
-                "warm oracle trial p50",
-                ms(e.warm_trial_p50_ms),
-                k.judged(warm.is_none_or(|v| v < WARM_TARGET_MS)),
-            ))
-            .child(
-                row()
-                    .w(LEDGER_W)
-                    .gap(8.0)
-                    .center_y()
-                    .children(warm.map(|v| against(p, v, WARM_TARGET_MS, 180.0)))
-                    .child(el().grow(1.0))
-                    .child(note(p, "< 250 ms")),
-            ),
-    );
-    let rate = (!e.pool.is_empty() || e.pool_hit_rate > 0.0).then_some(e.pool_hit_rate);
+    if down.is_none() && empty > 0 && empty == e.pool.len() {
+        ledger = ledger.child(aside(
+            p,
+            "cold until docker trials queue\ntb run @systems-hard --engine docker",
+        ));
+    }
+    let oracle = &e.oracle_p50_ms;
+    let mut trial = col().child(fact(
+        p,
+        "oracle trial p50",
+        k.said(oracle, |v| ms(*v), "no oracle passed yet"),
+        k.judged(oracle, |v| v < WARM_TARGET_MS),
+    ));
+    if let Some(&v) = oracle.taken() {
+        trial = trial.child(
+            row()
+                .w(LEDGER_W)
+                .gap(8.0)
+                .center_y()
+                .child(against(p, v, WARM_TARGET_MS, 144.0))
+                .child(el().grow(1.0))
+                .child(note(p, "warm < 250 ms")),
+        );
+    }
+    let checkouts = match e.pool_checkouts {
+        Reading::Taken((_, 0)) => Reading::Pending,
+        some => some,
+    };
+    trial = trial.child(fact(
+        p,
+        "warm checkouts",
+        k.said(
+            &checkouts,
+            |&(hits, of)| format!("{} of {}", ui::thousands(hits), ui::thousands(of)),
+            "none yet",
+        ),
+        p.text(),
+    ));
+    let rate = &e.pool_hit_rate;
     let hit = Readout {
         label: "hit rate",
-        value: rate.map_or_else(|| DASH.to_owned(), |r| format!("{:.1}", r * 100.0)),
-        unit: if rate.is_some() { "%" } else { "" },
-        ink: k.judged(rate.is_none_or(|r| r >= HIT_TARGET)),
+        value: k.said(rate, |r| format!("{:.1}", r * 100.0), "no checkouts yet"),
+        unit: "%",
+        ink: k.judged(rate, |r| r >= HIT_TARGET),
         target: "target 95%",
-        values: &e.pool_hits,
+        history: &e.pool_hits,
         datum: Some(HIT_TARGET),
-        span: "last hour",
+        span: span(k, &e.pool_hits, "poll"),
+        missing: match rate {
+            Reading::Pending => "counted from the first docker trial".to_owned(),
+            _ => format!("tbd {} sends no pool hits or misses", e.version),
+        },
         show: |v| format!("{:.1}%", v * 100.0),
     };
     ui::section(
@@ -551,96 +752,216 @@ fn pool(k: Panel) -> El {
         "pool",
         "Docker warm pool",
         counts,
-        instrument(ledger, readout(p, hit)),
+        instrument(ledger.child(trial), readout(p, hit)),
     )
 }
 
-/// One square per container: filled is busy, hollow is idle, amber and breathing is booting.
+/// A fault and its cause, in place of the readings it took away.
+fn fault(p: Paint, what: &str, why: &str) -> El {
+    col()
+        .w_full()
+        .gap(2.0)
+        .child(
+            text(what.to_owned())
+                .font(ui::fig(p, 12.0))
+                .color(verdict(p).fail)
+                .nowrap(),
+        )
+        .child(aside(p, why))
+}
+
+/// What a history covers. The daemon's own reach back an hour, or to when it started.
+fn span(k: Panel, h: &History, sample: &str) -> String {
+    match (h.from_daemon, k.e.uptime_secs) {
+        (false, _) => counted(h.samples.len(), sample),
+        (true, 3600..) => "last hour".to_owned(),
+        (true, up) => format!("last {}", uptime(up)),
+    }
+}
+
+/// Columns that set `n` cells in full rows, or as near to it as `n` allows.
+fn columns_for(n: usize) -> usize {
+    if n <= 8 {
+        return n.max(1);
+    }
+    (8..=16)
+        .min_by_key(|cols| (n.next_multiple_of(*cols) - n, *cols))
+        .unwrap_or(8)
+}
+
+/// Docker's containers in two groups, because only one has a size: those checked out share one
+/// bar, a segment each, and the warm pool below is a grid of its capacity.
 fn slots(k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let (per_row, size) = if e.pool.len() > 32 {
-        (16, 12.0)
-    } else {
-        (8, 28.0)
-    };
     let hair = p.hair.max(0.5);
-    let shown = e.pool.len().min(SLOTS_DRAWN);
-    let mut grid = col().key("slots").gap(4.0).role("img").label(format!(
-        "{} of {} containers busy",
-        e.busy(),
-        e.pool.len()
-    ));
-    for (r, chunk) in e
+    let warn = if k.current {
+        verdict(p).warn
+    } else {
+        p.muted()
+    };
+    let dress = |cell: El, slot: Slot| match slot {
+        Slot::Busy => cell.fill(k.live()),
+        Slot::Idle => cell
+            .fill(p.spec.border_strong)
+            .border(hair.max(1.0), p.spec.border_strong),
+        Slot::Empty => cell.border(hair.max(1.0), p.spec.border),
+        Slot::Booting => cell.border(1.5, warn),
+    };
+    let entry = |slot: Slot, name: &str| {
+        let swatch = p.corner(el().size(8.0, 8.0), p.m.radii.xs);
+        row()
+            .gap(5.0)
+            .center_y()
+            .child(dress(swatch, slot).a11y_hidden())
+            .child(note(p, format!("{} {name}", e.slots(slot))))
+    };
+    let mut group = col().key("slots").w(LEDGER_W).gap(6.0);
+    let busy = e.busy();
+    if busy > 0 {
+        let mut bar = row().key("busy").w_full().h(10.0);
+        // Past this a segment is thinner than the gap beside it.
+        let segments = if busy > 48 { 1 } else { busy };
+        bar = bar.gap(if segments > 24 { 1.0 } else { 3.0 });
+        for i in 0..segments {
+            let cell = el().key(format!("b{i}")).grow(1.0).flex_basis(0.0).h_full();
+            bar = bar.child(dress(p.corner(cell, p.m.radii.xs), Slot::Busy));
+        }
+        group = group
+            .child(entry(Slot::Busy, "busy"))
+            .child(bar)
+            .child(row().w_full().py(2.0).child(ui::hrule(p)));
+    }
+    let warm: Vec<Slot> = e
         .pool
         .iter()
-        .take(shown)
-        .collect::<Vec<_>>()
-        .chunks(per_row)
-        .enumerate()
-    {
+        .copied()
+        .filter(|s| *s != Slot::Busy)
+        .collect();
+    if warm.is_empty() {
+        return group;
+    }
+    let mut legend = row().w_full().gap(12.0).child(entry(Slot::Idle, "warm"));
+    // Only telemetry tells a container on its way from room for one.
+    if e.telemetry {
+        legend = legend.child(entry(Slot::Booting, "booting"));
+    }
+    group = group.child(legend.child(entry(Slot::Empty, "empty")));
+    let drawn = &warm[..warm.len().min(SLOTS_DRAWN)];
+    let cols = columns_for(drawn.len());
+    let width = ((LEDGER_W - 4.0 * (cols - 1) as f32) / cols as f32).min(28.0);
+    let mut grid = col().key("warm").gap(4.0).role("img").label(format!(
+        "{} of {} warm",
+        e.slots(Slot::Idle),
+        warm.len()
+    ));
+    for (r, chunk) in drawn.chunks(cols).enumerate() {
         let mut line = row().key(format!("r{r}")).gap(4.0);
-        for (i, slot) in chunk.iter().enumerate() {
-            let cell = p.corner(el().key(format!("c{i}")).size(size, size), p.m.radii.sm);
-            line = line.child(match slot {
-                Slot::Busy => cell.fill(k.live()),
-                Slot::Idle => cell
-                    .fill(p.spec.bg_card)
-                    .border(hair.max(1.0), p.spec.border_strong),
-                Slot::Booting if k.current => k.pulse(cell.border(1.5, verdict(p).warn)),
-                Slot::Booting => cell.border(1.5, p.muted()),
+        for (i, &slot) in chunk.iter().enumerate() {
+            let cell = el().key(format!("c{i}")).size(width, width.min(18.0));
+            let cell = dress(p.corner(cell, p.m.radii.sm), slot);
+            line = line.child(if slot == Slot::Booting && k.current {
+                k.pulse(cell)
+            } else {
+                cell
             });
         }
         grid = grid.child(line);
     }
-    if shown < e.pool.len() {
-        grid = grid.child(note(p, format!("{} more not drawn", e.pool.len() - shown)));
+    group = group.child(grid);
+    if drawn.len() < warm.len() {
+        let more = warm.len() - drawn.len();
+        group = group.child(note(p, format!("{more} more not drawn")));
     }
-    grid
+    group
 }
 
 fn local_ns(k: Panel) -> El {
     let (p, e) = (k.p, k.e);
     let v = verdict(p);
-    let dash = || DASH.to_owned();
-    let active = e.rows.iter().any(|r| r.kind == "local-ns" && r.active > 0);
-    let leaked = k.seen && e.ns_snapshots > 0 && !active;
-    let (fs, fs_ink) = match (k.seen, e.btrfs) {
-        (false, _) => (DASH, p.faint()),
-        (true, true) => ("btrfs CoW", p.text()),
-        (true, false) => ("overlayfs fallback", v.warn),
-    };
-    let path = if e.ns_subvolume.is_empty() {
-        dash()
-    } else {
-        e.ns_subvolume.clone()
-    };
-    let snapshots = if leaked {
-        format!("{} leaked", ui::thousands(e.ns_snapshots))
-    } else {
-        k.count(e.ns_snapshots)
-    };
-    let free = taken(e.ns_free_gib).map_or_else(dash, |g| format!("{g:.1} GiB"));
-    let ledger = col()
+    let active = e.row("local-ns").map_or(0, |r| r.active);
+    let on_disk = &e.ns_snapshots;
+    let leftover = on_disk.taken().is_some_and(|&n| n > active);
+    let mut ledger = col();
+    if let Some(why) = k.down("local-ns") {
+        ledger = ledger.gap(8.0).child(fault(p, "local-ns is down", why));
+    }
+    let facts = col()
         .mt(LEDGER_LIFT)
-        .child(fact(p, "filesystem", fs, fs_ink))
-        .child(fact(p, "subvolume", path, p.text()))
         .child(fact(
             p,
-            "live snapshots",
-            snapshots,
-            if leaked { v.warn } else { p.text() },
+            "isolation",
+            k.said(
+                &e.ns_isolated,
+                |on| if *on { "namespaces" } else { "none" }.to_owned(),
+                "unknown",
+            ),
+            if e.ns_isolated == Reading::Taken(false) {
+                v.warn
+            } else {
+                p.text()
+            },
         ))
-        .child(fact(p, "free space", free, p.text()));
-    let p50 = taken(e.ns_spawn_p50_ms);
+        .child(fact(
+            p,
+            "filesystem",
+            k.said(
+                &e.ns_filesystem,
+                |fs| match e.ns_reflink {
+                    Some(true) => format!("{fs}, reflinks"),
+                    Some(false) => format!("{fs}, full copies"),
+                    None => fs.clone(),
+                },
+                "unreadable",
+            ),
+            if e.ns_reflink == Some(false) {
+                v.warn
+            } else {
+                p.text()
+            },
+        ))
+        .child(fact(
+            p,
+            "path",
+            k.said(&e.ns_base, |path| home(path), "none"),
+            p.text(),
+        ))
+        .child(fact(
+            p,
+            "sandboxes on disk",
+            k.said(
+                on_disk,
+                |&n| match leftover {
+                    true => format!("{}, {active} active", ui::thousands(n)),
+                    false => ui::thousands(n),
+                },
+                "none yet",
+            ),
+            if leftover { v.warn } else { p.text() },
+        ))
+        .child(fact(
+            p,
+            "free space",
+            k.said(&e.ns_free_bytes, |&n| ui::bytes(n), "unreadable"),
+            p.text(),
+        ));
+    let p50 = &e.ns_spawn_p50_ms;
+    let probes = &e.ns_spawns;
     let spawn = Readout {
         label: "spawn + exec + teardown p50",
-        value: p50.map_or_else(dash, |v| format!("{v:.0}")),
-        unit: if p50.is_some() { "ms" } else { "" },
-        ink: k.judged(p50.is_none_or(|v| v < SPAWN_TARGET_MS)),
+        value: k.said(p50, |v| format!("{v:.0}"), "not measured yet"),
+        unit: "ms",
+        ink: k.judged(p50, |v| v < SPAWN_TARGET_MS),
         target: "target 35 ms",
-        values: &e.ns_spawns,
+        history: probes,
         datum: Some(SPAWN_TARGET_MS),
-        span: "recent spawns",
+        span: counted(
+            probes.samples.len(),
+            if probes.from_daemon { "probe" } else { "poll" },
+        ),
+        missing: match p50 {
+            Reading::Pending => "tbd times an empty sandbox while no run is active".to_owned(),
+            _ => format!("tbd {} sends no spawn timings", e.version),
+        },
         show: |v| format!("{v:.0} ms"),
     };
     ui::section(
@@ -648,42 +969,69 @@ fn local_ns(k: Panel) -> El {
         "local-ns",
         "local-ns",
         None,
-        instrument(ledger, readout(p, spawn)),
+        instrument(ledger.child(facts), readout(p, spawn)),
     )
+}
+
+/// `path` with this user's home as `~`.
+fn home(path: &str) -> String {
+    std::env::var("HOME")
+        .ok()
+        .filter(|h| h.len() > 1)
+        .and_then(|h| path.strip_prefix(&h)?.strip_prefix('/').map(str::to_owned))
+        .map_or_else(|| path.to_owned(), |rest| format!("~/{rest}"))
 }
 
 fn tigris(k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let (health, ink) = match e.tigris_healthy {
-        Some(true) => ("ok", p.text()),
-        Some(false) => ("unreachable", verdict(p).fail),
-        None if k.seen => ("not configured", p.muted()),
-        None => (DASH, p.faint()),
+    let off = e.tigris_configured == Some(false);
+    let (health, ink) = match (e.tigris_healthy, e.tigris_configured) {
+        (Some(true), _) => (Said::Figure("ok".into()), p.text()),
+        (Some(false), _) => (Said::Figure("unreachable".into()), verdict(p).fail),
+        _ if !e.polled => (Said::Quiet(DASH), p.faint()),
+        (None, Some(true)) => (Said::Quiet("no upload yet"), p.faint()),
+        (None, Some(false)) => (Said::Figure("not configured".into()), p.muted()),
+        (None, None) => (Said::Quiet(ABSENT), p.faint()),
     };
-    let bucket = if e.tigris_bucket.is_empty() {
-        DASH
-    } else {
-        &e.tigris_bucket
-    };
-    let synced = if k.seen {
-        ui::bytes((f64::from(e.synced_mib.max(0.0)) * 1_048_576.0) as u64)
-    } else {
-        DASH.to_owned()
-    };
-    let ledger = col()
+    let mut ledger = col()
         .mt(LEDGER_LIFT)
         .child(fact(p, "health", health, ink))
-        .child(fact(p, "bucket", bucket, p.text()))
-        .child(fact(p, "synced", synced, p.text()));
+        .child(fact(
+            p,
+            "bucket",
+            k.said(&e.tigris_bucket, String::clone, "none"),
+            p.text(),
+        ));
+    if !off {
+        ledger = ledger.child(fact(
+            p,
+            "synced since start",
+            k.said(
+                &e.synced_bytes,
+                |&n| match n {
+                    0 => "0 B".to_owned(),
+                    n => ui::bytes(n),
+                },
+                ABSENT,
+            ),
+            p.text(),
+        ));
+    }
     let queue = Readout {
         label: "pending uploads",
-        value: k.count(e.pending_uploads),
+        // With nowhere to upload to, an empty queue is not a reading.
+        value: if off {
+            Said::Quiet("sync disabled")
+        } else {
+            Said::new(e.polled, || ui::thousands(e.pending_uploads))
+        },
         unit: "",
-        ink: if k.seen { p.text() } else { p.faint() },
+        ink: p.text(),
         target: "",
-        values: &e.queue,
+        history: &e.queue,
         datum: None,
-        span: "queue depth",
+        span: span(k, &e.queue, "poll"),
+        missing: "runs stay on this machine until storage.bucket is set in config.toml".to_owned(),
         show: |v| format!("{v:.0}"),
     };
     ui::section(
@@ -725,65 +1073,95 @@ fn head(p: Paint, tracks: &[Track], labels: &[&str]) -> El {
 }
 
 fn mono(p: Paint, copy: impl Into<String>, ink: Color) -> El {
-    let copy = copy.into();
-    let ink = ink_for(p, &copy, ink);
-    text(copy)
+    text(copy.into())
         .font(ui::fig(p, 12.0))
         .color(ink)
         .truncate()
         .min_w(0.0)
 }
 
-const ENGINE_TRACKS: [Track; 5] = [
-    Track::Left(72.0),
-    Track::Left(48.0),
+const ENGINE_TRACKS: [Track; 6] = [
+    Track::Left(64.0),
+    Track::Left(60.0),
     Track::Flex,
-    Track::Right(52.0),
-    Track::Right(76.0),
+    Track::Right(44.0),
+    Track::Right(64.0),
+    Track::Right(46.0),
 ];
+
+/// What a healthy engine is, where a faulty one gives its cause.
+fn about(kind: &str) -> &'static str {
+    match kind {
+        "local-ns" => "linux namespaces",
+        "docker" => "engine api, warm pool",
+        "modal" => "detached sandboxes",
+        "ssh" => "remote host",
+        "plugin" => "json-rpc over stdio",
+        "harbor" => "harbor bridge",
+        _ => "",
+    }
+}
 
 fn engine_table(s: &App, k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let ready = e.rows.iter().filter(|r| r.available).count();
-    let trailing = (!e.rows.is_empty()).then(|| note(p, format!("{ready}/{} ready", e.rows.len())));
+    let ready = e.in_state(EngineState::Ready);
+    let degraded = e.in_state(EngineState::Degraded);
+    let timed = e.rows.iter().any(|r| r.p50_ms != Reading::Absent);
+    let trailing = (!e.rows.is_empty()).then(|| {
+        let missing = if timed {
+            ""
+        } else {
+            "setup p50 not reported · "
+        };
+        let count = note(p, format!("{missing}{ready}/{} ready", e.rows.len()));
+        let mut counts = row().child(count);
+        if degraded > 0 {
+            counts = counts
+                .child(note(p, " · "))
+                .child(note(p, format!("{degraded} degraded")).color(verdict(p).warn));
+        }
+        counts
+    });
+    // A column nobody fills is left out, and named beside the count instead.
+    let tailed = e.rows.iter().any(|r| r.p99_ms != Reading::Absent);
+    let columns = match (timed, tailed) {
+        (false, _) => 4,
+        (true, false) => 5,
+        (true, true) => 6,
+    };
     let mut table = col().key("engine-rows").w_full().instant_changes();
     if e.rows.is_empty() {
-        table = table.child(nothing(
-            p,
-            if k.seen {
-                "no engines registered"
-            } else {
-                DASH
-            },
-        ));
+        table = table.child(if e.polled {
+            nothing(p, "no engines registered", "tb doctor")
+        } else {
+            unread(p)
+        });
     } else {
         table = table.child(head(
             p,
-            &ENGINE_TRACKS,
-            &["engine", "state", "note", "active", "setup p50"],
+            &ENGINE_TRACKS[..columns],
+            &["engine", "state", "note", "active", "setup p50", "p99"][..columns],
         ));
     }
     let at = s.engines.row.min(e.rows.len().saturating_sub(1));
     for (i, r) in e.rows.iter().enumerate() {
-        table = table.child(engine_row(k, r, i == at));
+        table = table.child(engine_row(k, r, i == at, columns));
     }
     ui::section(p, "engines", "Engines", trailing, table)
 }
 
-fn engine_row(k: Panel, r: &EngineRow, selected: bool) -> El {
+fn engine_row(k: Panel, r: &EngineRow, selected: bool, columns: usize) -> El {
     let p = k.p;
     let kind = r.kind.clone();
     let base = row()
         .key(format!("engine-{}", r.kind))
         .role("button")
-        .label(format!(
-            "{}, {}",
-            r.kind,
-            if r.available { "ready" } else { "down" }
-        ))
-        .h(ui::ROW_H)
+        .label(format!("{}, {}", r.kind, r.state().word()))
+        .min_h(ui::ROW_H)
+        .py(4.0)
         .mx(-BLEED)
         .px(BLEED)
+        .press(p.k.c.pressed)
         .on_press(move |s: &mut App| {
             if let Some(i) = s.data.engines.rows.iter().position(|r| r.kind == kind) {
                 s.engines.row = i;
@@ -799,10 +1177,15 @@ fn engine_row(k: Panel, r: &EngineRow, selected: bool) -> El {
     } else {
         p.muted()
     };
-    let (state, state_ink, note_ink) = if r.available {
-        ("ready", quiet, quiet)
-    } else {
-        ("down", verdict(p).fail, verdict(p).fail)
+    let v = verdict(p);
+    let (ink, why) = match r.state() {
+        EngineState::Ready => (quiet, about(&r.kind)),
+        EngineState::Degraded => (v.warn, cause(&r.note)),
+        EngineState::Down => (v.fail, cause(&r.note)),
+    };
+    let time = |r: &Reading<f32>, ink: Color| match r.taken() {
+        Some(&v) => mono(p, ms(v), ink),
+        None => mono(p, DASH, p.faint()),
     };
     let active_ink = if r.active > 0 { k.live() } else { quiet };
     let strong = if selected {
@@ -812,142 +1195,206 @@ fn engine_row(k: Panel, r: &EngineRow, selected: bool) -> El {
     };
     line(
         base,
-        &ENGINE_TRACKS,
+        &ENGINE_TRACKS[..columns],
         vec![
             mono(p, r.kind.clone(), strong),
-            mono(p, state, state_ink),
-            mono(p, r.note.clone(), note_ink),
+            mono(p, r.state().word(), ink),
+            // Whole where it can be: a cause cut short is a trip to the logs.
+            mono(p, why, ink).max_lines(3),
             mono(p, ui::thousands(r.active), active_ink),
-            mono(p, ms(r.p50_ms), strong),
+            time(&r.p50_ms, strong),
+            time(&r.p99_ms, quiet),
         ],
     )
 }
 
-fn nothing(p: Paint, copy: &str) -> El {
+/// An empty table: what is not there, and the command that would put something there.
+fn nothing(p: Paint, what: &str, cmd: &str) -> El {
+    col()
+        .pt(2.0)
+        .gap(3.0)
+        .child(mono(p, what, p.muted()))
+        .child(aside(p, cmd))
+}
+
+/// A table the daemon has not answered for yet.
+fn unread(p: Paint) -> El {
     row()
         .h(ui::ROW_H)
         .center_y()
-        .child(mono(p, copy, p.faint()))
+        .child(mono(p, DASH, p.faint()))
 }
 
-const SANDBOX_TRACKS: [Track; 6] = [
-    Track::Left(82.0),
-    Track::Flex,
-    Track::Left(72.0),
-    Track::Right(54.0),
-    Track::Right(72.0),
-    Track::Right(58.0),
-];
+/// The columns at least one row has something for, with their labels.
+fn columns<const N: usize>(all: [(&'static str, Track, bool); N]) -> Vec<(&'static str, Track)> {
+    all.into_iter()
+        .filter(|(_, _, used)| *used)
+        .map(|(label, track, _)| (label, track))
+        .collect()
+}
 
 fn sandboxes(k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let mut table = col().w_full();
-    if e.sandboxes.is_empty() {
-        table = table.child(nothing(
-            p,
-            if k.seen {
-                "no detached sandboxes"
-            } else {
-                DASH
-            },
-        ));
+    let active = e.row("modal").map_or(0, |r| r.active);
+    let mut table = col().w_full().gap(8.0);
+    if let Some(why) = k.down("modal") {
+        table = table.child(fault(p, "modal is down", why));
+    }
+    let list = e.sandboxes.as_deref().unwrap_or_default();
+    let trailing = (!list.is_empty()).then(|| note(p, format!("{} in flight", list.len())));
+    let body = if !list.is_empty() {
+        sandbox_table(k, list)
+    } else if !e.polled {
+        unread(p)
+    } else if e.sandboxes.is_none() {
+        let sends = format!("tbd {} counts them but does not list them", e.version);
+        nothing(p, &format!("{active} active, trials {ABSENT}"), &sends)
+    } else if k.down("modal").is_some() {
+        el()
     } else {
-        table = table.child(head(
+        nothing(
             p,
-            &SANDBOX_TRACKS,
-            &["sandbox", "task", "state", "age", "cpu", "region"],
-        ));
-    }
-    for b in &e.sandboxes {
-        table = table.child(sandbox_row(k, b));
-    }
-    let running = e.sandboxes.iter().filter(|b| b.state == "running").count();
-    let trailing = (!e.sandboxes.is_empty())
-        .then(|| note(p, format!("{running}/{} running", e.sandboxes.len())));
-    ui::section(p, "modal", "Modal sandboxes", trailing, table)
-}
-
-fn sandbox_row(k: Panel, b: &Sandbox) -> El {
-    let p = k.p;
-    let v = verdict(p);
-    let (mark, ink) = match b.state.as_str() {
-        "running" if k.current => (ui::live_dot(v.live, 6.0), p.text()),
-        "failed" | "error" | "errored" => (ui::dot(v.fail, 6.0), v.fail),
-        _ => (ui::dot(p.faint(), 6.0), p.muted()),
+            "nothing in flight",
+            "tb run @systems-hard --engine modal",
+        )
     };
-    let state = row()
-        .gap(6.0)
-        .center_y()
-        .child(mark)
-        .child(mono(p, b.state.clone(), ink));
-    let cpu = row()
-        .gap(6.0)
-        .center_y()
-        .child(ui::meter(p, f64::from(b.cpu), 34.0, 3.0, p.muted()))
-        .child(
-            mono(p, ui::pct(f64::from(b.cpu)), p.text())
-                .w(30.0)
-                .align(Align::End),
-        );
-    line(
-        row().key(b.id.clone()).w_full().h(ui::ROW_H),
-        &SANDBOX_TRACKS,
-        vec![
-            mono(p, b.id.clone(), p.muted()),
-            mono(p, b.task.clone(), p.text()),
-            state,
-            mono(p, ui::dur(b.age_secs * 1000), p.text()),
-            cpu,
-            mono(p, b.region.clone(), p.muted()),
-        ],
-    )
+    ui::section(p, "modal", "Modal sandboxes", trailing, table.child(body))
 }
 
-const LAYER_TRACKS: [Track; 6] = [
-    Track::Left(72.0),
-    Track::Left(64.0),
-    Track::Flex,
-    Track::Right(76.0),
-    Track::Right(52.0),
-    Track::Right(52.0),
-];
+fn sandbox_table(k: Panel, list: &[Sandbox]) -> El {
+    let p = k.p;
+    let any = |has: fn(&Sandbox) -> bool| list.iter().any(has);
+    let columns = columns([
+        ("trial", Track::Left(58.0), true),
+        ("task", Track::Flex, true),
+        ("run", Track::Left(124.0), any(|b| b.run.is_some())),
+        ("state", Track::Left(62.0), any(|b| b.state.is_some())),
+        ("age", Track::Right(46.0), true),
+        ("cpu", Track::Right(54.0), any(|b| b.cpu.is_some())),
+        ("region", Track::Right(54.0), any(|b| b.region.is_some())),
+    ]);
+    let (labels, tracks): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+    let mut table = col().w_full().child(head(p, &tracks, &labels));
+    for b in list {
+        let cells = labels.iter().map(|l| sandbox_cell(k, b, l)).collect();
+        let base = row().key(b.id.clone()).w_full().h(ui::ROW_H);
+        table = table.child(line(base, &tracks, cells));
+    }
+    table
+}
+
+fn sandbox_cell(k: Panel, b: &Sandbox, column: &str) -> El {
+    let p = k.p;
+    let or_dash = |v: Option<String>, ink: Color| match v {
+        Some(v) => mono(p, v, ink),
+        None => mono(p, DASH, p.faint()),
+    };
+    match column {
+        "trial" => mono(p, short_id(&b.id), p.muted()),
+        "task" => mono(p, b.task.clone(), p.text()),
+        "run" => or_dash(b.run.clone(), p.muted()).truncate_middle(),
+        "age" => or_dash(
+            b.age_secs.map(|s| ui::dur(s.saturating_mul(1000))),
+            p.text(),
+        ),
+        "region" => or_dash(b.region.clone(), p.muted()),
+        "cpu" => match b.cpu.map(f64::from) {
+            Some(cpu) => row()
+                .gap(6.0)
+                .center_y()
+                .child(ui::meter(p, cpu, 18.0, 3.0, p.muted()))
+                .child(mono(p, ui::pct(cpu), p.text()).w(30.0).align(Align::End)),
+            None => or_dash(None, p.faint()),
+        },
+        _ => {
+            let Some(state) = &b.state else {
+                return or_dash(None, p.faint());
+            };
+            let v = verdict(p);
+            let (mark, ink) = match state.as_str() {
+                "running" if k.current => (ui::live_dot(v.live, 6.0), p.text()),
+                "booting" if k.current => (ui::dot(v.warn, 6.0), p.text()),
+                "failed" | "error" | "errored" => (ui::dot(v.fail, 6.0), v.fail),
+                _ => (ui::dot(p.faint(), 6.0), p.muted()),
+            };
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(mark)
+                .child(mono(p, state.clone(), ink))
+        }
+    }
+}
 
 fn layers(k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let mut table = col().w_full();
-    if e.layers.is_empty() {
-        table = table.child(nothing(p, if k.seen { "no layers built" } else { DASH }));
+    let list = e.layers.as_deref().unwrap_or_default();
+    let body = if !list.is_empty() {
+        layer_table(k, list)
+    } else if !e.polled {
+        unread(p)
+    } else if e.layers.is_none() {
+        let sends = format!(
+            "tbd {} sends no layer cache; list it with tb harnesses",
+            e.version
+        );
+        nothing(p, &format!("layers {ABSENT}"), &sends)
     } else {
-        table = table.child(head(
-            p,
-            &LAYER_TRACKS,
-            &["harness", "version", "digest", "size", "hits", "built"],
-        ));
-    }
-    for l in &e.layers {
-        table = table.child(layer_row(k, l));
-    }
-    let caption = note(p, "content-addressed, mounted read-only, 0 ms install");
-    ui::section(p, "layers", "Harness layers", Some(caption), table)
+        nothing(p, "no layers baked", "tb harnesses bake")
+    };
+    let how = caption(p, "content-addressed, mounted read-only");
+    ui::section(p, "layers", "Harness layers", Some(how), body)
 }
 
-fn layer_row(k: Panel, l: &Layer) -> El {
+fn layer_table(k: Panel, list: &[Layer]) -> El {
     let p = k.p;
-    line(
-        row()
-            .key(format!("{}-{}", l.harness, l.version))
+    let used = |l: &Layer| l.in_use || l.used_unix.is_some();
+    let columns = columns([
+        ("harness", Track::Left(82.0), true),
+        ("version", Track::Left(60.0), true),
+        ("digest", Track::Flex, true),
+        ("size", Track::Right(72.0), true),
+        (
+            "hits",
+            Track::Right(48.0),
+            list.iter().any(|l| l.hits.is_some()),
+        ),
+        ("used", Track::Right(48.0), list.iter().any(used)),
+        ("built", Track::Right(40.0), true),
+    ]);
+    let (labels, tracks): (Vec<_>, Vec<_>) = columns.into_iter().unzip();
+    let mut table = col().w_full().child(head(p, &tracks, &labels));
+    for l in list {
+        let cells = labels.iter().map(|c| layer_cell(k, l, c)).collect();
+        let base = row()
+            .key(format!("{}-{}-{}", l.harness, l.version, l.digest))
             .w_full()
-            .h(ui::ROW_H),
-        &LAYER_TRACKS,
-        vec![
-            mono(p, l.harness.clone(), p.text()),
-            mono(p, l.version.clone(), p.text()),
-            mono(p, short_digest(&l.digest), p.muted()),
-            mono(p, format!("{:.1} MiB", l.size_mib), p.text()),
-            mono(p, ui::thousands(l.hits), p.text()),
-            mono(p, ui::age(k.now_unix, l.built_unix), p.muted()),
-        ],
-    )
+            .h(ui::ROW_H);
+        table = table.child(line(base, &tracks, cells));
+    }
+    table
+}
+
+fn layer_cell(k: Panel, l: &Layer, column: &str) -> El {
+    let p = k.p;
+    let age = |at: Option<i64>| at.map(|at| ui::age(k.now_unix, at));
+    let (value, ink) = match column {
+        "harness" => (Some(l.harness.clone()), p.text()),
+        "version" => (Some(l.version.clone()), p.text()),
+        "digest" => (
+            (!l.digest.is_empty()).then(|| short_digest(&l.digest)),
+            p.muted(),
+        ),
+        "size" => (l.bytes.map(ui::bytes), p.text()),
+        "hits" => (l.hits.map(ui::thousands), p.text()),
+        "used" if l.in_use => (Some("in use".to_owned()), k.live()),
+        "used" => (age(l.used_unix), p.muted()),
+        _ => (age(l.built_unix), p.muted()),
+    };
+    match value {
+        Some(v) => mono(p, v, ink),
+        None => mono(p, DASH, p.faint()),
+    }
 }
 
 pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
@@ -986,4 +1433,71 @@ pub fn hints(s: &App) -> Vec<Hint> {
         return vec![];
     }
     vec![(&["J", "K"], "engine"), (&["\u{21b5}"], "copy smoke test")]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polls_wait_for_their_answer_then_rest() {
+        let mut s = State::default();
+        assert!(s.ask(0.0));
+        assert!(!s.ask(100.0), "one poll at a time");
+        assert_eq!(s.due(), f64::INFINITY);
+        s.answered(100.0);
+        assert!(!s.ask(100.0 + POLL_SECS - 0.1));
+        assert_eq!(s.due(), 100.0 + POLL_SECS);
+        assert!(s.ask(100.0 + POLL_SECS));
+    }
+
+    #[test]
+    fn gaps_split_a_trend_without_moving_it() {
+        let n = f32::NAN;
+        let samples = [n, 1.0, 2.0, n, n, 3.0];
+        let runs: Vec<_> = stretches(&samples).collect();
+        assert_eq!(runs, [(1, &[1.0, 2.0][..]), (5, &[3.0][..])]);
+        assert_eq!(stretches(&[n, n]).count(), 0);
+    }
+
+    #[test]
+    fn warm_slots_fill_their_rows() {
+        for (n, cols) in [
+            (1, 1),
+            (8, 8),
+            (9, 9),
+            (16, 8),
+            (20, 10),
+            (24, 8),
+            (32, 8),
+            (96, 8),
+        ] {
+            assert_eq!(columns_for(n), cols, "{n}");
+            assert_eq!(n % cols, 0, "{n}");
+        }
+        // No width divides a prime: one cell short at most is the best there is.
+        assert_eq!(columns_for(17), 9);
+    }
+
+    #[test]
+    fn a_cut_saves_at_least_three_characters() {
+        let path = "~/.cache/tetrabench/local-ns";
+        assert_eq!(elide(path, 28), path);
+        for room in 0..28 {
+            let cut = elide(path, room);
+            let kept = cut.chars().count() - 1;
+            assert!(28 - kept >= 3 && kept <= room, "{room}: {cut}");
+        }
+        assert_eq!(elide("abcdefghij", 7), "abc\u{2026}hij");
+    }
+
+    #[test]
+    fn causes_drop_the_errno() {
+        assert_eq!(cause("no uv: not found (os error 2)"), "no uv: not found");
+        assert_eq!(cause("  "), "no cause given");
+        assert_eq!(
+            cause("exe.dev: no route to host"),
+            "exe.dev: no route to host"
+        );
+    }
 }

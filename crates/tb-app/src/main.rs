@@ -66,6 +66,31 @@ fn scene_view(s: &mut App, view: View) {
     s.back.clear();
 }
 
+/// The engines workspace as a daemon answering `/api/engines` with `body` would leave it.
+fn scene_engines(s: &mut App, body: &str) {
+    scene_view(s, View::Engines);
+    s.conn = Conn::Online {
+        version: "2.0.0".into(),
+    };
+    s.data.engines = data::Engines {
+        version: "2.0.0".into(),
+        uptime_secs: 1_034,
+        db: s.data.engines.db.clone(),
+        ..data::Engines::default()
+    };
+    let body = serde_json::from_str(body).unwrap_or_default();
+    client::fold_engines(&mut s.data, &body);
+    // The fixture's running run stays only where the payload has trials for it to be running.
+    if s.data.engines.rows.iter().all(|r| r.active == 0) {
+        s.data.runs.retain(|r| !r.live());
+        s.runs = views::runs::State::default();
+        s.traj = views::trajectory::State::default();
+        s.diff = views::diff::State::default();
+        s.settle();
+    }
+    s.data.engines.active_runs = s.data.runs.iter().filter(|r| r.live()).count() as u64;
+}
+
 fn spec() -> AppSpec<App> {
     AppSpec {
         min_size: Some(MIN),
@@ -80,6 +105,15 @@ fn spec() -> AppSpec<App> {
                 s.tasks.show_miner();
             }),
             ("engines", |s| scene_view(s, View::Engines)),
+            ("engines-online", |s| {
+                scene_engines(s, include_str!("../fixtures/engines-telemetry.json"));
+            }),
+            ("engines-sparse", |s| {
+                scene_engines(s, include_str!("../fixtures/engines-core.json"));
+            }),
+            ("engines-down", |s| {
+                scene_engines(s, include_str!("../fixtures/engines-down.json"));
+            }),
             ("palette", |s| s.palette.open()),
             ("shortcuts", |s| s.dialog = Some(Dialog::Shortcuts)),
             ("new-run", |s| s.dialog = Some(Dialog::NewRun)),

@@ -132,7 +132,8 @@ struct AgentExit {
 impl Job<'_> {
     async fn drive(&self, trial: &mut TrialRecord, redactor: &mut Redactor) -> Result<()> {
         let started = Instant::now();
-        self.phase(trial, TrialStatus::Preparing).await;
+        // `begin` has already indexed this phase before emitting trial.started.
+        trial.status = TrialStatus::Preparing;
         ensure!(
             self.task.config.steps.is_empty(),
             "multi-step tasks are not supported"
@@ -177,7 +178,14 @@ impl Job<'_> {
                 trial, &*sandbox, &engine, &launch, &scratch, &mut live, limit, started,
             ))
             .await;
-        teardown(sandbox).await;
+        if engine.kind() == "docker" && launch.has_credentials() {
+            sandbox
+                .destroy_and_wait()
+                .await
+                .context("remove credentialed agent")?;
+        } else {
+            teardown(sandbox).await;
+        }
         // Unmounted now, so nothing of the credentials outlives the agent phase.
         drop(launch);
 
@@ -207,26 +215,33 @@ impl Job<'_> {
             }
         }
 
-        let diff = self.diff(&scratch, redactor).await?;
         self.phase(trial, TrialStatus::Grading).await;
         let verifier = self.verifier_engine(&engine)?;
-        let outcome = self
-            .cancellable(async {
-                grader
-                    .grade(&GradeContext {
-                        run_id: &trial.run_id,
-                        trial_id: &trial.trial_id,
-                        task: self.task,
-                        workspace_dir: &scratch.after(),
-                        diff: &diff,
-                        engine: verifier,
-                        timeout_secs: self.task.config.verifier.timeout_sec.ceil().max(1.) as u64,
-                        extra_env: Default::default(),
-                    })
-                    .await
-            })
-            .await
-            .context("grading failed")?;
+        // Docker uploads an immutable snapshot. Only judges need the patch
+        // before grading, so overlap Git and verifier startup for other tasks.
+        let parallel =
+            verifier.kind() == "docker" && !reads_diff(&self.task.config.effective_grader());
+        let mut context = GradeContext {
+            run_id: &trial.run_id,
+            trial_id: &trial.trial_id,
+            task: self.task,
+            workspace_dir: &scratch.after(),
+            diff: "",
+            engine: verifier,
+            timeout_secs: self.task.config.verifier.timeout_sec.ceil().max(1.) as u64,
+            extra_env: Default::default(),
+        };
+        let patch = self.diff(&scratch, redactor);
+        let outcome = if parallel {
+            let (written, result) = tokio::join!(patch, self.cancellable(grader.grade(&context)));
+            written?;
+            result
+        } else {
+            let diff = patch.await?;
+            context.diff = &diff;
+            self.cancellable(grader.grade(&context)).await
+        }
+        .context("grading failed")?;
 
         trial.verify_ms = outcome.verify_ms;
         self.verifier_log(trial, redactor.text(&outcome.verifier_log).into_owned())
@@ -292,11 +307,11 @@ impl Job<'_> {
 
         let mut exec = command.exec;
         exec.timeout_secs = limit;
-        trial.setup_ms = started.elapsed().as_millis() as u64;
+        trial.setup_ms = (started.elapsed().as_millis() as u64).max(1);
         self.phase(trial, TrialStatus::RunningAgent).await;
         let began = Instant::now();
         let output = live.run(sandbox, exec).await;
-        trial.agent_ms = began.elapsed().as_millis() as u64;
+        trial.agent_ms = (began.elapsed().as_millis() as u64).max(1);
         let output = output.context("agent process")?;
         trial.exit_code = Some(output.exit_code);
 
@@ -327,19 +342,18 @@ impl Job<'_> {
                 );
             }
         }
-        sandbox
-            .copy_out(&place.workdir, &scratch.after())
-            .await
-            .context("cannot snapshot the final workspace")?;
-        workspace::artifacts(
+        let after = scratch.after();
+        let snapshot = sandbox.copy_out(&place.workdir, &after);
+        let artifacts = workspace::artifacts(
             sandbox,
             &place,
             self.task,
             self.layout,
             scratch,
             live.redactor(),
-        )
-        .await;
+        );
+        let (copied, ()) = tokio::join!(snapshot, artifacts);
+        copied.context("cannot snapshot the final workspace")?;
         Ok(AgentExit {
             code: output.exit_code,
             timed_out: output.timed_out,

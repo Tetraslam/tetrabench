@@ -10,15 +10,30 @@ category = "git"
 tags = ["git", "bisect", "backport", "release", "python"]
 
 [agent]
-timeout_sec = 2400.0
+timeout_sec = 1200
 
 [verifier]
-timeout_sec = 180.0
+network_mode = "no-network"
+environment_mode = "separate"
+timeout_sec = 180
 
-[environment]
+[verifier.environment]
 network_mode = "no-network"
 cpus = 2
 memory_mb = 2048
+
+[environment]
+network_mode = "public"
+cpus = 2
+memory_mb = 2048
+
+[environment.healthcheck]
+command = "test -f /workspace/.client && [ \"$(stat -c %U /workspace/.client)\" = developer ]"
+start_period_sec = 30
+start_interval_sec = 0.2
+interval_sec = 0.5
+timeout_sec = 5
+retries = 10
 
 [local_ns]
 requires = ["git", "python3", "bash"]

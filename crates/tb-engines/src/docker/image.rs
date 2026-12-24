@@ -2,7 +2,7 @@
 //! and `buildx` only runs when that tag is missing.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs, io,
     os::unix::{ffi::OsStrExt, fs::PermissionsExt},
     path::{Path, PathBuf},
@@ -130,6 +130,8 @@ async fn digest(dir: &Path) -> Result<String> {
 pub(super) struct Images {
     api: Api,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Image ID by tag, as last seen in the daemon.
+    known: Mutex<HashMap<String, String>>,
 }
 
 impl Images {
@@ -137,6 +139,7 @@ impl Images {
         Self {
             api,
             locks: Mutex::default(),
+            known: Mutex::default(),
         }
     }
 
@@ -158,6 +161,12 @@ impl Images {
                 name.clone()
             }
         };
+        // Content-addressed tags never move, and asking the daemon takes ~15 ms.
+        if matches!(source, Source::Context(_))
+            && let Some(id) = self.known.lock().expect("known images").get(&tag)
+        {
+            return Ok(id.clone());
+        }
         if let Some(id) = self.lookup(&tag).await? {
             return Ok(id);
         }
@@ -176,6 +185,18 @@ impl Images {
         self.lookup(&tag)
             .await?
             .with_context(|| format!("image {tag} is missing after a successful build"))
+    }
+
+    /// Drops an image that turned out to be gone, so the next `ensure` rebuilds it.
+    pub fn forget(&self, id: &str) {
+        let mut known = self.known.lock().expect("known images");
+        known.retain(|_, seen| seen != id);
+    }
+
+    /// Distinct images seen since the engine started.
+    pub fn len(&self) -> usize {
+        let known = self.known.lock().expect("known images");
+        known.values().collect::<HashSet<_>>().len()
     }
 
     async fn materialize(&self, source: &Source, tag: &str) -> Result<()> {
@@ -213,9 +234,12 @@ impl Images {
 
     async fn lookup(&self, tag: &str) -> Result<Option<String>> {
         match self.api.get(&format!("/images/{tag}/json")).await {
-            Ok(image) => Ok(Some(
-                image["Id"].as_str().context("image has no Id")?.to_owned(),
-            )),
+            Ok(image) => {
+                let id = image["Id"].as_str().context("image has no Id")?.to_owned();
+                let mut known = self.known.lock().expect("known images");
+                known.insert(tag.to_owned(), id.clone());
+                Ok(Some(id))
+            }
             Err(e) if has_status(&e, StatusCode::NOT_FOUND) => Ok(None),
             Err(e) => Err(e),
         }

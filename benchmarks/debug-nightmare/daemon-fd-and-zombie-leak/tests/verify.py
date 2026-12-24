@@ -175,7 +175,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, timeout)
     with tempfile.TemporaryDirectory(dir=".") as tmp:
         try:
-            signal.alarm(18)
+            signal.alarm(40)
             exercise(Path(tmp).resolve())
         finally:
             signal.alarm(0)

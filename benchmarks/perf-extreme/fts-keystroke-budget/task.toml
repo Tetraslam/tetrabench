@@ -7,10 +7,10 @@ difficulty = "hard"
 tags = ["perf-extreme", "python", "sqlite", "fts5", "latency", "incremental-aggregates"]
 
 [agent]
-timeout_sec = 2400
+timeout_sec = 1200
 
 [environment]
-network_mode = "no-network"
+network_mode = "public"
 build_timeout_sec = 120
 cpus = 2
 memory_mb = 2048
@@ -18,7 +18,14 @@ storage_mb = 2048
 
 [verifier]
 network_mode = "no-network"
-timeout_sec = 30
+environment_mode = "separate"
+timeout_sec = 90
+
+[verifier.environment]
+network_mode = "no-network"
+cpus = 2
+memory_mb = 2048
+storage_mb = 2048
 
 [local_ns]
 enabled = true

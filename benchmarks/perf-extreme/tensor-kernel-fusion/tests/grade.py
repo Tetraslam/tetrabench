@@ -28,7 +28,7 @@ SPEEDUP = 25.0
 TOLERANCE = 1e-5
 ROUNDS = 12  # Many short windows: some will miss the host's other work.
 MIN_ROUNDS = 4
-BUDGET = 27.0  # Seconds for everything. The engine's limit is 30.
+BUDGET = 27.0  # Reserve time for cleanup and reward collection.
 BUILD_TIMEOUT = 15.0
 
 

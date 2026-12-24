@@ -169,7 +169,7 @@ pub fn split_model(model: &str) -> (&str, &str) {
 }
 
 /// Everything an adapter needs to reach a model. Safe to log.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ProviderAuth {
     pub provider: Provider,
     /// Model ID as the provider's API expects it.
@@ -177,6 +177,34 @@ pub struct ProviderAuth {
     pub base_url: String,
     /// `None` for keyless endpoints: local llama, or a LiteLLM proxy without a key set.
     pub api_key: Option<SecretString>,
+}
+
+impl fmt::Debug for ProviderAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderAuth")
+            .field("provider", &self.provider)
+            .field("model", &self.model)
+            .field("api_key", &self.api_key)
+            .finish_non_exhaustive()
+    }
+}
+
+// Base URLs become public CLI arguments/config. Environment overrides don't
+// pass through the config file validator.
+pub(crate) fn validate_endpoint(url: &str) -> Result<()> {
+    let authority = url
+        .strip_prefix("https://")
+        .or_else(|| url.strip_prefix("http://"))
+        .and_then(|rest| rest.split('/').next())
+        .unwrap_or_default();
+    ensure!(
+        !authority.is_empty()
+            && !authority.contains('@')
+            && !url.contains(['?', '#', '\\'])
+            && !url.contains(|c: char| c.is_whitespace() || c.is_control()),
+        "provider base URL must be HTTP(S) without credentials, query or fragment"
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -277,6 +305,7 @@ impl AuthResolver {
                 .unwrap_or_else(|| provider.default_base_url().to_owned()),
             None => provider.default_base_url().to_owned(),
         };
+        validate_endpoint(&base_url)?;
         let api_key = match auth {
             Some(reference) => Some(self.resolve(reference)?),
             None => self.provider_key(provider)?,
@@ -793,6 +822,25 @@ mod tests {
         assert_eq!(lite.api_key.unwrap().expose(), SECRET);
         let lite = auth.provider("litellm/x", None, Some("http://other"));
         assert_eq!(lite.unwrap().base_url, "http://other");
+    }
+
+    #[test]
+    fn provider_endpoint_errors_omit_embedded_credentials() {
+        let dir = TempDir::new().unwrap();
+        let mut auth = resolver(&dir, "exit 1");
+        for endpoint in [
+            format!("http://user:{SECRET}@localhost"),
+            format!("https://proxy/v1?key={SECRET}"),
+            format!("https://proxy/v1#{SECRET}"),
+        ] {
+            let err = auth
+                .provider("litellm/x", None, Some(&endpoint))
+                .unwrap_err();
+            assert!(!format!("{err:?}").contains(SECRET));
+        }
+        auth.env = |_| Some(format!("http://user:{SECRET}@localhost").into());
+        let err = auth.provider("llama/x", None, None).unwrap_err();
+        assert!(!format!("{err:?}").contains(SECRET));
     }
 
     #[test]

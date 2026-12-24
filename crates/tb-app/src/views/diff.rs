@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rune::{Color, El, ScrollSpec, Shape, Tx, canvas, col, row, text};
+use rune::{Color, El, ScrollSpec, Shape, Tx, canvas, col, el, row, text};
 use rune_ui::{EmptyState, Paint, icons, interact, ornament};
 use tb_core::{GateResult, PairedBootstrap, RunDiff, TaskDiff, TaskFlip, TaskOutcome, TrialStatus};
 
@@ -20,9 +20,11 @@ const RESAMPLES: usize = 10_000;
 const SEED: u64 = 0x7e7a_be7c;
 
 const SCROLL: &str = "diff-scroll";
+/// The cursor's place on the summary row of the unchanged tasks. No task id has a colon.
+const UNCHANGED: &str = "group:unchanged";
 const MINUS: &str = "\u{2212}";
 
-const COL_TASK: f32 = 204.0;
+const COL_TASK: f32 = 224.0;
 /// Below this pane width the table drops its suite column and notes are set short.
 const ROOMY_AT: f32 = 900.0;
 /// Below this pane width the two sides of an inspection stack.
@@ -30,10 +32,13 @@ const SIDE_BY_SIDE_AT: f32 = 640.0;
 const COL_SUITE: f32 = 108.0;
 const COL_SLOPE: f32 = 92.0;
 const COL_PASS: f32 = 34.0;
-const COL_COST: f32 = 66.0;
+const COL_COST: f32 = 62.0;
 const COL_WALL: f32 = 74.0;
 const COL_GAP: f32 = 12.0;
-const DIFF_LINES: usize = 14;
+/// Few enough that an open comparison leaves the other flips in sight.
+const DIFF_LINES: usize = 8;
+const GROUP_H: f32 = 32.0;
+const HEAD_H: f32 = 26.0;
 
 /// Which row's evidence is on show.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -88,12 +93,24 @@ impl Lab {
         Self { key, diff, groups }
     }
 
-    /// Tasks as listed, top to bottom.
-    fn rows(&self) -> impl Iterator<Item = &TaskDiff> {
-        self.groups
+    fn group(&self, g: usize) -> impl Iterator<Item = &str> {
+        self.groups[g]
             .iter()
-            .flatten()
             .filter_map(|&i| self.diff.tasks.get(i))
+            .map(|t| t.task_id.as_str())
+    }
+
+    /// Where the cursor can stand, top to bottom: the flips, the unchanged tasks' summary row,
+    /// and those tasks themselves while it is open.
+    fn stops(&self, unchanged: bool) -> Vec<&str> {
+        let mut out: Vec<&str> = self.group(0).chain(self.group(1)).collect();
+        if !self.groups[2].is_empty() {
+            out.push(UNCHANGED);
+            if unchanged {
+                out.extend(self.group(2));
+            }
+        }
+        out
     }
 
     fn first_regression(&self) -> Option<&str> {
@@ -113,6 +130,11 @@ pub struct State {
     /// The task under the cursor; the first listed when unset or gone.
     cursor: Option<String>,
     open: Open,
+    /// Whether the unchanged tasks are listed; unset, only when nothing flipped.
+    unchanged: Option<bool>,
+    /// Heights as last laid out: the table with its head and foot, and the open comparison.
+    table_h: f32,
+    panel_h: f32,
     cache: RefCell<Option<Rc<Lab>>>,
 }
 
@@ -123,14 +145,26 @@ impl State {
         self.picked = true;
         self.cursor = None;
         self.open = Open::Auto;
+        self.unchanged = None;
         self.cache.replace(None);
     }
 
-    fn cursor<'a>(&'a self, lab: &'a Lab) -> Option<&'a str> {
-        self.cursor
-            .as_deref()
-            .filter(|c| lab.rows().any(|t| t.task_id == *c))
-            .or_else(|| lab.rows().next().map(|t| t.task_id.as_str()))
+    fn unchanged_open(&self, lab: &Lab) -> bool {
+        self.unchanged
+            .unwrap_or_else(|| lab.groups[0].is_empty() && lab.groups[1].is_empty())
+    }
+
+    fn stops<'a>(&self, lab: &'a Lab) -> Vec<&'a str> {
+        lab.stops(self.unchanged_open(lab))
+    }
+
+    fn cursor<'a>(&self, lab: &'a Lab) -> Option<&'a str> {
+        let stops = self.stops(lab);
+        stops
+            .iter()
+            .find(|t| Some(**t) == self.cursor.as_deref())
+            .or_else(|| stops.first())
+            .copied()
     }
 
     fn opened<'a>(&'a self, lab: &'a Lab) -> Option<&'a str> {
@@ -231,7 +265,8 @@ fn swap(s: &mut App) {
     s.diff.set(b, a);
 }
 
-fn toggle(s: &mut App, task: &str) {
+/// Opens or closes a task's inspection, and keeps the row and what opened under it in view.
+fn toggle(s: &mut App, task: &str, tx: &mut Tx) {
     let Some(lab) = lab(s) else { return };
     let open = s.diff.opened(&lab) == Some(task);
     s.diff.cursor = Some(task.to_owned());
@@ -240,6 +275,23 @@ fn toggle(s: &mut App, task: &str) {
     } else {
         Open::Task(task.to_owned())
     };
+    tx.instant();
+    tx.scroll_into_view_in(SCROLL, format!("item-{task}"));
+    // An inspection taller than the list would push its own row out of sight.
+    tx.scroll_into_view_in(SCROLL, format!("row-{task}"));
+}
+
+/// Lists the unchanged tasks, or folds them back into their summary row.
+fn toggle_unchanged(s: &mut App, tx: &mut Tx) {
+    let Some(lab) = lab(s) else { return };
+    let open = !s.diff.unchanged_open(&lab);
+    s.diff.unchanged = Some(open);
+    s.diff.cursor = Some(UNCHANGED.to_owned());
+    tx.instant();
+    // Bring the first of them up over the pinned row, so opening it is seen to do something.
+    if let Some(first) = lab.group(2).next().filter(|_| open) {
+        tx.scroll_into_view_in(SCROLL, format!("item-{first}"));
+    }
 }
 
 fn open_side(s: &mut App, task: &str, candidate: bool, tx: &mut Tx) {
@@ -255,7 +307,7 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
     };
     let cursor = s.diff.cursor(&lab).map(str::to_owned);
     let step = |by: isize| {
-        let rows: Vec<&str> = lab.rows().map(|t| t.task_id.as_str()).collect();
+        let rows = s.diff.stops(&lab);
         let at = rows
             .iter()
             .position(|t| Some(*t) == cursor.as_deref())
@@ -271,10 +323,10 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         Press::Home => step(isize::MIN),
         Press::End => step(isize::MAX),
         Press::Enter => {
-            if let Some(task) = cursor {
-                toggle(s, &task);
-                tx.instant();
-                tx.scroll_into_view_in(SCROLL, format!("item-{task}"));
+            match cursor {
+                Some(row) if row == UNCHANGED => toggle_unchanged(s, tx),
+                Some(task) => toggle(s, &task, tx),
+                None => {}
             }
             return true;
         }
@@ -317,9 +369,17 @@ pub fn hints(s: &App) -> Vec<Hint> {
     if s.data.runs.len() < 2 {
         return vec![];
     }
+    let on_summary = lab(s).is_some_and(|l| s.diff.cursor(&l) == Some(UNCHANGED));
     vec![
         (&["j", "k"], "move"),
-        (&["\u{21b5}"], "inspect"),
+        (
+            &["\u{21b5}"],
+            if on_summary {
+                "show or fold"
+            } else {
+                "inspect"
+            },
+        ),
         (&["a", "b"], "pick runs"),
         (&["s"], "swap"),
         (&["o"], "open trace"),
@@ -360,7 +420,7 @@ pub fn view(s: &App, p: Paint) -> El {
         ));
     }
     page.child(finding(p, a, b, &lab.diff))
-        .child(deltas(s, p, &lab.diff))
+        .child(deltas(s, p, a, b, &lab.diff))
         .child(ui::hrule(p))
         .child(table(s, p, a, b, &lab))
 }
@@ -379,7 +439,7 @@ fn needs_two(p: Paint) -> El {
 // ---- the pair ----------------------------------------------------------------------------
 
 fn pair_bar(s: &App, p: Paint, a: &Run, b: &Run) -> El {
-    let mid = col()
+    let mid = ui::tactile(col(), p)
         .key("swap")
         .role("button")
         .label("Swap A and B")
@@ -387,10 +447,9 @@ fn pair_bar(s: &App, p: Paint, a: &Run, b: &Run) -> El {
         .h_full()
         .center()
         .gap(3.0)
-        .hover(p.k.c.hover)
         .on_press(swap)
         .child(ui::keys(p, "swap-key", &["s"]))
-        .child(ui::word(p, "swap", p.faint()));
+        .child(ui::word(p, "swap", p.muted()));
     row()
         .key("pair")
         .w_full()
@@ -420,16 +479,15 @@ fn slot(s: &App, p: Paint, run: &Run, candidate: bool) -> El {
         .child(ui::word(
             p,
             &format!("{} ago", ui::age(s.data.now_unix, run.started_unix)),
-            p.faint(),
+            p.muted(),
         ));
     if run.live() {
-        top = top
-            .child(ui::live_dot(verdict(p).live, 6.0))
-            .child(ui::word(
-                p,
-                &format!("{}/{} scored", st.scored, st.trials),
-                verdict(p).live,
-            ));
+        let stale = s.offline();
+        top = top.child(ui::run_dot(p, stale, 6.0)).child(ui::word(
+            p,
+            &format!("{}/{} scored", st.scored, st.trials),
+            if stale { p.muted() } else { verdict(p).live },
+        ));
     }
     let facts = format!("{} \u{b7} {}", run.model, run.harness);
     let name = row()
@@ -456,7 +514,7 @@ fn slot(s: &App, p: Paint, run: &Run, candidate: bool) -> El {
     } else {
         format!("{:.1}%", st.pass_at_1 * 100.0)
     };
-    row()
+    ui::tactile(row(), p)
         .key(key)
         .role("button")
         .label(format!(
@@ -470,7 +528,6 @@ fn slot(s: &App, p: Paint, run: &Run, candidate: bool) -> El {
         .px(PAD)
         .gap(10.0)
         .center_y()
-        .hover(p.k.c.hover)
         .on_press(move |s: &mut App| cycle(s, candidate, 1))
         .child(
             col()
@@ -493,7 +550,7 @@ fn slot(s: &App, p: Paint, run: &Run, candidate: bool) -> El {
                 .child(ui::word(
                     p,
                     &format!("{}/{}", st.passed, st.scored),
-                    p.faint(),
+                    p.muted(),
                 )),
         )
 }
@@ -587,11 +644,12 @@ fn signed_dur(ms: f64) -> String {
     format!("{}{}", if ms < 0.0 { MINUS } else { "+" }, ui::dur(whole))
 }
 
+/// A dollar delta to a tenth of a cent, so a column of them lines up: `+$0.052`, `$0.000`.
 fn signed_usd(v: f64) -> String {
-    if v.abs() < 0.0005 {
-        "$0".to_owned()
-    } else {
-        ui::usd_delta(v)
+    let body = format!("{:.3}", v.abs());
+    match body.as_str() {
+        "0.000" => format!("${body}"),
+        _ => format!("{}${body}", if v < 0.0 { MINUS } else { "+" }),
     }
 }
 
@@ -610,7 +668,20 @@ fn mean(d: &RunDiff, f: impl Fn(&TaskDiff) -> f64) -> f64 {
     d.tasks.iter().map(f).sum::<f64>() / d.tasks.len().max(1) as f64
 }
 
-fn deltas(s: &App, p: Paint, d: &RunDiff) -> El {
+/// What a run spent on one task, every attempt together: the `$ / task` of Runs and Pareto.
+fn task_cost(run: &Run, task: &str) -> f64 {
+    run.cell(task).cost_usd
+}
+
+/// `$ / task` of both runs over the tasks they share.
+fn costs(a: &Run, b: &Run, d: &RunDiff) -> (f64, f64) {
+    (
+        mean(d, |t| task_cost(a, &t.task_id)),
+        mean(d, |t| task_cost(b, &t.task_id)),
+    )
+}
+
+fn deltas(s: &App, p: Paint, a: &Run, b: &Run, d: &RunDiff) -> El {
     let v = verdict(p);
     let boot = &d.pass_rate;
     let ink = match clears_zero(boot) {
@@ -644,19 +715,24 @@ fn deltas(s: &App, p: Paint, d: &RunDiff) -> El {
         .gap(3.0)
         .child(ui::eyebrow(p, ci_label))
         .child(
-            row().h(32.0).center_y().child(
-                text(format!(
-                    "[{}, {}]",
-                    signed(boot.ci95.low, 2),
-                    signed(boot.ci95.high, 2)
-                ))
-                .font(ui::fig_strong(p, 16.0))
-                .color(ink)
-                .nowrap(),
-            ),
+            row()
+                .h(32.0)
+                .center_y()
+                .child(
+                    text(format!(
+                        "[{}, {}]",
+                        signed(boot.ci95.low * 100.0, 0),
+                        signed(boot.ci95.high * 100.0, 0)
+                    ))
+                    .font(ui::fig_strong(p, 16.0))
+                    .color(ink)
+                    .nowrap(),
+                )
+                .gap(5.0)
+                .child(ui::word(p, "pts", p.muted())),
         )
         .child(zero_interval(p, boot, rail, ink));
-    let note = if roomy(s) {
+    let note = if s.pane_w() >= 1000.0 {
         format!(
             "n = {} task pairs, {} resamples",
             boot.n_pairs,
@@ -666,22 +742,20 @@ fn deltas(s: &App, p: Paint, d: &RunDiff) -> El {
         format!("{} pairs", boot.n_pairs)
     };
     let p_value = ui::stat(p, "d-p", "p-value", &p_copy(boot.p_value), "", &note).grow(1.7);
+    let (cost_a, cost_b) = costs(a, b, d);
     let cost = ui::stat(
         p,
         "d-cost",
         "\u{394} cost / task",
-        &signed_usd(d.cost_delta_usd),
+        &signed_usd(cost_b - cost_a),
         "",
-        &from_to(
-            ui::usd(mean(d, |t| t.a.mean_cost_usd)),
-            ui::usd(mean(d, |t| t.b.mean_cost_usd)),
-        ),
+        &from_to(ui::usd(cost_a), ui::usd(cost_b)),
     )
     .min_w(94.0);
     let wall = ui::stat(
         p,
         "d-wall",
-        "\u{394} wall / task",
+        "\u{394} wall / attempt",
         &signed_dur(d.wall_delta_ms),
         "",
         &from_to(
@@ -702,7 +776,8 @@ fn deltas(s: &App, p: Paint, d: &RunDiff) -> El {
         ))
 }
 
-/// The interval against zero, on a scale just wide enough to hold it, its ends labelled.
+/// The interval against zero, on a scale just wide enough to hold it, its ends labelled in
+/// points as the figure over it is.
 fn zero_interval(p: Paint, b: &PairedBootstrap, w: f32, ink: Color) -> El {
     const H: f32 = 12.0;
     let reach = b.ci95.low.abs().max(b.ci95.high.abs());
@@ -720,14 +795,15 @@ fn zero_interval(p: Paint, b: &PairedBootstrap, w: f32, ink: Color) -> El {
             ink.alpha(0.55),
         )
         .rect([x(b.delta) - 1.0, 1.0, 2.0, H - 2.0], ink);
-    let end = |copy: String| text(copy).font(ui::fig(p, 10.5)).color(p.faint()).nowrap();
+    let end = |copy: String| text(copy).font(ui::fig(p, 10.5)).color(p.muted()).nowrap();
+    let points = scale * 100.0;
     row()
         .h(16.0)
         .gap(6.0)
         .center_y()
-        .child(end(format!("{MINUS}{scale}")))
+        .child(end(format!("{MINUS}{points:.0}")))
         .child(canvas(shape.view_box(w, H)).size(w, H).a11y_hidden())
-        .child(end(format!("+{scale}")))
+        .child(end(format!("+{points:.0}")))
 }
 
 // ---- the flip table ----------------------------------------------------------------------
@@ -741,7 +817,7 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
     let head = row()
         .key("diff-head")
         .w_full()
-        .h(26.0)
+        .h(HEAD_H)
         .px(PAD)
         .gap(COL_GAP)
         .center_y()
@@ -760,11 +836,16 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
     let mut list = col()
         .key(SCROLL)
         .w_full()
-        .pb(16.0)
+        .pb(6.0)
         .instant_changes()
         .scroll(ScrollSpec::default());
+    // Where each row ends, and the stretch the open comparison takes up.
+    let (mut at, mut feet, mut flowing) = (0.0, Vec::new(), 0.0..0.0);
     let cursor = s.diff.cursor(lab);
     let opened = s.diff.opened(lab);
+    // Folded, the unchanged tasks' row stands under the list rather than in it, so however far
+    // the flips run the group is in sight.
+    let mut folded = None;
     let titles = [
         ("REGRESSIONS", "pass \u{2192} fail"),
         ("IMPROVEMENTS", "fail \u{2192} pass"),
@@ -776,7 +857,23 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
         } else {
             what.to_owned()
         };
-        list = list.child(group_head(p, name, &what, lab.groups[g].len()));
+        let head = group_head(p, name, &what, lab.groups[g].len());
+        if g < 2 || lab.groups[g].is_empty() {
+            list = list.child(head);
+            at += GROUP_H;
+            if lab.groups[g].is_empty() {
+                feet.push(at);
+            }
+        } else {
+            let open = s.diff.unchanged_open(lab);
+            let head = unchanged_head(p, head, open, cursor == Some(UNCHANGED));
+            if !open {
+                folded = Some(head);
+                continue;
+            }
+            list = list.child(head);
+            at += GROUP_H;
+        }
         for t in lab.groups[g].iter().filter_map(|&i| d.tasks.get(i)) {
             let here = cursor == Some(t.task_id.as_str());
             let open = opened == Some(t.task_id.as_str());
@@ -784,8 +881,15 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
                 .key(format!("item-{}", t.task_id))
                 .w_full()
                 .child(flip_row(s, p, a, b, t, here, open));
+            at += ui::ROW_H;
+            feet.push(at);
             if open {
-                item = item.child(inspection(s, p, a, b, &t.task_id));
+                item = item.child(ui::measured(inspection(s, p, a, b, &t.task_id), |s| {
+                    &mut s.diff.panel_h
+                }));
+                flowing = at..at + s.diff.panel_h;
+                at = flowing.end;
+                feet.push(at);
             }
             list = list.child(item);
         }
@@ -798,18 +902,60 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
             continue;
         }
         list = list.child(group_head(p, name, "not compared", ids.len()));
+        at += GROUP_H;
         for id in ids {
+            at += ui::ROW_H;
+            feet.push(at);
             list = list.child(lone_row(s, p, run, id, name == "ONLY IN B"));
         }
     }
-    col()
+    let foot = if folded.is_some() { GROUP_H } else { 0.0 };
+    let room = s.diff.table_h - HEAD_H - 1.0 - foot;
+    let mut gap = 0.0;
+    if room > 0.0 && at > room {
+        let shown = ui::whole_rows(&feet, flowing.clone(), room);
+        gap = room - shown;
+        list = list.h(shown);
+        if flowing.contains(&room) {
+            list = list.scroll_edge_fade(ui::ROW_H);
+        }
+    }
+    let table = col()
         .key("flips")
         .w_full()
         .grow(1.0)
+        .flex_basis(0.0)
         .min_h(0.0)
         .child(head)
         .child(ui::hrule(p))
-        .child(list.grow(1.0).min_h(0.0))
+        .child(ui::scroller(p, list.shrink().min_h(0.0)))
+        .child(el().h(gap))
+        .children(folded);
+    ui::measured(table, |s| &mut s.diff.table_h)
+}
+
+/// The unchanged tasks' heading, which is also the row that lists or folds them.
+fn unchanged_head(p: Paint, head: El, open: bool, here: bool) -> El {
+    let base = row()
+        .key("unchanged")
+        .role("button")
+        .label("Unchanged tasks")
+        .expanded(open)
+        .w_full()
+        .items_center();
+    let base = if here {
+        ornament::selected(base, p, 0.0)
+    } else {
+        interact::hover_row(base, p, 0.0)
+    };
+    base.press(p.k.c.pressed)
+        .on_press(toggle_unchanged)
+        .child(head.w(0.0).grow(1.0))
+        .child(row().h(32.0).pt(6.0).pr(PAD).center_y().child(ui::word(
+            p,
+            if open { "fold" } else { "show" },
+            p.muted(),
+        )))
 }
 
 fn group_head(p: Paint, name: &str, what: &str, n: usize) -> El {
@@ -831,7 +977,7 @@ fn group_head(p: Paint, name: &str, what: &str, n: usize) -> El {
                 .nowrap(),
         );
     if !what.is_empty() {
-        r = r.child(ui::word(p, what, p.faint()));
+        r = r.child(ui::word(p, what, p.muted()));
     }
     r.child(row().grow(1.0).min_w(0.0).child(ui::hrule(p)))
 }
@@ -923,19 +1069,20 @@ fn flip_row(s: &App, p: Paint, a: &Run, b: &Run, t: &TaskDiff, here: bool, open:
     let delta = |copy: String, zero: bool| {
         text(copy)
             .font(ui::fig(p, 12.0))
-            .color(if zero { p.faint() } else { muted })
+            .color(if zero && !here { p.faint() } else { muted })
             .nowrap()
     };
-    let cost = t.b.mean_cost_usd - t.a.mean_cost_usd;
+    let cost = task_cost(b, &t.task_id) - task_cost(a, &t.task_id);
     let wall = t.b.mean_wall_ms - t.a.mean_wall_ms;
-    base.role("row")
+    base.press(p.k.c.pressed)
+        .role("row")
         .label(format!(
             "{}: A {}/{}, B {}/{}",
             t.task_id, t.a.passes, t.a.trials, t.b.passes, t.b.trials
         ))
         .a11y_selected(here)
         .expanded(open)
-        .on_press(move |s: &mut App| toggle(s, &id))
+        .on_press(move |s: &mut App, tx: &mut Tx| toggle(s, &id, tx))
         .child(
             row().w(COL_TASK).child(
                 text(t.task_id.clone())
@@ -951,7 +1098,7 @@ fn flip_row(s: &App, p: Paint, a: &Run, b: &Run, t: &TaskDiff, here: bool, open:
         .child(evidence(
             s,
             text(gate).font(ui::fig(p, 11.5)).color(muted).truncate(),
-            suite(s, p, &t.task_id),
+            suite(s, &t.task_id).font(ui::fig(p, 11.5)).color(muted),
         ))
         .child(slope(p, t))
         .child(figure_cell(COL_PASS, passes(p, &t.a, muted)))
@@ -981,11 +1128,8 @@ fn evidence(s: &App, gate: El, suite: El) -> El {
     cell.child(row().w(COL_SUITE).child(suite))
 }
 
-fn suite(s: &App, p: Paint, task: &str) -> El {
-    text(s.data.suite_of(task).to_owned())
-        .font(ui::fig(p, 11.5))
-        .color(p.faint())
-        .truncate()
+fn suite(s: &App, task: &str) -> El {
+    text(s.data.suite_of(task).to_owned()).truncate()
 }
 
 /// A task only one run scored: listed, but no part of any figure above.
@@ -1024,7 +1168,7 @@ fn lone_row(s: &App, p: Paint, run: &Run, task: &str, candidate: bool) -> El {
                 .font(ui::fig(p, 11.5))
                 .color(p.muted())
                 .truncate(),
-            suite(s, p, task),
+            suite(s, task).font(ui::fig(p, 11.5)).color(p.muted()),
         ))
         .child(row().w(COL_SLOPE))
         .child(figure_cell(COL_PASS, left))
@@ -1035,33 +1179,35 @@ fn lone_row(s: &App, p: Paint, run: &Run, task: &str, candidate: bool) -> El {
 
 // ---- inline inspection -------------------------------------------------------------------
 
-/// One gate as both sides saw it. The sides list gates alike so each reads across to its twin.
-struct GatePair {
-    name: String,
-    /// Either side has a failure message, so both leave its line.
-    message: bool,
+/// The gates of two attempts at one task. Both sides list them alike, so a failure reads across
+/// to its twin.
+struct Gates {
+    /// Failed on either side: a row each.
+    failed: Vec<String>,
+    /// Failed on neither, so one line holds them all.
+    held: Vec<String>,
 }
 
 fn message(g: &GateResult) -> Option<&str> {
     g.message.as_deref().filter(|m| !g.passed && !m.is_empty())
 }
 
-/// Every gate either attempt reported: those that failed anywhere first, then by name.
-fn paired_gates(a: Option<&Trial>, b: Option<&Trial>) -> Vec<GatePair> {
-    let mut all: BTreeMap<&str, (bool, bool)> = BTreeMap::new();
+/// Every gate either attempt reported, by name.
+fn paired_gates(a: Option<&Trial>, b: Option<&Trial>) -> Gates {
+    let mut all: BTreeMap<&str, bool> = BTreeMap::new();
     for (name, g) in a.into_iter().chain(b).flat_map(Trial::gates) {
-        let seen = all.entry(name).or_default();
-        seen.0 |= !g.passed;
-        seen.1 |= message(g).is_some();
+        *all.entry(name).or_default() |= !g.passed;
     }
-    let mut all: Vec<_> = all.into_iter().collect();
-    all.sort_by_key(|(_, (failed, _))| !failed);
-    all.into_iter()
-        .map(|(name, (_, message))| GatePair {
-            name: name.to_owned(),
-            message,
-        })
-        .collect()
+    let of = |failed: bool| {
+        all.iter()
+            .filter(|(_, f)| **f == failed)
+            .map(|(name, _)| (*name).to_owned())
+            .collect()
+    };
+    Gates {
+        failed: of(true),
+        held: of(false),
+    }
 }
 
 fn attempt<'a>(run: &'a Run, task: &str) -> Option<&'a Trial> {
@@ -1070,22 +1216,30 @@ fn attempt<'a>(run: &'a Run, task: &str) -> Option<&'a Trial> {
 
 fn inspection(s: &App, p: Paint, a: &Run, b: &Run, task: &str) -> El {
     let gates = paired_gates(attempt(a, task), attempt(b, task));
-    let (left, right) = (
-        side(s, p, a, task, &gates, false),
-        side(s, p, b, task, &gates, true),
-    );
+    let left = side(s, p, a, task, &gates, false);
+    let right = side(s, p, b, task, &gates, true);
+    let rule = || ui::vrule(p);
     let panel = if s.pane_w() < SIDE_BY_SIDE_AT {
         col()
             .gap(12.0)
-            .child(left.w_full())
+            .child(left.0.w_full())
+            .child(left.1.w_full())
             .child(ui::hrule(p))
-            .child(right.w_full())
+            .child(right.0.w_full())
+            .child(right.1.w_full())
     } else {
-        row()
-            .items_stretch()
-            .child(left.grow(1.0).w(0.0).pr(16.0))
-            .child(ui::vrule(p))
-            .child(right.grow(1.0).w(0.0).pl(16.0))
+        // Two bands, so both patches start on one line whichever side had more to say above.
+        let band = |l: El, r: El| {
+            row()
+                .w_full()
+                .items_stretch()
+                .child(l.grow(1.0).w(0.0).pr(16.0))
+                .child(rule())
+                .child(r.grow(1.0).w(0.0).pl(16.0))
+        };
+        col()
+            .child(band(left.0, right.0))
+            .child(band(left.1.pt(8.0), right.1.pt(8.0)))
     };
     panel
         .key(format!("panel-{task}"))
@@ -1108,19 +1262,17 @@ fn verdict_word(t: &Trial) -> &'static str {
     }
 }
 
-fn side(s: &App, p: Paint, run: &Run, task: &str, pairs: &[GatePair], candidate: bool) -> El {
+/// One side of the comparison: how its attempt went, and what it changed.
+fn side(s: &App, p: Paint, run: &Run, task: &str, pairs: &Gates, candidate: bool) -> (El, El) {
     let name = if candidate { "B" } else { "A" };
-    let body = col().key(format!("side-{name}")).min_w(0.0).gap(8.0);
+    let body = col().key(format!("side-{name}")).min_w(0.0).gap(4.0);
     let Some(t) = attempt(run, task) else {
-        return body.child(ui::word(
-            p,
-            &format!("{} has no attempt here", run.id),
-            p.faint(),
-        ));
+        let none = ui::word(p, &format!("{} has no attempt here", run.id), p.muted());
+        return (body.child(none), col());
     };
     let v = verdict(p);
     let ink = if t.live() {
-        v.live
+        if s.offline() { p.muted() } else { v.live }
     } else {
         ui::verdict_ink(p, v, t.scored().then(|| t.passed()))
     };
@@ -1160,21 +1312,20 @@ fn side(s: &App, p: Paint, run: &Run, task: &str, pairs: &[GatePair], candidate:
         .child(
             text(facts)
                 .font(ui::fig(p, 11.5))
-                .color(p.faint())
+                .color(p.muted())
                 .truncate()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
         )
         .child(
-            row()
+            ui::tactile(row(), p)
                 .key("open-trace")
                 .role("button")
                 .label(format!("Open the trace of {name}"))
                 .h(22.0)
                 .gap(6.0)
                 .center_y()
-                .hover(p.k.c.hover)
                 .on_press(move |s: &mut App, tx: &mut Tx| open_side(s, &id, candidate, tx))
                 .child(ui::word(p, "trace", p.muted()))
                 .child(ui::keys(
@@ -1194,19 +1345,39 @@ fn side(s: &App, p: Paint, run: &Run, task: &str, pairs: &[GatePair], candidate:
         list = list.child(ui::word(p, why, p.muted()).truncate());
     }
     if !gates.is_empty() {
-        for pair in pairs {
-            let g = gates.iter().find(|(n, _)| *n == pair.name).map(|(_, g)| *g);
-            list = list.child(gate_row(p, pair, g));
+        let find = |name: &String| gates.iter().find(|(n, _)| n == name).map(|(_, g)| *g);
+        for gate in &pairs.failed {
+            list = list.child(gate_row(p, gate, find(gate)));
+        }
+        let held: Vec<String> = pairs
+            .held
+            .iter()
+            .filter_map(|n| Some((n, ui::gate_reading(find(n)?))))
+            .map(|(n, reading)| format!("{n} {reading}").trim_end().to_owned())
+            .collect();
+        if !held.is_empty() {
+            list = list.child(
+                row()
+                    .key("held")
+                    .w_full()
+                    .py(2.0)
+                    .gap(10.0)
+                    .child(row().w(32.0).child(ui::word(p, "pass", p.muted())))
+                    .child(
+                        ui::dotted(p, &held, p.muted())
+                            .grow(1.0)
+                            .shrink()
+                            .flex_basis(0.0),
+                    ),
+            );
         }
     }
     let (plus, minus) = ui::diff_stat(&t.diff);
+    let changes = col().key(format!("changes-{name}")).min_w(0.0).gap(6.0);
     let changes = if t.diff.is_empty() {
-        ui::word(p, "workspace unchanged", p.faint())
+        changes.child(ui::word(p, "workspace unchanged", p.muted()))
     } else {
-        col()
-            .key("changes")
-            .w_full()
-            .gap(6.0)
+        changes
             .child(
                 row()
                     .gap(8.0)
@@ -1217,25 +1388,10 @@ fn side(s: &App, p: Paint, run: &Run, task: &str, pairs: &[GatePair], candidate:
             )
             .child(ui::diff(p, "patch", &t.diff, Some(DIFF_LINES)))
     };
-    body.child(head).child(list).child(changes)
+    (body.child(head).child(list), changes)
 }
 
-/// A measured gate as `44 ms, bar 250 ms`.
-fn gate_figure(g: &GateResult) -> String {
-    let unit = g
-        .unit
-        .as_deref()
-        .map(|u| format!(" {u}"))
-        .unwrap_or_default();
-    match (g.value, g.threshold) {
-        (Some(v), Some(t)) => format!("{v}{unit}, bar {t}{unit}"),
-        (Some(v), None) => format!("{v}{unit}"),
-        (None, Some(t)) => format!("bar {t}{unit}"),
-        (None, None) => String::new(),
-    }
-}
-
-fn gate_row(p: Paint, pair: &GatePair, g: Option<&GateResult>) -> El {
+fn gate_row(p: Paint, name: &str, g: Option<&GateResult>) -> El {
     let v = verdict(p);
     let failed = g.is_some_and(|g| !g.passed);
     // A pass is the expected state and stays quiet; the failure is what the eye is here for.
@@ -1251,7 +1407,7 @@ fn gate_row(p: Paint, pair: &GatePair, g: Option<&GateResult>) -> El {
         .center_y()
         .child(row().w(32.0).child(ui::word(p, word, ink)))
         .child(
-            text(pair.name.clone())
+            text(name.to_owned())
                 .font(ui::fig(p, 12.0))
                 .color(if failed { p.text() } else { p.muted() })
                 .truncate()
@@ -1261,16 +1417,13 @@ fn gate_row(p: Paint, pair: &GatePair, g: Option<&GateResult>) -> El {
         )
         .child(ui::word(
             p,
-            &g.map(gate_figure).unwrap_or_default(),
+            &g.map(ui::gate_reading).unwrap_or_default(),
             p.muted(),
         ));
-    let mut c = col()
-        .key(format!("gate-{}", pair.name))
-        .w_full()
-        .child(line);
-    if pair.message {
+    let mut c = col().key(format!("gate-{name}")).w_full().child(line);
+    if let Some(why) = g.and_then(message) {
         c = c.child(
-            text(g.and_then(message).unwrap_or(" ").to_owned())
+            text(why.to_owned())
                 .font(ui::fig(p, 11.5))
                 .color(v.fail)
                 .wrap()
@@ -1298,7 +1451,7 @@ mod tests {
         assert_eq!((lab.diff.regressions, lab.diff.improvements), (2, 1));
         assert_eq!(s.diff.cursor(&lab), lab.first_regression());
         assert_eq!(s.diff.opened(&lab), lab.first_regression());
-        assert_eq!(lab.rows().count(), 17);
+        assert_eq!(lab.groups.iter().map(Vec::len).sum::<usize>(), 17);
     }
 
     #[test]
@@ -1306,7 +1459,7 @@ mod tests {
         let mut s = App::demo();
         let mut tx = Tx::default();
         let lab = lab(&s).unwrap();
-        let rows: Vec<String> = lab.rows().map(|t| t.task_id.clone()).collect();
+        let rows: Vec<String> = s.diff.stops(&lab).into_iter().map(str::to_owned).collect();
         assert!(on_key(&mut s, Press::Up, &mut tx));
         assert_eq!(s.diff.cursor(&lab), Some(rows[0].as_str()));
         assert!(on_key(&mut s, Press::Down, &mut tx));
@@ -1378,5 +1531,40 @@ mod tests {
         assert_eq!(note, "The overall change is within noise.");
         assert_eq!(signed(-0.0196, 2), "\u{2212}0.02");
         assert_eq!(signed(-0.001, 2), "0.00");
+        assert_eq!(signed_usd(0.11), "+$0.110");
+        assert_eq!(signed_usd(-0.0521), "\u{2212}$0.052");
+        assert_eq!(signed_usd(0.0001), "$0.000");
+    }
+
+    #[test]
+    fn a_task_costs_here_what_it_costs_in_runs() {
+        let s = App::demo();
+        let (a, b) = pair(&s).unwrap();
+        let (cost_a, cost_b) = costs(a, b, &lab(&s).unwrap().diff);
+        assert!((cost_a - a.stats().cost_per_task).abs() < 1e-9);
+        assert!((cost_b - b.stats().cost_per_task).abs() < 1e-9);
+    }
+
+    #[test]
+    fn the_unchanged_tasks_fold_into_one_row_that_enter_opens() {
+        let mut s = App::demo();
+        let mut tx = Tx::default();
+        let lab = lab(&s).unwrap();
+        let folded = s.diff.stops(&lab).len();
+        assert_eq!(s.diff.stops(&lab).last(), Some(&UNCHANGED));
+        on_key(&mut s, Press::End, &mut tx);
+        assert_eq!(s.diff.cursor(&lab), Some(UNCHANGED));
+        on_key(&mut s, Press::Enter, &mut tx);
+        assert_eq!(s.diff.stops(&lab).len(), folded + lab.groups[2].len());
+        on_key(&mut s, Press::Down, &mut tx);
+        assert_eq!(s.diff.cursor(&lab), lab.group(2).next());
+        on_key(&mut s, Press::Up, &mut tx);
+        on_key(&mut s, Press::Enter, &mut tx);
+        assert_eq!(s.diff.stops(&lab).len(), folded);
+        // A run against itself flips nothing, so its tasks are all there is to list.
+        let b = s.diff.b;
+        s.diff.set(b, b);
+        let same = super::lab(&s).unwrap();
+        assert!(s.diff.unchanged_open(&same));
     }
 }

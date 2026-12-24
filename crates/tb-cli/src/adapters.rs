@@ -177,7 +177,7 @@ fn inspect_mods(sources: &[String], harness: &str, opts: &ModResolveOptions) -> 
         .collect();
     // Config contents, override values and env values can all hold credentials
     // that were pasted in by hand, so only their names leave this function.
-    Ok(json!({
+    let mut report = json!({
         "harness": harness,
         "mod_digest": bundle.mod_digest,
         "config_root": opts.config_root,
@@ -191,7 +191,15 @@ fn inspect_mods(sources: &[String], harness: &str, opts: &ModResolveOptions) -> 
         "env": bundle.env.keys().collect::<Vec<_>>(),
         "secret_env": bundle.secrets.env.keys().collect::<Vec<_>>(),
         "secret_files": bundle.secrets.files().len(),
-    }))
+    });
+    let secrets = bundle
+        .secrets
+        .env
+        .values()
+        .chain(bundle.secrets.files().values());
+    crate::offline::Rewriter::redacting(secrets.map(|secret| secret.expose())).json(&mut report);
+    crate::credentials().json(&mut report);
+    Ok(report)
 }
 
 fn source_json(source: &ModSource) -> Value {
@@ -287,7 +295,7 @@ fn redact_url(text: &str) -> String {
     let Some((scheme, rest)) = text.split_once("://") else {
         return text.to_owned();
     };
-    let rest = rest.split_once('?').map_or(rest, |(head, _)| head);
+    let rest = rest.split_once(['?', '#']).map_or(rest, |(head, _)| head);
     let (authority, path) = match rest.find('/') {
         Some(slash) => rest.split_at(slash),
         None => (rest, ""),

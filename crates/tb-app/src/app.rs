@@ -6,22 +6,31 @@ use std::time::Duration;
 
 use rune::{Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el, icon, row, text};
 use rune_ui::{
-    AppShell, Button, ButtonSize, ChordBar, ChordHint, ChordState, CommandPalette, ConfirmState,
-    Density, EmptyState, KeyHintBar, NavItem, Paint, PaletteState, SidebarState, Toast, ToastHost,
-    ToastOverlay, icons, nav_group,
+    AppShell, Button, ButtonSize, ChordBar, ChordHint, ChordState, ConfirmState, Density,
+    EmptyState, NavItem, Paint, PaletteState, SidebarState, Toast, ToastHost, ToastOverlay, icons,
+    interact, nav_group, ornament,
 };
 use tb_core::{RunStatus, TrialStatus};
 
 use crate::client::{self, Bridge, Req};
 use crate::data::Dataset;
 use crate::theme::{self, BenchTheme, verdict};
-use crate::views::{self, diff, engines, pareto, runs, tasks, trajectory};
+use crate::views::{self, Hint, diff, engines, pareto, runs, tasks, trajectory};
 use crate::{commands, demo, overlays, ui};
 
 pub const WINDOW: (f32, f32) = (1440.0, 900.0);
 pub const MIN: (f32, f32) = (720.0, 480.0);
 pub const DEFAULT_DAEMON: &str = "http://127.0.0.1:4740";
 const SIDEBAR_W: f32 = 212.0;
+/// Under this window width the sidebar draws in to a rail of icons.
+const RAIL_AT: f32 = 1100.0;
+const RAIL_W: f32 = 52.0;
+/// The air rune-ui's desktop shell keeps over a full-bleed pane.
+const SHELL_TOP: f32 = 8.0;
+const BANNER_H: f32 = 34.0;
+const HINTS_H: f32 = 34.0;
+const START_TBD: &str = "systemctl --user start tbd";
+const FIRST_RUN: &str = "tb run @systems-hard --oracle";
 /// How often a running demo trial takes another step.
 const DEMO_STEP_SECS: f64 = 1.4;
 /// A connection attempt shows nothing for this long, so a fast daemon never flashes a ghost.
@@ -139,6 +148,18 @@ pub enum Conn {
         error: String,
         retry_secs: f64,
     },
+}
+
+/// Where the workspaces are listed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavForm {
+    /// A strip along the top, under 800 points.
+    Top,
+    /// Icons alone, down the side.
+    Rail,
+    Sidebar,
+    /// Put away with Ctrl+B.
+    Hidden,
 }
 
 /// A key with no command modifier held, with the vi keys folded onto the arrows.
@@ -371,20 +392,78 @@ impl App {
         }
     }
 
-    /// Width in points of the pane a workspace draws in: the window less the sidebar.
-    pub fn pane_w(&self) -> f32 {
+    pub fn nav_form(&self) -> NavForm {
         let (w, _) = self.win.get();
-        let compact = w < rune_ui::ShellLayout::COMPACT_NAV_WIDTH;
-        if self.sidebar.open && !compact {
-            (w - self.sidebar.width).max(0.0)
+        if w < rune_ui::ShellLayout::COMPACT_NAV_WIDTH {
+            NavForm::Top
+        } else if !self.sidebar.open {
+            NavForm::Hidden
+        } else if w < RAIL_AT {
+            NavForm::Rail
         } else {
-            w
+            NavForm::Sidebar
         }
     }
 
-    /// Height in points of that pane: the window less the hint bar.
+    /// Width in points of the pane a workspace draws in: the window less the navigation.
+    pub fn pane_w(&self) -> f32 {
+        let (w, _) = self.win.get();
+        let nav = match self.nav_form() {
+            NavForm::Top | NavForm::Hidden => 0.0,
+            NavForm::Rail => RAIL_W,
+            NavForm::Sidebar => self.sidebar.width,
+        };
+        (w - nav).max(0.0)
+    }
+
+    /// Height in points of that pane: the window less the hint bar, the shell's own air or top
+    /// bar, and the offline banner.
     pub fn pane_h(&self) -> f32 {
-        (self.win.get().1 - 34.0).max(0.0)
+        let top = match self.nav_form() {
+            NavForm::Top => 2.0 * SHELL_TOP + self.density.metrics().row_h_compact + 1.0,
+            _ => SHELL_TOP,
+        };
+        let banner = if self.offline() { BANNER_H + 1.0 } else { 0.0 };
+        (self.win.get().1 - HINTS_H - top - banner).max(0.0)
+    }
+
+    /// The daemon went away: what is on screen is its last snapshot, and nothing can be changed.
+    pub fn offline(&self) -> bool {
+        matches!(self.conn, Conn::Offline { .. })
+    }
+
+    pub fn say_offline(&mut self, tx: &mut Tx) {
+        self.toast(
+            Toast::new("tbd is offline").description("Start it with systemctl --user start tbd"),
+            tx,
+        );
+    }
+
+    /// Puts `what` on the clipboard and says so.
+    pub fn copy(&mut self, what: String, tx: &mut Tx) {
+        tx.copy(what.clone());
+        self.toast(Toast::new("Copied").description(what), tx);
+    }
+
+    /// Whether the workspace is standing empty for want of a run.
+    pub fn vacant(&self) -> bool {
+        self.data.runs.is_empty()
+            && matches!(
+                self.view,
+                View::Runs | View::Trajectory | View::Pareto | View::Diff
+            )
+    }
+
+    /// The command an empty workspace suggests.
+    pub fn suggested(&self) -> Option<&'static str> {
+        if !self.vacant() {
+            return None;
+        }
+        match self.conn {
+            Conn::Connecting { .. } => None,
+            Conn::Offline { .. } => Some(START_TBD),
+            Conn::Demo | Conn::Online { .. } => Some(FIRST_RUN),
+        }
     }
 
     pub fn is_demo(&self) -> bool {
@@ -415,6 +494,14 @@ impl App {
     pub fn set_dark(&mut self, dark: bool, tx: &mut Tx) {
         self.dark = dark;
         tx.color_motion(rune::Spring::new(0.18, 0.0));
+    }
+
+    /// Selects a run. A cancel waiting for its second press was about the run before it.
+    pub fn select_run(&mut self, run: usize) {
+        if self.runs.run != run {
+            self.runs.run = run;
+            self.cancel.disarm();
+        }
     }
 
     pub fn step_theme(&mut self, by: isize) {
@@ -462,6 +549,10 @@ impl App {
     }
 
     pub fn open_new_run(&mut self, tx: &mut Tx) {
+        if self.offline() {
+            self.say_offline(tx);
+            return;
+        }
         self.palette.close();
         self.new_run.error = None;
         self.dialog = Some(Dialog::NewRun);
@@ -472,6 +563,10 @@ impl App {
     pub fn launch(&mut self, tx: &mut Tx) {
         if self.new_run.tasks.text.trim().is_empty() {
             self.new_run.error = Some("Name a suite, a tag or a task path.");
+            return;
+        }
+        if self.offline() {
+            self.say_offline(tx);
             return;
         }
         let cmd = self.new_run.command();
@@ -515,6 +610,11 @@ impl App {
             self.toast(Toast::new(line), tx);
             return;
         }
+        if self.offline() {
+            self.cancel.disarm();
+            self.say_offline(tx);
+            return;
+        }
         let now = tx.clock();
         if self.cancel.press(now, tx) {
             self.cancel_selected(tx);
@@ -551,6 +651,7 @@ impl App {
             client::apply(self, msg, tx);
             changed = true;
         }
+        changed |= trajectory::find::tick(self, now, tx);
         if !self.fixture {
             changed |= self.keep_current(tx);
         }
@@ -582,6 +683,12 @@ impl App {
             changed = true;
         }
         tx.wake_after(Duration::from_secs(30));
+        if self.view == View::Engines {
+            if self.engines.ask(self.now) {
+                self.send(Req::LoadEngines);
+            }
+            tx.wake_at(self.engines.due());
+        }
         let wanted = [Some(self.runs.run), Some(self.diff.a), Some(self.diff.b)];
         for i in wanted.into_iter().flatten() {
             if let Some(run) = self.data.runs.get(i)
@@ -703,10 +810,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
             }
         }
         Press::Char('g') => s.chord.arm(),
-        Press::Char('t') => {
-            let next = !s.dark;
-            s.set_dark(next, tx);
-        }
+        Press::Char('t') => toggle_dark(s, tx),
         Press::Char('[') => s.step_theme(-1),
         Press::Char(']') => s.step_theme(1),
         Press::Char('?') => s.dialog = Some(Dialog::Shortcuts),
@@ -714,6 +818,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Press::Char('r') => s.refresh(tx),
         Press::Char('n' | 'R') => s.open_new_run(tx),
         Press::Char('x') => s.press_cancel(tx),
+        Press::Char('c') if s.suggested().is_some() => copy_suggested(s, tx),
         other => {
             if views::on_key(s, other, tx) {
                 return true;
@@ -738,6 +843,12 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
+fn copy_suggested(s: &mut App, tx: &mut Tx) {
+    if let Some(cmd) = s.suggested() {
+        s.copy(cmd.to_owned(), tx);
+    }
+}
+
 pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     cx.keyboard_focus_only();
     cx.press_on_return();
@@ -759,17 +870,33 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
         )
         .child(hints(s, p));
 
-    let shell = s.theme.shell();
-    let window = AppShell::new(format!("{} \u{2013} tetrabench", s.view.title()), body)
+    let railed = s.nav_form() == NavForm::Rail;
+    if railed {
+        body = row()
+            .key("railed")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .items_stretch()
+            .child(rail(s, p))
+            .child(ui::vrule(p).h(s.win.get().1).mt(-SHELL_TOP))
+            .child(body.grow(1.0).shrink().w(0.0));
+    }
+    let mut shell = AppShell::new(format!("{} \u{2013} tetrabench", s.view.title()), body)
         .fill_body(true)
-        .style(shell)
+        .style(s.theme.shell())
         .sidebar_toggle(false)
         .sidebar_top(12.0)
-        .header_idiomatic()
-        .head(brand(s, p))
-        .nav(nav(s, p))
-        .foot(foot(s, p))
-        .sidebar(&s.sidebar, |s: &mut App| &mut s.sidebar)
+        .header_idiomatic();
+    let mut sidebar = s.sidebar;
+    if railed {
+        // The rail stands in for the sidebar, which is left out whole.
+        sidebar.open = false;
+    } else {
+        shell = shell.head(brand(s, p)).nav(nav(s, p)).foot(foot(s, p));
+    }
+    let window = shell
+        .sidebar(&sidebar, |s: &mut App| &mut s.sidebar)
         .build(p);
 
     if s.chord.active {
@@ -784,14 +911,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
     }
     overlays::mount(s, p, &mut layer);
     if s.palette.is_open() {
-        CommandPalette::new(
-            &s.palette,
-            commands::items(s),
-            |s: &mut App| &mut s.palette,
-            commands::run,
-        )
-        .placeholder("Go to a workspace, open a run, or run a command")
-        .mount(p, &mut layer);
+        commands::mount(s, p, &mut layer);
     }
     ToastOverlay::new(&s.toasts, |s: &mut App| &mut s.toasts).mount(p, cx, &mut layer);
     rune_kit::root(window, layer)
@@ -799,11 +919,7 @@ pub fn view(s: &App, cx: &mut Cx<App>) -> El {
 
 /// The open workspace, or what stands in for it while there is nothing to show.
 fn workspace(s: &App, p: Paint) -> El {
-    let needs_runs = matches!(
-        s.view,
-        View::Runs | View::Trajectory | View::Pareto | View::Diff
-    );
-    if needs_runs && s.data.runs.is_empty() {
+    if s.vacant() {
         return vacant(s, p);
     }
     match s.view {
@@ -829,7 +945,7 @@ fn vacant(s: &App, p: Paint) -> El {
                 .child(
                     text(format!("connecting to tbd at {}", strip_scheme(&s.daemon)))
                         .font(ui::fig(p, 12.0))
-                        .color(p.faint())
+                        .color(p.muted())
                         .nowrap(),
                 )
         } else {
@@ -844,7 +960,7 @@ fn vacant(s: &App, p: Paint) -> El {
                     col()
                         .gap(12.0)
                         .center_y()
-                        .child(ui::code(p, "start-cmd", "systemctl --user start tbd", None, p.text()).w(300.0))
+                        .child(suggestion(p, START_TBD))
                         .child(demo_button(p)),
                 )
                 .build(p),
@@ -858,27 +974,56 @@ fn vacant(s: &App, p: Paint) -> El {
                     col()
                         .gap(12.0)
                         .center_y()
-                        .child(
-                            ui::code(p, "oracle-cmd", "tb run @systems-hard --oracle", None, p.text())
-                                .w(300.0),
-                        )
+                        .child(suggestion(p, FIRST_RUN))
                         .child(
                             row()
                                 .gap(8.0)
-                                .child(
+                                .child(ui::primary(
+                                    p,
                                     Button::new("New run")
                                         .key("empty-new-run")
-                                        .tone(rune_ui::ButtonTone::Primary)
                                         .size(ButtonSize::Small)
-                                        .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_new_run(tx))
-                                        .build(p),
-                                )
+                                        .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_new_run(tx)),
+                                ))
                                 .child(demo_button(p)),
                         ),
                 )
                 .build(p),
         ),
     }
+}
+
+/// A command worth running, and the button that copies it.
+fn suggestion(p: Paint, cmd: &'static str) -> El {
+    ui::well(
+        p,
+        row()
+            .key("suggestion")
+            .w(340.0)
+            .h(38.0)
+            .pl(12.0)
+            .pr(5.0)
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(cmd)
+                    .font(ui::fig(p, 12.0))
+                    .color(p.text())
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .selectable(true),
+            )
+            .child(ui::keys(p, "copy-cap", &["C"]))
+            .child(
+                Button::new("Copy")
+                    .key("copy-suggestion")
+                    .size(ButtonSize::Small)
+                    .on_press_tx(copy_suggested)
+                    .build(p),
+            ),
+    )
 }
 
 fn demo_button(p: Paint) -> El {
@@ -919,7 +1064,7 @@ fn banner(s: &App, p: Paint) -> Option<El> {
             .key("offline-banner")
             .role("status")
             .w_full()
-            .h(34.0)
+            .h(BANNER_H)
             .px(ui::PAD)
             .gap(10.0)
             .center_y()
@@ -952,23 +1097,31 @@ fn banner(s: &App, p: Paint) -> Option<El> {
     )
 }
 
-/// The wordmark, and under it the one fact that is always true: what this window is reading.
-fn brand(s: &App, p: Paint) -> El {
-    let v = verdict(p);
-    let (ink, line, live) = match &s.conn {
-        Conn::Demo => (v.live, "demo fixture".to_owned(), false),
-        Conn::Connecting { .. } => (p.faint(), "connecting".to_owned(), true),
-        Conn::Online { version } => (v.pass, format!("tbd {version}"), false),
-        Conn::Offline { .. } => (v.warn, "tbd offline".to_owned(), false),
-    };
-    let mark = el()
-        .key("mark")
+fn mark(p: Paint) -> El {
+    let teal = p.accent();
+    el().key("mark")
         .size(20.0, 20.0)
-        .border(1.5, v.live)
+        .border(1.5, teal)
         .radius(p.round(3.0))
         .center()
-        .child(el().size(8.0, 8.0).fill(v.live).a11y_hidden())
-        .a11y_hidden();
+        .child(el().size(8.0, 8.0).fill(teal).a11y_hidden())
+        .a11y_hidden()
+}
+
+/// What the window is reading, as a dot and a word. Teal is a daemon that is answering.
+fn conn_mark(s: &App, p: Paint) -> (El, String) {
+    let v = verdict(p);
+    match &s.conn {
+        Conn::Demo => (ui::dot(p.muted(), 5.0), "demo fixture".to_owned()),
+        Conn::Connecting { .. } => (ui::live_dot(p.muted(), 5.0), "connecting".to_owned()),
+        Conn::Online { version } => (ui::dot(v.live, 5.0), format!("tbd {version}")),
+        Conn::Offline { .. } => (ui::dot(v.warn, 5.0), "tbd offline".to_owned()),
+    }
+}
+
+/// The wordmark, and under it the one fact that is always true: what this window is reading.
+fn brand(s: &App, p: Paint) -> El {
+    let (dot, line) = conn_mark(s, p);
     row()
         .key("brand")
         .w_full()
@@ -977,7 +1130,7 @@ fn brand(s: &App, p: Paint) -> El {
         .mb(10.0)
         .gap(10.0)
         .center_y()
-        .child(mark)
+        .child(mark(p))
         .child(
             col()
                 .grow(1.0)
@@ -989,23 +1142,132 @@ fn brand(s: &App, p: Paint) -> El {
                         .truncate(),
                 )
                 .child(
-                    row()
-                        .key("conn")
-                        .gap(6.0)
-                        .center_y()
-                        .child(if live {
-                            ui::live_dot(ink, 5.0)
-                        } else {
-                            ui::dot(ink, 5.0)
-                        })
-                        .child(
-                            text(line)
-                                .font(ui::fig(p, 10.5))
-                                .color(p.faint())
-                                .truncate(),
-                        ),
+                    row().key("conn").gap(6.0).center_y().child(dot).child(
+                        text(line)
+                            .font(ui::fig(p, 10.5))
+                            .color(p.muted())
+                            .truncate(),
+                    ),
                 ),
         )
+}
+
+/// The sidebar drawn in to its icons: the same keys, the same presses, names on hover.
+fn rail(s: &App, p: Paint) -> El {
+    let item = |key: String, glyph: &'static rune::Icon, name: String, on: bool| {
+        let base = row().key(key).size(36.0, 32.0).center();
+        let base = if on {
+            ornament::selected(base, p, 0.0)
+        } else {
+            interact::hover_row(base, p, 0.0).press(p.k.c.pressed)
+        };
+        base.role("button").label(name.clone()).help(name).child(
+            icon(glyph, 16.0)
+                .color(if on { p.text() } else { p.muted() })
+                .a11y_hidden(),
+        )
+    };
+    let (dot, line) = conn_mark(s, p);
+    let mut list = col()
+        .key("rail-nav")
+        .role("navigation")
+        // Up into the air the shell keeps over a pane, as the sidebar it stands in for would be.
+        .mt(-SHELL_TOP)
+        .h(s.win.get().1)
+        .w(RAIL_W)
+        .pt(18.0)
+        .pb(16.0)
+        .gap(4.0)
+        .items_center()
+        .fill(p.spec.bg_sidebar)
+        .child(
+            col()
+                .key("brand")
+                .label(format!("tetrabench, {line}"))
+                .help(line)
+                .h(46.0)
+                .gap(7.0)
+                .items_center()
+                .child(mark(p))
+                .child(dot),
+        );
+    for v in View::ALL {
+        list = list.child(
+            item(
+                format!("nav-{}", v.key()),
+                v.icon(),
+                format!("{}  {}", v.title(), v.digit()),
+                s.view == v,
+            )
+            .on_press(move |s: &mut App| s.go(v)),
+        );
+    }
+    for (i, r) in s.data.runs.iter().enumerate().filter(|(_, r)| r.live()) {
+        let st = r.stats();
+        let said = format!("{}  {}/{}", r.name, st.scored, st.trials);
+        list = list.child(
+            ui::tactile(row(), p)
+                .key(format!("live-{}", r.id))
+                .role("button")
+                .label(format!("Open {}", r.name))
+                .help(said)
+                .size(36.0, 24.0)
+                .center()
+                .on_press(move |s: &mut App| {
+                    s.select_run(i);
+                    s.go(View::Runs);
+                })
+                .child(ui::run_dot(p, s.offline(), 6.0)),
+        );
+    }
+    list.child(el().grow(1.0))
+        .child(
+            item(
+                "nav-commands".to_owned(),
+                &icons::SEARCH,
+                "Commands  Ctrl K".to_owned(),
+                false,
+            )
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                s.palette.open();
+                tx.instant();
+            }),
+        )
+        .child(
+            item(
+                "nav-keys".to_owned(),
+                &icons::KEYBOARD,
+                "Keys  ?".to_owned(),
+                false,
+            )
+            .on_press(|s: &mut App| s.dialog = Some(Dialog::Shortcuts)),
+        )
+        .child(
+            item(
+                "theme-toggle".to_owned(),
+                theme_icon(s),
+                format!("{}  T", theme_action(s)),
+                false,
+            )
+            .on_press(toggle_dark),
+        )
+}
+
+fn theme_icon(s: &App) -> &'static rune::Icon {
+    if s.dark { &icons::MOON } else { &icons::SUN }
+}
+
+fn theme_action(s: &App) -> &'static str {
+    if s.dark {
+        "Switch to light"
+    } else {
+        "Switch to dark"
+    }
+}
+
+fn toggle_dark(s: &mut App, tx: &mut Tx) {
+    let next = !s.dark;
+    s.set_dark(next, tx);
 }
 
 fn nav(s: &App, p: Paint) -> Vec<El> {
@@ -1034,12 +1296,16 @@ fn nav(s: &App, p: Paint) -> Vec<El> {
         .filter(|(_, r)| r.live())
         .collect();
     if !live.is_empty() {
-        items.push(nav_group(p, "group-live", "Running"));
-        let v = verdict(p);
+        let stale = s.offline();
+        items.push(nav_group(
+            p,
+            "group-live",
+            if stale { "Was running" } else { "Running" },
+        ));
         for (i, r) in live {
             let st = r.stats();
             items.push(
-                row()
+                ui::tactile(row(), p)
                     .key(format!("live-{}", r.id))
                     .role("button")
                     .label(format!("Open {}", r.name))
@@ -1048,12 +1314,11 @@ fn nav(s: &App, p: Paint) -> Vec<El> {
                     .px(p.m.sidebar_px + 4.0)
                     .gap(9.0)
                     .center_y()
-                    .hover(p.k.c.hover)
                     .on_press(move |s: &mut App| {
-                        s.runs.run = i;
+                        s.select_run(i);
                         s.go(View::Runs);
                     })
-                    .child(ui::live_dot(v.live, 6.0))
+                    .child(ui::run_dot(p, stale, 6.0))
                     .child(
                         text(r.name.clone())
                             .font(p.row_title())
@@ -1066,7 +1331,7 @@ fn nav(s: &App, p: Paint) -> Vec<El> {
                     .child(
                         text(format!("{}/{}", st.scored, st.trials))
                             .font(ui::fig(p, 11.0))
-                            .color(p.faint())
+                            .color(p.muted())
                             .nowrap(),
                     ),
             );
@@ -1100,22 +1365,22 @@ fn foot(s: &App, p: Paint) -> El {
                 .build(p),
         )
         .child(
-            row()
-                .key("theme-line")
+            interact::hover_row(row().key("theme-toggle"), p, 0.0)
+                .press(p.k.c.pressed)
+                .role("button")
+                .label(theme_action(s))
+                .help(format!("{}  T", theme_action(s)))
+                .on_press(toggle_dark)
                 .w_full()
                 .h(26.0)
                 .px(p.m.sidebar_px + 4.0)
                 .gap(8.0)
                 .center_y()
-                .child(
-                    icon(if s.dark { &icons::MOON } else { &icons::SUN }, 12.0)
-                        .color(p.faint())
-                        .a11y_hidden(),
-                )
+                .child(icon(theme_icon(s), 12.0).color(p.faint()).a11y_hidden())
                 .child(
                     text(s.theme.label())
                         .font(ui::fig(p, 10.5))
-                        .color(p.faint())
+                        .color(p.muted())
                         .truncate()
                         .grow(1.0)
                         .shrink()
@@ -1126,12 +1391,64 @@ fn foot(s: &App, p: Paint) -> El {
 
 /// The keys that matter where you are, along the bottom edge.
 fn hints(s: &App, p: Paint) -> El {
-    let mut bar = KeyHintBar::new("hints").top_rule(true);
-    for (caps, what) in views::hints(s) {
-        bar = bar.hint(caps, what);
+    let hint = |side: &str, i: usize, (caps, what): Hint, on: bool| {
+        let h = row()
+            .key(format!("{side}-{i}"))
+            .gap(5.0)
+            .center_y()
+            .child(ui::keys(p, "caps", caps))
+            .child(text(what).font(p.meta()).color(p.muted()).nowrap());
+        if on {
+            h
+        } else {
+            h.disabled(true)
+                .layer_opacity(rune_ui::button::DISABLED_ALPHA)
+        }
+    };
+    let left = hint_list(s);
+    let global: [Hint; 3] = [
+        (&["g"], "go to"),
+        (&["Ctrl", "K"], "commands"),
+        (&["?"], "keys"),
+    ];
+    row()
+        .key("hints")
+        .w_full()
+        .h(HINTS_H)
+        .px(12.0)
+        .gap(12.0)
+        .center_y()
+        .border_sides([p.hair.max(0.5), 0.0, 0.0, 0.0], p.spec.border)
+        .children(
+            left.into_iter()
+                .enumerate()
+                .map(|(i, h)| hint("l", i, h, hint_works(s, h))),
+        )
+        .child(el().grow(1.0))
+        .children(
+            global
+                .into_iter()
+                .enumerate()
+                .map(|(i, h)| hint("r", i, h, true)),
+        )
+}
+
+/// The workspace's keys, or an empty one's.
+pub fn hint_list(s: &App) -> Vec<Hint> {
+    if !s.vacant() {
+        return views::hints(s);
     }
-    bar.right_hint(&["g"], "go to")
-        .right_hint(&["Ctrl", "K"], "commands")
-        .right_hint(&["?"], "keys")
-        .build(p)
+    let mut out: Vec<Hint> = Vec::new();
+    if s.suggested().is_some() {
+        out.push((&["c"], "copy command"));
+        if !s.offline() {
+            out.push((&["n"], "new run"));
+        }
+    }
+    out
+}
+
+/// Whether a hinted key would do anything: those that change something need the daemon.
+pub fn hint_works(s: &App, (_, what): Hint) -> bool {
+    !(s.offline() && matches!(what, "new run" | "cancel" | "check" | "draft task"))
 }

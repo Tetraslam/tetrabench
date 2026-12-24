@@ -1,0 +1,93 @@
+{
+  "engines": [
+    {
+      "kind": "local-ns",
+      "available": true,
+      "error": "running without isolation: unshare: Operation not permitted (os error 1)",
+      "active": 0,
+      "pool": null
+    },
+    {
+      "kind": "docker",
+      "available": false,
+      "error": "connect /var/run/docker.sock: Permission denied (os error 13)",
+      "active": 0,
+      "pool": {
+        "engine": "docker",
+        "idle": 0,
+        "busy": 0,
+        "capacity": 16
+      }
+    },
+    {
+      "kind": "modal",
+      "available": false,
+      "error": "cannot run uv: No such file or directory (os error 2)",
+      "active": 0,
+      "pool": null
+    },
+    {
+      "kind": "ssh",
+      "available": false,
+      "error": "invalid SSH host \"\"",
+      "active": 0,
+      "pool": null
+    },
+    {
+      "kind": "plugin",
+      "available": false,
+      "error": "could not start plugin tb-engine-plugin: No such file or directory (os error 2)",
+      "active": 0,
+      "pool": null
+    },
+    {
+      "kind": "harbor",
+      "available": false,
+      "error": "engine health check timed out",
+      "active": 0,
+      "pool": null
+    }
+  ],
+  "tigris_healthy": null,
+  "pending_uploads": 0,
+  "telemetry": {
+    "events_per_sec": null,
+    "search_p99_ms": null,
+    "setup_p50_ms": {},
+    "docker": {
+      "hits": 0,
+      "misses": 0,
+      "booting": 0,
+      "images": 0,
+      "reaping": 0,
+      "hit_rate": null,
+      "hit_rates": [
+        null
+      ],
+      "oracle_trial_p50_ms": null
+    },
+    "local_ns": {
+      "base": "/home/bench/.cache/tetrabench/local-ns",
+      "filesystem": "ext2/ext3",
+      "free_bytes": 52613349376,
+      "snapshots": null,
+      "spawn_p50_ms": null,
+      "spawns_ms": [],
+      "namespaces": false,
+      "reflink": false
+    },
+    "modal": {
+      "in_flight": []
+    },
+    "storage": {
+      "configured": false,
+      "bucket": null,
+      "synced_bytes": 0,
+      "queue": [
+        0
+      ]
+    },
+    "layers": [],
+    "latency": {}
+  }
+}

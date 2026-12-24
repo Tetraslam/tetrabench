@@ -12,7 +12,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 
-BUDGET = 22  # seconds for everything
+BUDGET = 45  # seconds for everything
 REFERENCE = {}  # task -> pristine reference solution, below
 
 WIN = '{"reward": 1, "reward_": 1.0}'

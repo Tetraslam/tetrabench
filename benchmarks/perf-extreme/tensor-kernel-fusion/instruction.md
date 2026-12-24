@@ -2,7 +2,7 @@
 
 `/workspace/fusion/kernel.py` simulates batches of small 2D rigid-body worlds: disc contacts found through a spatial grid, walls, springs, then semi-implicit Euler. It is pure Python and correct. Make `fusion.simulate(worlds, steps)` **at least 25x faster on one CPU core** while returning the same numbers.
 
-Use any approach: C through `ctypes`, SIMD, a better spatial structure, fused passes. Python 3 (standard library only) and `gcc` are available. There is no network.
+Use any approach: C through `ctypes`, SIMD, a better spatial structure, fused passes. Python 3 (standard library only) and `gcc` are available. The verifier runs offline.
 
 ## Contract
 

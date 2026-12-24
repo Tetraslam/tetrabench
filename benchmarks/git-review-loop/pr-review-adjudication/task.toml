@@ -11,17 +11,33 @@ category = "git-review-loop"
 tags = ["git", "code-review", "python"]
 
 [agent]
-timeout_sec = 1800
+timeout_sec = 1200
 
 [verifier]
+network_mode = "no-network"
+environment_mode = "separate"
 timeout_sec = 300
 
-[environment]
+[verifier.environment]
 network_mode = "no-network"
+cpus = 2
+memory_mb = 2048
+storage_mb = 4096
+
+[environment]
+network_mode = "public"
 build_timeout_sec = 600
 cpus = 2
 memory_mb = 2048
 storage_mb = 4096
+
+[environment.healthcheck]
+command = "test -f /workspace/.client && [ \"$(stat -c %U /workspace/.client)\" = developer ]"
+start_period_sec = 30
+start_interval_sec = 0.2
+interval_sec = 0.5
+timeout_sec = 5
+retries = 10
 
 [local_ns]
 requires = ["git", "python3", "bash"]

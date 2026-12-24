@@ -316,6 +316,7 @@ impl Usage {
 
     /// Harnesses also report zero for models they cannot price or that a
     /// subscription covers, so zero is believed only for models known to be free.
+    /// Those cost nothing even when the harness reports no cost at all.
     fn priced(&self, model: Option<&str>) -> (f64, &'static str) {
         let reported = self.cost.filter(|c| c.is_finite() && *c >= 0.);
         if let Some(cost) = reported.filter(|c| *c > 0.) {
@@ -324,8 +325,9 @@ impl Usage {
         if let Some(cost) = self.estimate(model) {
             return (cost, COST_ESTIMATED);
         }
-        if reported.is_some() && model.is_some_and(is_free) {
-            return (0., COST_REPORTED);
+        if model.is_some_and(is_free) {
+            let known = reported.is_some();
+            return (0., if known { COST_REPORTED } else { COST_ESTIMATED });
         }
         (0., COST_UNKNOWN)
     }
@@ -342,6 +344,8 @@ struct Charge {
 #[derive(Default)]
 struct Recorder {
     session: Option<String>,
+    /// The model as the run asked for it, provider included.
+    requested: Option<String>,
     model: Option<String>,
     version: Option<String>,
     steps: Vec<AtifStep>,
@@ -497,10 +501,31 @@ impl Recorder {
         self.push(StepKind::Error, message)
     }
 
+    /// The spelling to price a model by. Harnesses drop the provider, which says
+    /// whether the model is free, and gateways answer a `~vendor/x-latest` alias
+    /// with a dated ID that has no list price of its own.
+    fn billed<'a>(&'a self, model: Option<&'a str>) -> Option<&'a str> {
+        let model = model.or(self.model.as_deref())?;
+        let Some(requested) = self.requested.as_deref() else {
+            return Some(model);
+        };
+        let native = crate::auth::split_model(requested).1;
+        let native = native.split('#').next().unwrap_or(native);
+        let same_vendor = || {
+            let vendor = native.strip_prefix('~')?.split_once('/')?.0;
+            let slug = model.strip_prefix("openrouter/").unwrap_or(model);
+            slug.strip_prefix(vendor)?.strip_prefix('/')
+        };
+        if model == native || (price(model).is_none() && same_vendor().is_some()) {
+            return Some(requested);
+        }
+        Some(model)
+    }
+
     fn charge(&mut self, key: &str, model: Option<&str>, usage: Usage) {
         let model = model.or(self.model.as_deref()).map(str::to_owned);
         if let Some(&index) = self.messages.get(key) {
-            let (cost, source) = usage.priced(model.as_deref());
+            let (cost, source) = usage.priced(self.billed(model.as_deref()));
             let mut metrics = StepMetrics {
                 prompt_tokens: Some(usage.prompt()),
                 completion_tokens: Some(usage.output),
@@ -537,8 +562,7 @@ impl Recorder {
             total.tokens_reasoning += u.reasoning;
             if u.prompt() + u.output > 0 || u.cost.is_some_and(|c| c > 0.) {
                 // The requested model is a hint that may arrive after the charge.
-                let model = charge.model.as_deref().or(self.model.as_deref());
-                let (cost, source) = u.priced(model);
+                let (cost, source) = u.priced(self.billed(charge.model.as_deref()));
                 total.cost_usd += cost;
                 sources.insert(source);
             }
@@ -946,8 +970,10 @@ impl Parser {
         match text(v, "type") {
             "thread.started" => rec.session = owned(&v["thread_id"]),
             "turn.completed" => {
-                // Thread-cumulative, so a later turn replaces an earlier one.
-                rec.charge("thread", None, codex_usage(&v["usage"]));
+                // Codex resets this count after each turn.
+                self.sequence += 1;
+                let key = format!("turn-{}", self.sequence);
+                rec.charge(&key, None, codex_usage(&v["usage"]));
             }
             "turn.failed" => {
                 rec.error(error_text(&v["error"]));
@@ -977,10 +1003,31 @@ impl Parser {
                 rec.steps[index].reasoning_content = Some(text(item, "text").into());
                 return;
             }
+            // Such as missing metadata for a model Codex does not list.
+            "error" if item["severity"] == "warning" => {
+                rec.push(StepKind::System, error_text(item));
+                return;
+            }
             "error" => {
                 rec.error(error_text(item));
                 return;
             }
+            // Things that happened to the thread, not calls the model made.
+            kind @ ("hook_prompt" | "sub_agent_activity" | "function_call_output") => {
+                if done {
+                    let detail = [&item["kind"], &item["name"]]
+                        .into_iter()
+                        .find_map(Value::as_str);
+                    let note = match detail {
+                        Some(detail) => format!("{kind}: {detail}"),
+                        None => kind.to_owned(),
+                    };
+                    rec.push(StepKind::System, note);
+                }
+                return;
+            }
+            // Codex withholds the inputs and outputs of these.
+            "tool_call" => (text(item, "tool").to_owned(), Value::Null),
             "command_execution" => ("shell".into(), json!({"command": item["command"]})),
             "file_change" => ("apply_patch".into(), json!({"changes": item["changes"]})),
             "web_search" => (
@@ -1009,7 +1056,7 @@ impl Parser {
         if !item["exit_code"].is_null() {
             extra.insert("exit_code".into(), item["exit_code"].clone());
         }
-        if matches!(status, "failed" | "declined") {
+        if matches!(status, "failed" | "declined" | "interrupted") {
             extra.insert("is_error".into(), true.into());
         }
         let content = match text(item, "type") {
@@ -1017,6 +1064,7 @@ impl Parser {
             "mcp_tool_call" if !item["error"].is_null() => error_text(&item["error"]),
             "mcp_tool_call" => flatten(&item["result"]["content"]),
             "collab_tool_call" => flatten(&item["agents_states"]),
+            "web_search" => flatten(&item["results"]),
             _ => status.to_owned(),
         };
         rec.result(id, content, extra);
@@ -1198,8 +1246,9 @@ impl Parser {
 
 impl StreamParser for Parser {
     fn set_model(&mut self, model: &str) {
-        if self.rec.model.is_none() && !model.is_empty() {
-            self.rec.model = Some(model.into());
+        if !model.is_empty() {
+            self.rec.requested = Some(model.into());
+            self.rec.model.get_or_insert_with(|| model.into());
         }
     }
     fn parse_line(&mut self, line: &str) -> Vec<ParserEvent> {
@@ -1251,7 +1300,15 @@ fn claude_usage(u: &Value) -> Usage {
 
 /// The closing `result` event is authoritative: per-message usage is sampled
 /// when a block starts. `modelUsage` also covers subagents, unlike `usage`.
+///
+/// Its cost is computed locally, and a model Claude Code does not know is billed
+/// at a Claude rate, so the cost of any other model is dropped here.
 fn claude_totals(rec: &mut Recorder, v: &Value) {
+    let cost = |model: Option<&str>, cost: &Value| {
+        let slug = model.and_then(|m| m.rsplit('/').next());
+        cost.as_f64()
+            .filter(|_| slug.is_none_or(|slug| slug.starts_with("claude")))
+    };
     let reasoning = rec.charges.values().map(|c| c.usage.reasoning).sum();
     let mut totals: Vec<Charge> = v["modelUsage"]
         .as_object()
@@ -1264,7 +1321,7 @@ fn claude_totals(rec: &mut Recorder, v: &Value) {
                 cache_read: number(u, "cacheReadInputTokens"),
                 cache_write: number(u, "cacheCreationInputTokens"),
                 output: number(u, "outputTokens"),
-                cost: u["costUSD"].as_f64(),
+                cost: cost(Some(model), &u["costUSD"]),
                 aggregate: true,
                 ..Default::default()
             },
@@ -1272,7 +1329,7 @@ fn claude_totals(rec: &mut Recorder, v: &Value) {
         .collect();
     if totals.is_empty() && v["usage"].is_object() {
         let mut usage = claude_usage(&v["usage"]);
-        usage.cost = v["total_cost_usd"].as_f64();
+        usage.cost = cost(rec.model.as_deref(), &v["total_cost_usd"]);
         usage.aggregate = true;
         totals.push(Charge {
             model: rec.model.clone(),
@@ -1367,7 +1424,9 @@ impl Recorder {
         let Some(file) = rollout.and_then(|e| std::fs::File::open(e.path()).ok()) else {
             return;
         };
-        let mut last = None;
+        // The running total can restart at a compaction, so add up its increases.
+        let mut previous = Usage::default();
+        let mut spent: Option<Usage> = None;
         for line in BufReader::new(file).split(b'\n').map_while(Result::ok) {
             let Ok(v) = serde_json::from_slice::<Value>(&line) else {
                 continue; // a killed run may leave a partial last record
@@ -1381,15 +1440,29 @@ impl Recorder {
                 "event_msg" if payload["type"] == "token_count" => {
                     let total = &payload["info"]["total_token_usage"];
                     if total.is_object() {
-                        last = Some(codex_usage(total));
+                        let total = codex_usage(total);
+                        let sum = spent.get_or_insert(Usage {
+                            aggregate: true,
+                            ..Default::default()
+                        });
+                        sum.input += total.input.saturating_sub(previous.input);
+                        sum.cache_read += total.cache_read.saturating_sub(previous.cache_read);
+                        sum.cache_write += total.cache_write.saturating_sub(previous.cache_write);
+                        sum.output += total.output.saturating_sub(previous.output);
+                        sum.reasoning += total.reasoning.saturating_sub(previous.reasoning);
+                        previous = total;
                     }
                 }
                 _ => {}
             }
         }
-        // Re-charge either way, now that the model is known.
-        let streamed = self.charges.get("thread").map(|c| c.usage);
-        if let Some(usage) = streamed.or(last) {
+        // Turns were charged before the model was known.
+        for charge in self.charges.values_mut() {
+            charge.model.clone_from(&self.model);
+        }
+        if self.charges.is_empty()
+            && let Some(usage) = spent
+        {
             self.charge("thread", None, usage);
         }
     }
@@ -1581,6 +1654,115 @@ mod tests {
         assert_eq!(t.steps[2].kind(), StepKind::Error);
         assert_eq!(u, TokenUsage::default());
         assert!(t.fields["final_metrics"].get("total_cost_usd").is_none());
+    }
+
+    /// Item shapes from codex-rs/exec/src/exec_events.rs at rust-v0.180.0.
+    #[test]
+    fn codex_untyped_items_and_warnings() {
+        let item = |v: Value| json!({"type":"item.completed","item":v});
+        let events = [
+            json!({"type":"thread.started","thread_id":"t"}),
+            item(
+                json!({"id":"item_0","type":"error","message":"Model metadata for `~deepseek/deepseek-flash-latest` not found.","severity":"warning"}),
+            ),
+            json!({"type":"item.started","item":{"id":"item_1","type":"tool_call","tool":"exec"}}),
+            item(json!({"id":"item_1","type":"tool_call","tool":"exec"})),
+            item(json!({"id":"item_2","type":"hook_prompt"})),
+            item(json!({"id":"item_3","type":"sub_agent_activity","kind":"interrupted"})),
+            item(
+                json!({"id":"item_4","type":"web_search","call_id":"ws","query":"q","action":{"type":"other"},"results":[{"type":"text","text":"hit"}]}),
+            ),
+            item(
+                json!({"id":"item_5","type":"collab_tool_call","tool":"wait","sender_thread_id":"t","receiver_thread_ids":[],"prompt":null,"agents_states":{},"status":"interrupted"}),
+            ),
+            item(json!({"id":"item_6","type":"error","message":"model rerouted"})),
+        ];
+        let (t, _) = run("codex", &events);
+        let kinds: Vec<_> = t.steps.iter().map(AtifStep::kind).collect();
+        assert_eq!(
+            kinds,
+            [
+                StepKind::System,
+                StepKind::ToolCall,
+                StepKind::System,
+                StepKind::System,
+                StepKind::ToolCall,
+                StepKind::ToolCall,
+                StepKind::Error,
+            ]
+        );
+        assert_eq!(t.steps[1].tool_name(), Some("exec"));
+        assert_eq!(t.steps[3].message, "sub_agent_activity: interrupted");
+        let result = |i: usize| &t.steps[i].observation.as_ref().unwrap().results[0];
+        assert_eq!(result(4).content, "hit");
+        assert_eq!(result(5).fields["extra"]["is_error"], true);
+    }
+
+    #[test]
+    fn codex_turn_usage_adds_up() {
+        let mut events = codex_events();
+        for n in [10, 20] {
+            events.push(json!({"type":"turn.completed","usage":{"input_tokens":n,"cached_input_tokens":0,"output_tokens":1,"reasoning_output_tokens":0}}));
+        }
+        let (_, u) = run("codex", &events);
+        assert_eq!((u.tokens_in, u.tokens_out), (30, 2));
+    }
+
+    #[test]
+    fn codex_rollout_survives_a_counter_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let count = |n: u64| json!({"type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":n,"cached_input_tokens":0,"output_tokens":n}}}});
+        let rollout = log(&[count(100), count(400), count(50), count(80)]);
+        std::fs::write(dir.path().join("rollout-x-019e.jsonl"), rollout).unwrap();
+        let (_, u) = run_in("codex", &codex_events(), dir.path());
+        // 400 before the reset, then the 30 added after it.
+        assert_eq!((u.tokens_in, u.tokens_out), (430, 430));
+    }
+
+    /// Claude Code prices models it does not know as if they were Claude.
+    #[test]
+    fn claude_cost_is_ignored_for_other_models() {
+        let run_as = |requested: &str, model: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            std::fs::write(
+                dir.path().join("trial.json"),
+                json!({"model":requested}).to_string(),
+            )
+            .unwrap();
+            let events = [
+                json!({"type":"system","subtype":"init","session_id":"s","model":model}),
+                json!({"type":"result","subtype":"success","is_error":false,"session_id":"s","total_cost_usd":9.0,"modelUsage":{
+                    model:{"inputTokens":1_000_000,"outputTokens":0,"cacheReadInputTokens":0,"cacheCreationInputTokens":0,"costUSD":9.0}}}),
+            ];
+            let usage = run_in("claude-code", &events, dir.path()).1;
+            (usage.cost_usd, usage.cost_source)
+        };
+        let flash = "~deepseek/deepseek-flash-latest";
+        let list = price(flash).unwrap().base.input;
+        assert_eq!(run_as(flash, flash), (list, COST_ESTIMATED.into()));
+        assert_eq!(run_as("llama/qwen", "qwen"), (0., COST_ESTIMATED.into()));
+        assert_eq!(
+            run_as("openrouter/x/new", "x/new"),
+            (0., COST_UNKNOWN.into())
+        );
+        assert_eq!(
+            run_as("claude-opus-5-6", "claude-opus-5-6"),
+            (9., COST_REPORTED.into())
+        );
+    }
+
+    #[test]
+    fn alias_prices_the_dated_model_it_resolves_to() {
+        let mut parser = Parser::new("claude-code");
+        parser.set_model("~deepseek/deepseek-flash-latest#high");
+        let dated = "deepseek/deepseek-v4.1-flash-20261214";
+        assert_eq!(price(dated), None);
+        assert_eq!(
+            parser.rec.billed(Some(dated)),
+            Some("~deepseek/deepseek-flash-latest#high")
+        );
+        // Another vendor's model, such as a subagent's, is not the alias.
+        assert_eq!(parser.rec.billed(Some("x/new")), Some("x/new"));
     }
 
     #[test]

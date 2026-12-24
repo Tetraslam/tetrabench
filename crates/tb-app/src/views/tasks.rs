@@ -6,8 +6,8 @@ use std::rc::Rc;
 use rune::tok::Family;
 use rune::{Color, El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
 use rune_ui::{
-    Button, ButtonSize, ButtonTone, EmptyState, Paint, SearchBar, SearchBarState, TabBar, TabItem,
-    Toast, icons, interact, ornament, tabs,
+    Button, ButtonSize, EmptyState, Paint, SearchBar, SearchBarState, TabBar, TabItem, Toast,
+    icons, interact, ornament, tabs,
 };
 
 use super::Hint;
@@ -25,15 +25,16 @@ const MINER_LIST_W: f32 = 796.0;
 const SUITE_H: f32 = 34.0;
 const HEAD_H: f32 = 28.0;
 
-const COL_DIFFICULTY: f32 = 64.0;
-const COL_ENGINE: f32 = 30.0;
-const COL_CHECK: f32 = 66.0;
+const COL_DIFFICULTY: f32 = 62.0;
+const COL_ENGINE: f32 = 26.0;
+const COL_CHECK: f32 = 54.0;
+const COL_MUTANTS: f32 = 72.0;
 
-const COL_SCORE: f32 = 88.0;
+const COL_SCORE: f32 = 80.0;
 const COL_DOMAIN: f32 = 58.0;
 const COL_COUNT: f32 = 54.0;
-const COL_SUBAGENTS: f32 = 80.0;
-const COL_DURATION: f32 = 64.0;
+const COL_SUBAGENTS: f32 = 78.0;
+const COL_DURATION: f32 = 58.0;
 const COL_AGE: f32 = 38.0;
 
 /// The engines a task can name, and the mark each has in the list.
@@ -48,6 +49,8 @@ const TASK_ROWS: &str = "task-rows";
 const SESSION_ROWS: &str = "session-rows";
 const SEARCH: &str = "task-search";
 const SEARCH_INPUT: &str = "task-search-input";
+const MINE_SEARCH: &str = "mine-search";
+const MINE_SEARCH_INPUT: &str = "mine-search-input";
 
 #[derive(Default)]
 pub struct State {
@@ -57,6 +60,10 @@ pub struct State {
     task: Option<String>,
     session: Option<String>,
     search: SearchBarState,
+    mine_search: SearchBarState,
+    /// Heights as last laid out: the detail pane, and what stands in it over the results.
+    detail_h: f32,
+    above_h: f32,
     /// The session whose detail was last asked of the daemon.
     asked: Option<String>,
 }
@@ -89,6 +96,16 @@ fn matches(t: &TaskInfo, query: &str) -> bool {
         t.id.to_lowercase().contains(w)
             || t.suite.to_lowercase().contains(w)
             || t.tags.iter().any(|tag| tag.to_lowercase().contains(w))
+    })
+}
+
+fn matches_session(m: &MineSession, query: &str) -> bool {
+    let sum = &m.summary;
+    let q = query.to_lowercase();
+    q.split_whitespace().all(|w| {
+        sum.title.to_lowercase().contains(w)
+            || m.domain.to_lowercase().contains(w)
+            || sum.tags.iter().any(|tag| tag.to_lowercase().contains(w))
     })
 }
 
@@ -132,9 +149,15 @@ fn selected_task(s: &App) -> Option<&TaskInfo> {
         .or_else(|| visible_ids(s).first().and_then(|id| s.data.task(id)))
 }
 
-/// Sessions by score, best first.
+/// The sessions the filter lets through, by score, best first.
 fn ranked(s: &App) -> Vec<&MineSession> {
-    let mut out: Vec<&MineSession> = s.data.sessions.iter().collect();
+    let q = s.tasks.mine_search.query();
+    let mut out: Vec<&MineSession> = s
+        .data
+        .sessions
+        .iter()
+        .filter(|m| matches_session(m, q))
+        .collect();
     out.sort_by(|a, b| b.summary.score.total_cmp(&a.summary.score));
     out
 }
@@ -148,6 +171,7 @@ fn selected_session(s: &App) -> Option<&MineSession> {
         .session
         .as_deref()
         .and_then(|id| session(s, id))
+        .filter(|m| matches_session(m, s.tasks.mine_search.query()))
         .or_else(|| ranked(s).first().copied())
 }
 
@@ -214,21 +238,9 @@ fn started_unix(m: &MineSession) -> Option<i64> {
 
 // ---- actions ----
 
-fn say_offline(s: &mut App, tx: &mut Tx) {
-    s.toast(
-        Toast::new("tbd is offline").description("Start it with systemctl --user start tbd"),
-        tx,
-    );
-}
-
-fn copy(s: &mut App, what: String, tx: &mut Tx) {
-    tx.copy(what.clone());
-    s.toast(Toast::new("Copied").description(what), tx);
-}
-
 fn copy_run_command(s: &mut App, tx: &mut Tx) {
     if let Some((a, b)) = selected_task(s).map(|t| run_parts(s, t)) {
-        copy(s, format!("{a} {b}"), tx);
+        s.copy(format!("{a} {b}"), tx);
     }
 }
 
@@ -242,7 +254,7 @@ fn check_selected(s: &mut App, tx: &mut Tx) {
     };
     let demo = s.is_demo();
     if !demo && !matches!(s.conn, Conn::Online { .. }) {
-        say_offline(s, tx);
+        s.say_offline(tx);
         return;
     }
     let now = s.data.now_unix;
@@ -322,13 +334,13 @@ fn draft_selected(s: &mut App, tx: &mut Tx) {
         s.send(Req::Draft { session_id: id });
         s.toast(Toast::new("Drafting").description(title), tx);
     } else {
-        say_offline(s, tx);
+        s.say_offline(tx);
     }
 }
 
 fn copy_draft_path(s: &mut App, tx: &mut Tx) {
     if let Some(path) = selected_session(s).and_then(|m| m.drafted.clone()) {
-        copy(s, path, tx);
+        s.copy(path, tx);
     }
 }
 
@@ -394,8 +406,13 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         Press::Esc if !s.tasks.miner && s.tasks.search.is_active() => {
             s.tasks.search.clear_and_close(tx);
         }
+        Press::Esc if s.tasks.miner && s.tasks.mine_search.is_active() => {
+            s.tasks.mine_search.clear_and_close(tx);
+        }
+        Press::Char('/') if s.tasks.miner => {
+            s.tasks.mine_search.open_and_focus(MINE_SEARCH_INPUT, tx);
+        }
         Press::Char('/') => {
-            s.tasks.miner = false;
             s.tasks.search.open_and_focus(SEARCH_INPUT, tx);
         }
         Press::Enter | Press::Char('c') if s.tasks.miner => draft_selected(s, tx),
@@ -421,7 +438,12 @@ pub fn hints(s: &App) -> Vec<Hint> {
         } else {
             (&["↵"], "draft task")
         };
-        return vec![(&["j", "k"], "session"), act, (&["Tab"], "tasks")];
+        return vec![
+            (&["j", "k"], "session"),
+            act,
+            (&["/"], "filter"),
+            (&["Tab"], "tasks"),
+        ];
     }
     vec![
         (&["j", "k"], "task"),
@@ -528,6 +550,16 @@ fn toolbar(s: &App, p: Paint) -> El {
                 .placeholder("Filter by id, suite or tag")
                 .width(240.0)
                 .build(p),
+        );
+    }
+    if s.tasks.miner && !s.data.sessions.is_empty() {
+        r = r.child(
+            SearchBar::new(MINE_SEARCH, &s.tasks.mine_search, |s: &mut App| {
+                &mut s.tasks.mine_search
+            })
+            .placeholder("Filter by title, domain or tag")
+            .width(240.0)
+            .build(p),
         );
     }
     r
@@ -643,7 +675,33 @@ fn figure(p: Paint, copy: impl Into<String>, ink: Color) -> El {
 
 /// The flexible column of a row.
 fn flex(child: El) -> El {
-    row().grow(1.0).shrink().min_w(0.0).pr(12.0).child(child)
+    row().grow(1.0).shrink().min_w(0.0).pr(18.0).child(child)
+}
+
+/// What a filter that lets nothing through leaves in the list's place.
+fn no_match(p: Paint, what: &str, query: &str) -> El {
+    col()
+        .w_full()
+        .px(PAD)
+        .py(18.0)
+        .gap(4.0)
+        .child(
+            text(format!("No {what} matches \u{201c}{query}\u{201d}"))
+                .font(p.row_title())
+                .color(p.muted())
+                .truncate(),
+        )
+        .child(
+            row()
+                .gap(7.0)
+                .center_y()
+                .child(ui::keys(p, "clear-filter", &["Esc"]))
+                .child(
+                    text("clears the filter")
+                        .font(ui::sans(p, 12.0, 400.0))
+                        .color(p.muted()),
+                ),
+        )
 }
 
 /// What every list row shares: its height, its insets and how it is lit.
@@ -654,7 +712,8 @@ fn list_row(p: Paint, key: String, on: bool) -> El {
         .w_full()
         .h(ROW_H)
         .px(PAD)
-        .center_y();
+        .center_y()
+        .press(p.k.c.pressed);
     if on {
         ornament::selected(r, p, 0.0)
     } else {
@@ -689,38 +748,18 @@ fn task_list(s: &App, p: Paint) -> El {
                 .w(COL_ENGINE * ENGINE_MARKS.len() as f32)
                 .child(ui::eyebrow(p, "engines")),
         );
-    for label in ["oracle", "noop", "mutants"] {
-        head = head.child(right(COL_CHECK, ui::eyebrow(p, label)));
+    for (label, w) in [
+        ("oracle", COL_CHECK),
+        ("noop", COL_CHECK),
+        ("mutants", COL_MUTANTS),
+    ] {
+        head = head.child(right(w, ui::eyebrow(p, label)));
     }
     let body = if list.is_empty() {
-        col()
-            .w_full()
-            .px(PAD)
-            .py(18.0)
-            .gap(4.0)
-            .child(
-                text(format!(
-                    "No task matches \u{201c}{}\u{201d}",
-                    s.tasks.search.query()
-                ))
-                .font(p.row_title())
-                .color(p.muted())
-                .truncate(),
-            )
-            .child(
-                row()
-                    .gap(7.0)
-                    .center_y()
-                    .child(ui::keys(p, "clear-filter", &["Esc"]))
-                    .child(
-                        text("clears the filter")
-                            .font(ui::sans(p, 12.0, 400.0))
-                            .color(p.faint()),
-                    ),
-            )
+        no_match(p, "task", s.tasks.search.query())
     } else {
         let (keys, rows, heights) = (Rc::clone(&list), Rc::clone(&list), Rc::clone(&list));
-        col()
+        let viewport = col()
             .key(TASK_ROWS)
             .w_full()
             .grow(1.0)
@@ -751,7 +790,8 @@ fn task_list(s: &App, p: Paint) -> El {
                             _ => ROW_H,
                         })
                     }),
-            )
+            );
+        ui::scroller(p, viewport.scroll_edge_fade(ROW_H))
     };
     col()
         .key("task-list")
@@ -766,7 +806,7 @@ fn task_list(s: &App, p: Paint) -> El {
 fn suite_row(s: &App, p: Paint, name: &str) -> El {
     let of = || s.data.tasks.iter().filter(|t| t.suite == name);
     let (n, sound) = (of().count(), of().filter(|t| t.sound()).count());
-    let ink = if sound == n { p.faint() } else { p.muted() };
+    let ink = if sound == n { p.muted() } else { p.text() };
     row()
         .key(format!("suite-{name}"))
         .w_full()
@@ -827,7 +867,7 @@ fn task_row(s: &App, p: Paint, t: &TaskInfo) -> El {
 /// The check triple in its three columns, or the one word that stands for it.
 fn soundness(p: Paint, t: &TaskInfo, ink: Color, faint: Color) -> Vec<El> {
     let v = verdict(p);
-    let whole = |child: El| vec![right(COL_CHECK * 3.0, child)];
+    let whole = |child: El| vec![right(COL_CHECK * 2.0 + COL_MUTANTS, child)];
     if t.checking {
         return whole(
             row()
@@ -838,7 +878,7 @@ fn soundness(p: Paint, t: &TaskInfo, ink: Color, faint: Color) -> Vec<El> {
         );
     }
     if t.oracle.is_none() && t.noop.is_none() {
-        return whole(figure(p, "not run", faint));
+        return whole(figure(p, "not run", ink));
     }
     let reward = |got: Option<f64>, want: f64| match got {
         None => figure(p, "–", faint),
@@ -850,7 +890,7 @@ fn soundness(p: Paint, t: &TaskInfo, ink: Color, faint: Color) -> Vec<El> {
         right(COL_CHECK, reward(t.oracle, 1.0)),
         right(COL_CHECK, reward(t.noop, 0.0)),
         right(
-            COL_CHECK,
+            COL_MUTANTS,
             figure(
                 p,
                 format!("{killed}/{total}"),
@@ -868,16 +908,23 @@ fn page(key: String) -> El {
         .h_full()
         .min_h(0.0)
         .scroll(ScrollSpec::default())
+        .scroll_edge_fade(24.0)
 }
+
+const PAGE_TOP: f32 = 14.0;
+const PAGE_GAP: f32 = 12.0;
+/// A section's ruled head and the air under it.
+const SECTION_HEAD_H: f32 = 34.0;
+const RESULT_H: f32 = 21.0;
 
 fn page_body() -> El {
     col()
         .key("page")
         .w_full()
         .px(PAD)
-        .pt(16.0)
-        .pb(28.0)
-        .gap(20.0)
+        .pt(PAGE_TOP)
+        .pb(24.0)
+        .gap(PAGE_GAP)
 }
 
 /// A limit set in whole minutes reads as one: `30m`, not `30m 00s`.
@@ -995,7 +1042,12 @@ fn task_detail(s: &App, p: Paint) -> El {
                 |at| format!("{} ago", ui::age(s.data.now_unix, at)),
             ),
         ));
-    let mut body = page_body().child(head).child(facts);
+    let mut body = col()
+        .key("above")
+        .w_full()
+        .gap(PAGE_GAP)
+        .child(head)
+        .child(facts);
     if let Some((line, ink)) = trouble(t, v.warn, v.fail, p.muted()) {
         body = body.child(
             text(line)
@@ -1014,19 +1066,31 @@ fn task_detail(s: &App, p: Paint) -> El {
         prose(p, "instruction-copy", &t.instruction),
     ));
     if !t.gates.is_empty() {
-        let mut gates = col().w_full().gap(3.0);
-        for g in &t.gates {
-            gates = gates.child(figure(p, g.clone(), p.text()));
-        }
+        let gates: Vec<String> = t.gates.iter().map(|g| gate_rule(s, t, g)).collect();
         body = body.child(ui::section(
             p,
             "gates",
             "verifier gates",
-            Some(figure(p, t.gates.len().to_string(), p.faint())),
-            gates,
+            Some(figure(p, t.gates.len().to_string(), p.muted())),
+            ui::dotted(p, &gates, p.text()),
         ));
     }
-    body = body
+    let run = run_parts(s, t);
+    let run_lines = if run.1.is_empty() { 1.0 } else { 2.0 };
+    // Where each result and each command ends, so the pane can be cut between two of them.
+    let above = PAGE_TOP + s.tasks.above_h;
+    let mut at = above + PAGE_GAP + SECTION_HEAD_H;
+    let mut feet = Vec::new();
+    for _ in 0..runs_of(s, &t.id).len().max(1) {
+        at += RESULT_H;
+        feet.push(at);
+    }
+    for lines in [run_lines, 1.0] {
+        at += PAGE_GAP + SECTION_HEAD_H + 18.0 + 17.0 * lines;
+        feet.push(at + 2.0);
+    }
+    let body = page_body()
+        .child(ui::measured(body, |s| &mut s.tasks.above_h))
         .child(ui::section(
             p,
             "results",
@@ -1039,7 +1103,7 @@ fn task_detail(s: &App, p: Paint) -> El {
             "run-cmd",
             "run",
             Some(ui::keys(p, "run-cap", &["s"])),
-            command(p, "run-code", run_parts(s, t)),
+            command(p, "run-code", run),
         ))
         .child(ui::section(
             p,
@@ -1048,7 +1112,40 @@ fn task_detail(s: &App, p: Paint) -> El {
             Some(ui::keys(p, "check-cap", &["o"])),
             command(p, "check-code", check_parts(t)),
         ));
-    page(format!("task-detail-{}", t.id)).child(body)
+    let room = s.tasks.detail_h;
+    let mut page = page(format!("task-detail-{}", t.id)).child(body);
+    if room > 0.0 {
+        page = page.h(ui::whole_rows(&feet, 0.0..above, room));
+        if room > above {
+            page = page.scroll_edge_fade(0.0);
+        }
+    }
+    ui::measured(
+        col()
+            .key("task-detail")
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(ui::scroller(p, page)),
+        |s| &mut s.tasks.detail_h,
+    )
+}
+
+/// A gate and the bar it is held to, where an attempt has been measured against one:
+/// `speedup ≥ 25 x`.
+fn gate_rule(s: &App, t: &TaskInfo, gate: &str) -> String {
+    s.data
+        .runs
+        .iter()
+        .flat_map(|r| r.trials_for(&t.id))
+        .flat_map(|(_, trial)| trial.gates())
+        .filter(|(name, _)| *name == gate)
+        .find_map(|(_, g)| {
+            let reading = ui::gate_reading(g);
+            let at = reading.find(['\u{2264}', '\u{2265}'])?;
+            Some(format!("{gate} {}", &reading[at..]))
+        })
+        .unwrap_or_else(|| gate.to_owned())
 }
 
 /// Why a task cannot be trusted yet, if it cannot.
@@ -1096,9 +1193,11 @@ fn trouble(t: &TaskInfo, warn: Color, fail: Color, quiet: Color) -> Option<(Stri
 fn results(s: &App, p: Paint, t: &TaskInfo) -> El {
     let runs = runs_of(s, &t.id);
     if runs.is_empty() {
-        return text("No run has attempted this task.")
-            .font(ui::sans(p, 12.5, 400.0))
-            .color(p.faint());
+        return row().h(RESULT_H).center_y().child(
+            text("No run has attempted this task.")
+                .font(ui::sans(p, 12.5, 400.0))
+                .color(p.muted()),
+        );
     }
     let v = verdict(p);
     let mut list = col().key("result-rows").w_full();
@@ -1108,9 +1207,13 @@ fn results(s: &App, p: Paint, t: &TaskInfo) -> El {
             Some(n) if cell.scored == 0 => row()
                 .gap(6.0)
                 .center_y()
-                .child(ui::live_dot(v.live, 6.0))
-                .child(figure(p, format!("step {n}"), v.live)),
-            _ if cell.scored == 0 => figure(p, "queued", p.faint()),
+                .child(ui::run_dot(p, s.offline(), 6.0))
+                .child(figure(
+                    p,
+                    format!("step {n}"),
+                    if s.offline() { p.muted() } else { v.live },
+                )),
+            _ if cell.scored == 0 => figure(p, "queued", p.muted()),
             _ => figure(
                 p,
                 format!("{}/{}", cell.passes, cell.scored),
@@ -1123,8 +1226,9 @@ fn results(s: &App, p: Paint, t: &TaskInfo) -> El {
                 .role("button")
                 .label(format!("Open {} on {}", t.id, r.name))
                 .w_full()
-                .h(24.0)
+                .h(RESULT_H)
                 .center_y()
+                .press(p.k.c.pressed)
                 .on_press(move |s: &mut App, tx: &mut Tx| {
                     let at = s.data.run_index(&run_id).and_then(|run| {
                         let trial = s.data.runs.get(run)?.representative(&task_id)?;
@@ -1134,24 +1238,31 @@ fn results(s: &App, p: Paint, t: &TaskInfo) -> El {
                         s.open_trial(run, trial, tx);
                     }
                 })
-                .child(flex(
-                    text(r.name.clone())
-                        .font(ui::sans(p, 12.5, 400.0))
-                        .color(p.text())
-                        .truncate(),
-                ))
+                .child(
+                    flex(
+                        text(r.name.clone())
+                            .font(ui::sans(p, 12.5, 400.0))
+                            .color(p.text())
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .gap(7.0)
+                    .items_baseline()
+                    .children(super::runs::id_mark(s, p, r)),
+                )
                 .child(
                     row().w(132.0).child(
                         text(r.model.clone())
                             .font(ui::fig(p, 11.5))
-                            .color(p.faint())
+                            .color(p.muted())
                             .truncate(),
                     ),
                 )
                 .child(right(64.0, score))
                 .child(right(
                     44.0,
-                    figure(p, ui::age(s.data.now_unix, r.started_unix), p.faint()),
+                    figure(p, ui::age(s.data.now_unix, r.started_unix), p.muted()),
                 )),
         );
     }
@@ -1181,6 +1292,15 @@ fn session_list(s: &App, p: Paint) -> El {
         .child(right(COL_SUBAGENTS, ui::eyebrow(p, "subagents")))
         .child(right(COL_DURATION, ui::eyebrow(p, "length")))
         .child(right(COL_AGE, ui::eyebrow(p, "age")));
+    if ids.is_empty() {
+        return col()
+            .key("session-list")
+            .w_full()
+            .h_full()
+            .child(head)
+            .child(ui::hrule(p))
+            .child(no_match(p, "session", s.tasks.mine_search.query()));
+    }
     let (keys, rows) = (Rc::clone(&ids), Rc::clone(&ids));
     col()
         .key("session-list")
@@ -1189,9 +1309,11 @@ fn session_list(s: &App, p: Paint) -> El {
         .min_h(0.0)
         .child(head)
         .child(ui::hrule(p))
-        .child(
+        .child(ui::scroller(
+            p,
             col()
                 .key(SESSION_ROWS)
+                .scroll_edge_fade(ROW_H)
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -1217,13 +1339,13 @@ fn session_list(s: &App, p: Paint) -> El {
                             },
                         ),
                 ),
-        )
+        ))
 }
 
 fn session_row(s: &App, p: Paint, m: &MineSession) -> El {
     let sum = &m.summary;
     let on = selected_session(s).is_some_and(|x| x.summary.session_id == sum.session_id);
-    let (ink, muted, faint) = row_inks(p, on);
+    let (ink, muted, _) = row_inks(p, on);
     let id = sum.session_id.clone();
     let mut r = list_row(p, format!("session-{id}"), on)
         .label(sum.title.clone())
@@ -1239,7 +1361,7 @@ fn session_row(s: &App, p: Paint, m: &MineSession) -> El {
                         .color(ink)
                         .nowrap(),
                 )
-                .child(ui::meter(p, sum.score, 36.0, 3.0, muted)),
+                .child(ui::meter(p, sum.score, 30.0, 3.0, muted)),
         )
         .child(flex(
             text(sum.title.clone())
@@ -1250,7 +1372,7 @@ fn session_row(s: &App, p: Paint, m: &MineSession) -> El {
                 .min_w(0.0),
         ));
     if m.drafted.is_some() {
-        r = r.child(row().pr(12.0).child(ui::word(p, "drafted", faint)));
+        r = r.child(row().pr(18.0).child(ui::word(p, "drafted", muted)));
     }
     let age = started_unix(m).map_or_else(|| "–".to_owned(), |at| ui::age(s.data.now_unix, at));
     r.child(
@@ -1275,9 +1397,9 @@ fn session_row(s: &App, p: Paint, m: &MineSession) -> El {
     ))
     .child(right(
         COL_DURATION,
-        figure(p, ui::dur(sum.duration_ms), muted),
+        figure(p, ui::dur_coarse(sum.duration_ms), muted),
     ))
-    .child(right(COL_AGE, figure(p, age, faint)))
+    .child(right(COL_AGE, figure(p, age, muted)))
 }
 
 fn session_detail(s: &App, p: Paint) -> El {
@@ -1307,7 +1429,7 @@ fn session_detail(s: &App, p: Paint) -> El {
                 sum.directory.display()
             ))
             .font(ui::fig(p, 11.5))
-            .color(p.faint())
+            .color(p.muted())
             .wrap()
             .w_full()
             .selectable(true),
@@ -1336,7 +1458,7 @@ fn session_detail(s: &App, p: Paint) -> El {
         .child(ui::tags(p, &sum.tags));
     let mut body = page_body()
         .child(head)
-        .child(draft_action(p, m))
+        .child(draft_action(s, p, m))
         .child(ui::section(p, "why", "why it ranks", None, why));
     if m.draft.trim().is_empty() {
         let line = if matches!(s.conn, Conn::Online { .. }) {
@@ -1344,7 +1466,7 @@ fn session_detail(s: &App, p: Paint) -> El {
         } else {
             "No prompt has been distilled."
         };
-        body = body.child(text(line).font(ui::sans(p, 12.5, 400.0)).color(p.faint()));
+        body = body.child(text(line).font(ui::sans(p, 12.5, 400.0)).color(p.muted()));
     } else {
         body = body.child(ui::section(
             p,
@@ -1359,7 +1481,7 @@ fn session_detail(s: &App, p: Paint) -> El {
             p,
             "errors",
             "error signatures",
-            Some(figure(p, m.errors.len().to_string(), p.faint())),
+            Some(figure(p, m.errors.len().to_string(), p.muted())),
             signatures(p, &m.errors),
         ));
     }
@@ -1372,14 +1494,17 @@ fn session_detail(s: &App, p: Paint) -> El {
             p,
             "files",
             "files changed",
-            Some(figure(p, m.diffs.len().to_string(), p.faint())),
+            Some(figure(p, m.diffs.len().to_string(), p.muted())),
             files,
         ));
     }
     // Mounted afresh for each session, so its first layout is the moment to fetch the rest.
-    page(format!("session-detail-{id}"))
-        .on_layout(move |s: &mut App, _: [f32; 4]| load_session(s, &id))
-        .child(body)
+    ui::scroller(
+        p,
+        page(format!("session-detail-{id}"))
+            .on_layout(move |s: &mut App, _: [f32; 4]| load_session(s, &id))
+            .child(body),
+    )
 }
 
 /// Error lines in a well, wrapped: the end of a message is often the part that names the cause.
@@ -1419,30 +1544,33 @@ fn changed_file(p: Paint, line: &str) -> El {
             .shrink()
             .min_w(0.0),
     );
+    let v = verdict(p);
     for n in counts.split_whitespace() {
-        r = r.child(right(
-            32.0,
-            figure(p, n.replace('-', "\u{2212}"), p.muted()),
-        ));
+        let ink = match n.as_bytes().first() {
+            Some(b'+') => v.pass,
+            Some(b'-') => v.fail,
+            _ => p.muted(),
+        };
+        r = r.child(right(32.0, figure(p, n.replace('-', "\u{2212}"), ink)));
     }
     r
 }
 
 /// The one thing to do with a session, or where it went once done.
-fn draft_action(p: Paint, m: &MineSession) -> El {
+fn draft_action(s: &App, p: Paint, m: &MineSession) -> El {
     let Some(path) = &m.drafted else {
         return row()
             .key("draft-action")
             .gap(10.0)
             .center_y()
-            .child(
+            .child(ui::primary(
+                p,
                 Button::new("Draft task")
                     .key("draft-task")
-                    .tone(ButtonTone::Primary)
                     .size(ButtonSize::Small)
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| draft_selected(s, tx))
-                    .build(p),
-            )
+                    .disabled(s.offline())
+                    .on_press_tx(|s: &mut App, tx: &mut Tx| draft_selected(s, tx)),
+            ))
             .child(ui::keys(p, "draft-cap", &["↵"]));
     };
     col()
@@ -1502,7 +1630,7 @@ mod tests {
         let all = visible_ids(&s);
         assert_eq!(all.len(), s.data.tasks.len());
         s.tasks.task = all.first().cloned();
-        s.tasks.search.edit = rune::TextEdit::new("ui-craft");
+        s.tasks.search.edit = rune::TextEdit::new("agent-craft");
         assert_eq!(
             items(&s)
                 .iter()
@@ -1512,17 +1640,35 @@ mod tests {
         );
         assert_eq!(
             selected_task(&s).map(|t| t.suite.as_str()),
-            Some("ui-craft")
+            Some("agent-craft")
         );
         s.tasks.search.edit = rune::TextEdit::new("no such task");
         assert!(selected_task(&s).is_none());
     }
 
     #[test]
+    fn the_miner_filters_as_the_tasks_do() {
+        let mut s = App::demo();
+        let mut tx = Tx::default();
+        s.tasks.show_miner();
+        assert!(on_key(&mut s, Press::Char('/'), &mut tx));
+        assert!(s.tasks.miner && s.tasks.mine_search.open);
+        let all = ranked(&s).len();
+        s.tasks.mine_search.edit = rune::TextEdit::new("tigris");
+        let found = ranked(&s).len();
+        assert!(found > 0 && found < all, "{found} of {all}");
+        assert!(selected_session(&s).is_some_and(|m| m.summary.title.contains("Tigris")));
+        s.tasks.mine_search.edit = rune::TextEdit::new("no such session");
+        assert!(selected_session(&s).is_none());
+        assert!(on_key(&mut s, Press::Esc, &mut tx));
+        assert_eq!(ranked(&s).len(), all);
+    }
+
+    #[test]
     fn checking_and_drafting_settle_in_the_demo() {
         let mut s = App::demo();
         let mut tx = Tx::default();
-        s.tasks.task = Some("lora-rank-ablation-repro".to_owned());
+        s.tasks.task = Some("eval-self-check-anti-cheat".to_owned());
         assert!(on_key(&mut s, Press::Char('o'), &mut tx));
         assert!(selected_task(&s).is_some_and(TaskInfo::sound));
         s.tasks.show_miner();
