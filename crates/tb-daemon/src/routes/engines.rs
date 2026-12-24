@@ -188,7 +188,11 @@ fn quantile(values: impl IntoIterator<Item = f64>, q: f64) -> Option<f64> {
 
 fn hit_rate(hits: u64, misses: u64) -> Option<f64> {
     let checkouts = hits + misses;
-    (checkouts > 0).then(|| hits as f64 / checkouts as f64)
+    if checkouts > 0 {
+        Some(hits as f64 / checkouts as f64)
+    } else {
+        None
+    }
 }
 
 impl Telemetry {

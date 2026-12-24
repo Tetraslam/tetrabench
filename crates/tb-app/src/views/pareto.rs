@@ -1190,7 +1190,11 @@ fn suites(d: &Dataset, p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32
             .into_iter()
             .filter(|(task, _)| d.suite_of(task) == suite)
             .fold((0, 0), |a, (_, t)| (a.0 + t.0, a.1 + t.1));
-        (n > 0).then(|| (c as f64 / n as f64, c, n))
+        if n > 0 {
+            Some((c as f64 / n as f64, c, n))
+        } else {
+            None
+        }
     };
     let mut names = d.suites();
     let stray = |i: &Item| {

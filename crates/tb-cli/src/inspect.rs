@@ -925,8 +925,11 @@ impl Cell {
         self.api.stats.duration_ms as f64 / self.count as f64
     }
     fn cost_per_trial(&self) -> Option<f64> {
-        self.cost_known
-            .then(|| self.api.stats.cost_usd / self.count as f64)
+        if self.cost_known {
+            Some(self.api.stats.cost_usd / self.count as f64)
+        } else {
+            None
+        }
     }
 }
 

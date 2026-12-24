@@ -96,7 +96,11 @@ pub struct Cell {
 
 impl Cell {
     pub fn rate(&self) -> Option<f64> {
-        (self.scored > 0).then(|| f64::from(self.passes) / f64::from(self.scored))
+        if self.scored > 0 {
+            Some(f64::from(self.passes) / f64::from(self.scored))
+        } else {
+            None
+        }
     }
 }
 

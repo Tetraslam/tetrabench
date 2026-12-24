@@ -655,7 +655,11 @@ fn task_row(s: &App, p: Paint, ti: usize, task: &str, in_matrix: bool) -> El {
         }
         r = r.child(cell(s, p, ti, ci, task, c, in_matrix));
     }
-    let overall = (scored > 0).then(|| f64::from(passes) / f64::from(scored));
+    let overall = if scored > 0 {
+        Some(f64::from(passes) / f64::from(scored))
+    } else {
+        None
+    };
     r.child(
         row()
             .w(MARGIN_W)
