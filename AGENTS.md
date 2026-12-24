@@ -1,51 +1,30 @@
-# Tetrabench Agent Contract
+# tetrabench
 
-## Session Start
+High-performance Rust-native agent evaluation engine, local daemon (`tbd`), CLI (`tb` / `tetrabench`), OpenTUI cockpit (`tb tui`), native Rune desktop app (`tb-app`), and personal benchmark suite.
 
-At the start of every session, read these files in order:
+## Stack
 
-1. the applicable global `AGENTS.md`;
-2. [README.md](README.md);
-3. [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md);
-4. [NOTES.md](NOTES.md).
+- **Core / CLI / Daemon**: Rust 2024 workspace, `tokio`, `axum`, `rusqlite` (WAL + FTS5), `reqwest` (`rustls-tls`), `clap`, `object_store` (Tigris/S3), `arrow`/`parquet` (ZSTD).
+- **Desktop UI**: `rune` + `rune-ui` (`~/Programming/rune-ui`, pinned rev `080b627`). Follow [BRIEF.md](BRIEF.md) strictly; verify headlessly via `--out` (never open live windows during automated checks).
+- **Terminal UI**: `opentui` (`0.9.17`, native Zig core fetched via `./scripts/fetch-opentui.sh`).
+- **Cloud Fan-Out**: Lean Python `modal_worker/` (only touched for detached Modal Sandboxes).
+- **Ecosystem**: `opa` (1Password Agents vault), `eventsd` (`127.0.0.1:4731`), `runs` (`metrics.jsonl` / `config.json` / `meta.json` compatibility), `ntfy` (`notify`), `opencode.db` read-only mining.
 
-Read questionnaire-meme.png.
+## Architecture & Contracts
 
-Inspect the repository state before editing. Apply the global Systems Design gate to pinned interfaces, lifecycle boundaries, canonical state, distributed mutation, destructive actions, and other high-blast-radius work.
+Read [SPEC.md](SPEC.md) before editing any crate interface or API route.
 
-## Planning Record
+- **Files are the contract**: runs write `run.json`, `metrics.jsonl`, `results.parquet`, and `trials/<task>/<attempt>/{trial.json,reward.json,trajectory.atif.json,agent.log,verifier.log,diff.patch}`.
+- **Harbor-format compatible, Harbor-Python free**: natively runs Harbor task directories (`task.toml`, `instruction.md`, `environment/`, `solution/`, `tests/`) on our Rust engines (`local-ns`, `docker`, `modal`, `ssh`, `plugin`).
+- **Secrets never serialize**: credentials resolved at runtime from `opa` / env / isolated native profiles never enter `run.json`, SQLite, trajectories, logs, or S3 artifacts.
+- **No slop, no compliance theater**: keep code lean, modular, strongly typed, and ridiculously fast. Prefer direct syscalls/sockets over subprocess spawning in hot paths.
 
-[IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md) is the canonical scope, decision, progress, and evidence record.
+## Verification
 
-- Update its current state, checklists, evidence, and blockers periodically during work and before every session ends.
-- Preserve completed and superseded information. Mark it completed or superseded instead of deleting it.
-- Keep stable IDs stable. Add new IDs rather than renumbering old ones.
-- Do not mark implementation complete without the stated acceptance evidence.
-- Surface correctness-critical unknowns as `unproven`.
+Run `./check` before committing:
+- `cargo fmt --all -- --check`
+- `cargo clippy --workspace --all-targets -- -D warnings`
+- `cargo test --workspace`
 
-## Notes
-
-[NOTES.md](NOTES.md) is append-only.
-
-- Add dated, timestamped, and provenanced entries. Each entry is append-only immediately after creation.
-- Correct an entry by appending a correction; never rewrite history.
-- Promote durable decisions into the plan while retaining the originating note.
-- Separate user-provided contracts, primary-source research, observations, and inference.
-
-## User Documentation
-
-[README.md](README.md) contains only verified user-facing behavior. Do not document planned commands, APIs, or capabilities as working. Keep design detail, progress, and unresolved evidence in the plan.
-
-Edit existing human-facing documentation in place. Preserve its facts, intent, voice, structure, links, and caveats, and inspect the old/new diff for loss. Rewrite only when requested or structurally necessary.
-
-## Change Discipline
-
-- Once the user authorizes an eval or calibration budget, continue paid attempts within each invocation's implemented cap without asking again. Stop only on success or when another recorded safety boundary blocks execution.
-- Prefer native Harbor, Modal, S3, and Docker mechanisms over custom control planes.
-- Do not add a custom run database.
-- Never deliberately serialize credentials into plans, receipts, logs, fixtures, or committed configuration.
-- Treat native Harbor logs and artifacts as sensitive private bytes; tetrabench guarantees only that it does not deliberately serialize credentials.
-- Keep submitter and controller storage credentials separate. Do not give child agent or verifier sandboxes S3 publication credentials.
-- Do not write controller code until E-019 proves child ID/tag observation through a supported Harbor v0.22.0 extension surface.
-- Preserve unrelated changes and use the smallest reviewable mutation.
-- Before ending work, run the strongest practical checks named by the current plan and record their evidence.
+For UI work in `tb-app`, render headless frames with `--out` and inspect them at 1:1.
+For benchmarks in `benchmarks/`, prove `oracle = 1.0`, `noop = 0.0`, and all mutants `= 0.0` before marking ready.

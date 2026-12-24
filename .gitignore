@@ -1,13 +1,14 @@
-# Python-generated files
+/target/
+/vendor/
+/tmp/
+/out/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
 __pycache__/
-*.py[oc]
-build/
-dist/
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv
-
-# Local agent and operator notes
-tmp/
+*.pyc
+.venv/
+.pytest_cache/
+.ruff_cache/
+node_modules/

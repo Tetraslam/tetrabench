@@ -1,0 +1,106 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/tb-core",
+    "crates/tb-engines",
+    "crates/tb-harnesses",
+    "crates/tb-graders",
+    "crates/tb-mine",
+    "crates/tb-daemon",
+    "crates/tb-cli",
+    "crates/tb-tui",
+    "crates/tb-app",
+]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/Tetraslam/tetrabench"
+authors = ["Shresht Bhowmick <tetraslam>"]
+
+[workspace.dependencies]
+# Internal workspace crates
+tb-core = { path = "crates/tb-core" }
+tb-engines = { path = "crates/tb-engines" }
+tb-harnesses = { path = "crates/tb-harnesses" }
+tb-graders = { path = "crates/tb-graders" }
+tb-mine = { path = "crates/tb-mine" }
+tb-daemon = { path = "crates/tb-daemon" }
+tb-tui = { path = "crates/tb-tui" }
+
+# Native GPU desktop UI (exact rev used by ~/Programming/rune-ui & runefin)
+rune-ui = { path = "../rune-ui/crates/rune-ui" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["tooling", "png", "jpeg", "webp", "embedded-fonts", "desktop-shell", "virtual-list", "text-edit", "text-selection", "layer-effects", "animated", "icons", "svg", "svg-raster", "a11y-tree", "accessibility", "retained-paint", "partial-damage", "cpu-boot", "wayland-csd-frame", "wayland-csd-title", "x11"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["extra-widgets"] }
+
+# Native TUI (same version as ~/Programming/runs)
+opentui = { version = "=0.9.17", features = ["tokio"] }
+
+# Core Rust ecosystem
+anyhow = "1"
+arrow-array = "60.2"
+arrow-schema = "60.2"
+async-stream = "0.3"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+base64 = "0.22"
+bytes = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
+dirs = "6"
+flate2 = "1.1"
+futures-util = "0.3"
+globset = "0.4"
+hex = "0.4"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio", "client-legacy"] }
+libc = "0.2"
+object_store = { version = "0.14", features = ["aws"] }
+parquet = { version = "60.2", default-features = false, features = ["arrow", "zstd"] }
+rayon = "1.10"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tar = { version = "0.4", default-features = false }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+toml = "1"
+tower-http = { version = "0.7", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+url = "2"
+urlencoding = "2"
+uuid = { version = "1", features = ["v4", "v7"] }
+walkdir = "2"
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+opt-level = 2
+
+[profile.dev.package.rune-ui]
+opt-level = 3
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+await_holding_lock = "deny"
+await_holding_refcell_ref = "deny"
+dbg_macro = "deny"
