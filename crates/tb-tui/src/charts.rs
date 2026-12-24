@@ -185,7 +185,11 @@ pub(crate) fn cells(trials: &[TrialRecord]) -> Vec<Cell> {
         .zip(names)
         .map(|((mut cell, costed, cost), label)| {
             cell.label = label;
-            cell.cost = (costed.n > 0).then(|| cost / costed.n as f64);
+            cell.cost = if costed.n > 0 {
+                Some(cost / costed.n as f64)
+            } else {
+                None
+            };
             cell.wall.sort_by(f64::total_cmp);
             cell
         })
