@@ -133,7 +133,10 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
             "Trajectory",
             &[
                 (&["F"], "Follow a live trial"),
+                (&["[", "]"], "Prev, next rollout"),
                 (&[",", "."], "Prev, next attempt"),
+                (&["<", ">"], "Newer, older run"),
+                (&["B"], "Rollouts rail"),
             ],
         ),
         (

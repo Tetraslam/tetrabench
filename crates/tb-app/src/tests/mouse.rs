@@ -36,6 +36,13 @@ fn click(rt: &mut Rt, key: &str) {
     rt.frame(DT);
 }
 
+/// [`click`] on the element keyed `key` inside `ancestor`.
+#[track_caller]
+fn click_in(rt: &mut Rt, ancestor: &str, key: &str) {
+    let path = inside(rt, ancestor, key);
+    click(rt, &path);
+}
+
 fn click_at(rt: &mut Rt, x: f32, y: f32) {
     rt.pointer_move(x, y);
     rt.pointer_down(x, y);
@@ -456,6 +463,118 @@ fn follow_pauses_and_resumes_by_click_as_f_does() {
     click(&mut mouse, &format!("step-{earlier}"));
     assert!(!mouse.state.traj.follow);
     assert_eq!(mouse.state.traj.step, earlier);
+}
+
+#[test]
+fn a_rollout_row_opens_its_rollout_as_the_brackets_do() {
+    let (mut mouse, mut keys) = (at(View::Trajectory), at(View::Trajectory));
+    let (run, first) = mouse
+        .state
+        .traj
+        .trial
+        .expect("the fixture opens on a trial");
+    for i in [first + 1, first + 2, first + 1] {
+        let by = if i > mouse.state.traj.trial.unwrap().1 {
+            ']'
+        } else {
+            '['
+        };
+        click_in(&mut mouse, "rollouts", &format!("rollout-{i}"));
+        assert!(press(&mut keys, &ch(by)));
+        assert_eq!(mouse.state.traj.trial, Some((run, i)));
+        assert!(barred(&mouse, &format!("rollout-{i}")));
+        assert_eq!(state(&mouse), state(&keys));
+        // The header names what was opened, and its steps are the ones drawn.
+        let t = &mouse.state.data.runs[run].trials[i];
+        assert!(says(&mouse, &t.rec.task_id));
+        assert!(says(&mouse, &format!("attempt {} of", t.rec.attempt)));
+        assert_eq!(mouse.state.traj.step, 0);
+    }
+    // The tab in hand is kept, as when flipping attempts.
+    click(&mut mouse, "traj-tabs/tab-verifier");
+    click_in(&mut mouse, "rollouts", &format!("rollout-{first}"));
+    assert_eq!(mouse.state.traj.trial, Some((run, first)));
+    assert_eq!(mouse.state.traj.tab, Tab::Verifier);
+}
+
+#[test]
+fn a_live_rollout_row_opens_following_and_the_run_arrows_change_run() {
+    let mut rt = at(View::Trajectory);
+    let (run, _) = rt.state.traj.trial.unwrap();
+    // The arrows walk to the run that is running; its live rollout is the one it opens on.
+    let (live_run, live) = live_trial(&rt.state);
+    while rt.state.traj.trial.unwrap().0 != live_run {
+        let before = rt.state.traj.trial;
+        let arrow = if live_run < before.unwrap().0 {
+            "traj-run-prev"
+        } else {
+            "traj-run-next"
+        };
+        click_in(&mut rt, "rollouts", arrow);
+        assert_ne!(rt.state.traj.trial, before, "{arrow} moved");
+    }
+    assert_ne!(live_run, run, "the fixture opens on a finished run");
+    assert_eq!(rt.state.runs.run, live_run);
+    assert_eq!(rt.state.traj.trial, Some((live_run, live)));
+    assert!(rt.state.traj.follow, "a live rollout opens following");
+    assert!(shown(&rt, "activity"));
+    assert!(
+        found(&rt, &format!("rollout-{live}"))
+            .iter()
+            .any(|e| e.visible[3] > 8.0),
+        "the rail scrolls to the open rollout"
+    );
+
+    // A finished row in the same rail stops following; the live row starts it again.
+    let done = (0..live)
+        .rev()
+        .find(|&i| {
+            found(&rt, &format!("rollout-{i}"))
+                .iter()
+                .any(|e| e.visible[3] > 8.0)
+        })
+        .expect("a finished rollout is on screen");
+    click_in(&mut rt, "rollouts", &format!("rollout-{done}"));
+    assert_eq!(rt.state.traj.trial, Some((live_run, done)));
+    assert!(!rt.state.traj.follow && !shown(&rt, "activity"));
+    click_in(&mut rt, "rollouts", &format!("rollout-{live}"));
+    assert_eq!(rt.state.traj.trial, Some((live_run, live)));
+    assert!(rt.state.traj.follow);
+}
+
+#[test]
+fn the_rail_hides_and_the_header_switcher_steps_and_brings_it_back() {
+    let (mut mouse, mut keys) = (at(View::Trajectory), at(View::Trajectory));
+    let (run, first) = mouse.state.traj.trial.unwrap();
+    click_in(&mut mouse, "rollouts", "rollouts-hide");
+    type_keys(&mut keys, "b");
+    assert!(mouse.state.traj.rail_hidden && keys.state.traj.rail_hidden);
+    assert!(!shown(&mouse, "rollouts") && shown(&mouse, "rollout-switcher"));
+    click(&mut mouse, "rollout-switcher/rollout-next");
+    type_keys(&mut keys, "]");
+    assert_eq!(mouse.state.traj.trial, Some((run, first + 1)));
+    assert_eq!(state(&mouse), state(&keys));
+    click(&mut mouse, "rollout-switcher/rollout-prev");
+    assert_eq!(mouse.state.traj.trial, Some((run, first)));
+    click(&mut mouse, "rollout-switcher/rollouts-show");
+    assert!(!mouse.state.traj.rail_hidden && shown(&mouse, "rollouts"));
+}
+
+#[test]
+fn jump_to_live_resumes_following_as_f_does() {
+    let mut app = App::demo();
+    let (r, t) = live_trial(&app);
+    app.view = View::Trajectory;
+    app.traj.open(r, t, true);
+    let mut rt = open(app);
+    assert!(!shown(&rt, "jump-live"));
+    let earlier = earlier_step(&rt);
+    click(&mut rt, &format!("step-{earlier}"));
+    assert!(!rt.state.traj.follow);
+    click(&mut rt, "activity/jump-live");
+    assert!(rt.state.traj.follow && !shown(&rt, "jump-live"));
+    let n = rt.state.data.runs[r].trials[t].steps.len();
+    assert_eq!(rt.state.traj.step.min(n - 1), n - 1);
 }
 
 /// A drawn step other than the newest.

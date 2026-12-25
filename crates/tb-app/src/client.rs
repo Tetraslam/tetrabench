@@ -96,6 +96,10 @@ pub enum Msg {
         trial_id: String,
         log: String,
     },
+    AgentLog {
+        trial_id: String,
+        log: String,
+    },
     Tasks(TasksResponse),
     Checked(Vec<TaskCheckResult>),
     /// A check never produced results, so nothing is being checked any more.
@@ -617,7 +621,15 @@ impl Api {
                 log,
             });
         };
-        tokio::join!(steps, diff, log);
+        let agent = async {
+            let url = format!("{path}/logs?stream=agent&tail=400");
+            let got = or_empty(self.text(self.get(&url)).await);
+            self.deliver(&format!("agent log {id}"), got, |log| Msg::AgentLog {
+                trial_id: id.to_owned(),
+                log,
+            });
+        };
+        tokio::join!(steps, diff, log, agent);
     }
 
     async fn handle(&self, req: Req) {
@@ -840,15 +852,26 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
         }
         Msg::Run(detail, trials) => {
             reshape(app, |data| fold_run(data, *detail, trials));
+            trajectory::on_run(app, tx);
             trajectory::find::arrived(app, tx);
         }
         Msg::Trajectory { trial_id, steps } => {
             if let Some(t) = trial_mut(&mut app.data, &trial_id) {
                 let last = steps.last().map_or(0, |s| s.step_id);
-                let streamed = std::mem::replace(&mut t.steps, steps);
+                let mut streamed = std::mem::replace(&mut t.steps, steps);
+                // The stream may have filled the newest step in further than the file had it.
+                if let Some(at) = streamed.iter().position(|s| s.step_id == last)
+                    && let Some(tail) = t.steps.last_mut()
+                    && crate::data::step_weight(&streamed[at]) > crate::data::step_weight(tail)
+                {
+                    *tail = streamed.remove(at);
+                }
                 // Steps that streamed in while the fetch was in flight.
                 t.steps
                     .extend(streamed.into_iter().filter(|s| s.step_id > last));
+                if t.live() {
+                    t.fold_step_metrics();
+                }
                 t.steps_loaded = true;
             }
             trajectory::find::arrived(app, tx);
@@ -861,6 +884,14 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
         Msg::VerifierLog { trial_id, log } => {
             if let Some(t) = trial_mut(&mut app.data, &trial_id) {
                 t.verifier_log = log;
+            }
+        }
+        Msg::AgentLog { trial_id, log } => {
+            // A live attempt's stream may already be past where the file was when it was read.
+            if let Some(t) = trial_mut(&mut app.data, &trial_id)
+                && (!t.live() || log.len() >= t.agent_log.len())
+            {
+                t.agent_log = log;
             }
         }
         Msg::Tasks(resp) => {
@@ -1021,12 +1052,23 @@ fn on_event(app: &mut App, ev: DaemonEvent, tx: &mut Tx) {
             let Some(at) = locate(&app.data, &run_id, &trial_id) else {
                 return;
             };
-            let steps = &mut app.data.runs[at.0].trials[at.1].steps;
-            if steps.iter().rev().any(|s| s.step_id == step.step_id) {
-                return;
+            let trial = &mut app.data.runs[at.0].trials[at.1];
+            // A harness opens a step empty and fills it in under the same id: reasoning, calls,
+            // output, then what it cost. Each event is the whole step so far and replaces the last.
+            match trial.steps.iter().rposition(|s| s.step_id <= step.step_id) {
+                Some(i) if trial.steps[i].step_id == step.step_id => trial.steps[i] = *step,
+                after => trial.steps.insert(after.map_or(0, |i| i + 1), *step),
             }
-            let after = steps.iter().rposition(|s| s.step_id < step.step_id);
-            steps.insert(after.map_or(0, |i| i + 1), *step);
+            // A step is proof the agent is running, whatever the record last said.
+            if matches!(
+                trial.rec.status,
+                TrialStatus::Queued | TrialStatus::Preparing
+            ) {
+                trial.rec.status = TrialStatus::RunningAgent;
+            }
+            if trial.live() {
+                trial.fold_step_metrics();
+            }
             if app.traj.trial == Some(at) {
                 trajectory::on_stream(app, tx);
             }
@@ -1034,18 +1076,27 @@ fn on_event(app: &mut App, ev: DaemonEvent, tx: &mut Tx) {
         DaemonEvent::TrialLog {
             run_id,
             trial_id,
-            stream: LogStream::Verifier,
+            stream,
             line,
         } => {
-            if let Some((r, t)) = locate(&app.data, &run_id, &trial_id) {
-                let log = &mut app.data.runs[r].trials[t].verifier_log;
-                if !log.is_empty() && !log.ends_with('\n') {
-                    log.push('\n');
+            let Some(at) = locate(&app.data, &run_id, &trial_id) else {
+                return;
+            };
+            let trial = &mut app.data.runs[at.0].trials[at.1];
+            match stream {
+                LogStream::Verifier => {
+                    let log = &mut trial.verifier_log;
+                    if !log.is_empty() && !log.ends_with('\n') {
+                        log.push('\n');
+                    }
+                    log.push_str(&line);
                 }
-                log.push_str(&line);
+                LogStream::Agent => trial.push_agent_log(&line),
+            }
+            if app.traj.trial == Some(at) {
+                trajectory::on_log(app, tx);
             }
         }
-        DaemonEvent::TrialLog { .. } => {}
         DaemonEvent::PoolUpdated(stats) => set_pool(&mut app.data, &stats),
     }
 }
@@ -1231,7 +1282,29 @@ fn carry(old: Trial, rec: TrialRecord) -> Trial {
             ..Trial::default()
         };
     }
+    let mut rec = rec;
+    // The stream runs ahead of a fetched record: a live attempt keeps the furthest phase and the
+    // most spend either has said, until the daemon's final word.
+    if old.live() && !rec.status.is_terminal() {
+        if phase(old.rec.status) > phase(rec.status) {
+            rec.status = old.rec.status;
+        }
+        rec.tokens_in = rec.tokens_in.max(old.rec.tokens_in);
+        rec.tokens_out = rec.tokens_out.max(old.rec.tokens_out);
+        rec.tokens_cache_read = rec.tokens_cache_read.max(old.rec.tokens_cache_read);
+        rec.cost_usd = rec.cost_usd.max(old.rec.cost_usd);
+    }
     Trial { rec, ..old }
+}
+
+/// How far along a live attempt is.
+fn phase(status: TrialStatus) -> u8 {
+    match status {
+        TrialStatus::Preparing => 1,
+        TrialStatus::RunningAgent => 2,
+        TrialStatus::Grading => 3,
+        _ => 0,
+    }
 }
 
 fn count(n: usize) -> u32 {
@@ -1860,10 +1933,14 @@ mod tests {
 
         // Pages are followed, ids are escaped, and a log that is not there yet is empty.
         bridge.send(Req::LoadTrial("t/1".into()));
-        let got = until(&bridge, |m| m.len() == 3);
+        let got = until(&bridge, |m| m.len() == 4);
         assert!(has(
             &got,
             |m| matches!(m, Msg::Trajectory { steps, .. } if steps.len() == 3)
+        ));
+        assert!(has(
+            &got,
+            |m| matches!(m, Msg::AgentLog { log, .. } if log.is_empty())
         ));
         assert!(has(
             &got,
@@ -2214,6 +2291,232 @@ mod tests {
         );
         let t = &app.data.runs[0].trials[0];
         assert!(t.steps.is_empty() && t.verifier_log.is_empty() && t.live());
+    }
+
+    /// One OpenCode step as it streams: opened empty, then the same id again with more in it.
+    fn opencode_step(id: u64, stage: u8) -> Msg {
+        let mut step = AtifStep {
+            step_id: id,
+            source: tb_core::StepSource::Agent,
+            message: Value::String(String::new()),
+            ..Default::default()
+        };
+        if stage >= 1 {
+            step.reasoning_content = Some("The README names the entry point.".into());
+            step.tool_calls = vec![tb_core::ToolCall {
+                tool_call_id: format!("call-{id}"),
+                function_name: "read".into(),
+                arguments: json!({ "path": "/workspace/README.md" }),
+                ..Default::default()
+            }];
+        }
+        if stage >= 2 {
+            step.observation = Some(tb_core::Observation {
+                results: vec![tb_core::ObservationResult {
+                    source_call_id: Some(format!("call-{id}")),
+                    content: "# marquee".into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+            step.metrics = Some(tb_core::StepMetrics {
+                prompt_tokens: Some(8_000),
+                completion_tokens: Some(200),
+                cached_tokens: Some(6_000),
+                cost_usd: Some(0.004),
+                ..Default::default()
+            });
+        }
+        event(DaemonEvent::TrialStep {
+            run_id: "r".into(),
+            trial_id: "t".into(),
+            step: Box::new(step),
+        })
+    }
+
+    #[test]
+    fn an_opencode_step_fills_in_under_one_id_and_the_trial_comes_alive() {
+        let mut app = app();
+        let preparing = record("r", "t", TrialStatus::Preparing);
+        fold(
+            &mut app,
+            [
+                event(DaemonEvent::TrialStarted(Box::new(preparing.clone()))),
+                // step_start: nothing in it yet.
+                opencode_step(1, 0),
+            ],
+        );
+        let t = &app.data.runs[0].trials[0];
+        assert_eq!(t.steps.len(), 1);
+        assert!(crate::data::step_blank(&t.steps[0]));
+        assert_eq!(
+            t.rec.status,
+            TrialStatus::RunningAgent,
+            "a step is the agent running"
+        );
+
+        // reasoning and tool_use, then step_finish with what it cost: the same step each time.
+        fold(&mut app, [opencode_step(1, 1)]);
+        let t = &app.data.runs[0].trials[0];
+        assert_eq!(step_ids(&app, "t"), [1]);
+        assert!(!crate::data::step_blank(&t.steps[0]));
+        assert_eq!(t.steps[0].kind(), StepKind::ToolCall);
+        assert_eq!(t.steps[0].tool_name(), Some("read"));
+        assert_eq!(t.rec.cost_usd, 0.0);
+
+        fold(&mut app, [opencode_step(1, 2)]);
+        let t = &app.data.runs[0].trials[0];
+        assert_eq!(step_ids(&app, "t"), [1]);
+        assert!(t.steps[0].observation.is_some() && t.steps[0].reasoning_content.is_some());
+        assert_eq!((t.rec.tokens_in, t.rec.tokens_out), (8_000, 200));
+        assert_eq!(t.rec.tokens_cache_read, 6_000);
+        assert!((t.rec.cost_usd - 0.004).abs() < 1e-12);
+
+        // The same event again changes nothing; the next step adds to the totals.
+        fold(
+            &mut app,
+            [
+                opencode_step(1, 2),
+                opencode_step(2, 0),
+                opencode_step(2, 2),
+            ],
+        );
+        let t = &app.data.runs[0].trials[0];
+        assert_eq!(step_ids(&app, "t"), [1, 2]);
+        assert_eq!((t.rec.tokens_in, t.rec.tokens_out), (16_000, 400));
+        assert!((t.rec.cost_usd - 0.008).abs() < 1e-12);
+
+        // A record read before the first step, delivered after, takes nothing back.
+        fold(
+            &mut app,
+            [Msg::Run(
+                detail("r", T0, RunStatus::Running),
+                vec![preparing],
+            )],
+        );
+        let t = &app.data.runs[0].trials[0];
+        assert_eq!(t.rec.status, TrialStatus::RunningAgent);
+        assert_eq!(t.rec.tokens_in, 16_000);
+        assert_eq!(t.steps.len(), 2);
+
+        // A fetch that caught step 2 still empty does not undo what the stream filled in.
+        let Msg::Event(ev) = opencode_step(2, 0) else {
+            unreachable!()
+        };
+        let DaemonEvent::TrialStep { step: empty, .. } = *ev else {
+            unreachable!()
+        };
+        let first = app.data.runs[0].trials[0].steps[0].clone();
+        fold(
+            &mut app,
+            [Msg::Trajectory {
+                trial_id: "t".into(),
+                steps: vec![first, *empty],
+            }],
+        );
+        let t = &app.data.runs[0].trials[0];
+        assert_eq!(step_ids(&app, "t"), [1, 2]);
+        assert!(t.steps.iter().all(|s| !crate::data::step_blank(s)));
+
+        // The daemon's final word replaces the running totals.
+        let done = TrialRecord {
+            tokens_in: 20_000,
+            cost_usd: 0.01,
+            ..record("r", "t", TrialStatus::Passed)
+        };
+        fold(
+            &mut app,
+            [event(DaemonEvent::TrialFinished(Box::new(done)))],
+        );
+        let t = &app.data.runs[0].trials[0];
+        assert_eq!(
+            (t.rec.status, t.rec.tokens_in),
+            (TrialStatus::Passed, 20_000)
+        );
+        assert_eq!(t.steps.len(), 2);
+    }
+
+    #[test]
+    fn agent_output_streams_into_the_log_and_stays_bounded() {
+        let mut app = app();
+        let line = |text: &str| {
+            event(DaemonEvent::TrialLog {
+                run_id: "r".into(),
+                trial_id: "t".into(),
+                stream: LogStream::Agent,
+                line: text.into(),
+            })
+        };
+        fold(
+            &mut app,
+            [
+                event(DaemonEvent::TrialStarted(Box::new(record(
+                    "r",
+                    "t",
+                    TrialStatus::RunningAgent,
+                )))),
+                line("$ pytest -q"),
+                line("3 passed"),
+            ],
+        );
+        let t = &app.data.runs[0].trials[0];
+        assert_eq!(t.agent_log, "$ pytest -q\n3 passed");
+        assert!(t.verifier_log.is_empty());
+
+        // A long session keeps its newest lines, cut on a line.
+        let long = "x".repeat(1_000);
+        fold(&mut app, (0..600).map(|_| line(&long)));
+        fold(&mut app, [line("the last line")]);
+        let t = &app.data.runs[0].trials[0];
+        assert!(t.agent_log.len() <= crate::data::AGENT_LOG_CAP);
+        assert!(t.agent_log.ends_with("the last line"));
+        assert!(t.agent_log.starts_with('x') && !t.agent_log.contains("pytest"));
+
+        // The file's tail replaces the stream once the attempt is over, not while it is ahead.
+        let tail = |log: &str| Msg::AgentLog {
+            trial_id: "t".into(),
+            log: log.into(),
+        };
+        fold(&mut app, [tail("older")]);
+        assert!(
+            app.data.runs[0].trials[0]
+                .agent_log
+                .ends_with("the last line")
+        );
+        fold(
+            &mut app,
+            [
+                event(DaemonEvent::TrialFinished(Box::new(record(
+                    "r",
+                    "t",
+                    TrialStatus::Failed,
+                )))),
+                tail("whole"),
+            ],
+        );
+        assert_eq!(app.data.runs[0].trials[0].agent_log, "whole");
+    }
+
+    #[test]
+    fn a_live_attempts_clock_runs_from_its_start() {
+        let mut t = Trial {
+            rec: record("r", "t", TrialStatus::Preparing),
+            ..Trial::default()
+        };
+        let start = unix(Some(T0)).unwrap();
+        assert_eq!(t.elapsed_ms(start + 42), 42_000);
+        // Not started by the record: the first step's time stands in.
+        t.rec.started_at = None;
+        assert_eq!(t.elapsed_ms(start + 42), 0);
+        t.steps.push(AtifStep {
+            timestamp: Some(T0.into()),
+            ..step(1)
+        });
+        assert_eq!(t.elapsed_ms(start + 7), 7_000);
+        // Finished: what the record measured, whatever the clock says.
+        t.rec.status = TrialStatus::Passed;
+        t.rec.agent_ms = 3_000;
+        assert_eq!(t.elapsed_ms(start + 900), 3_000);
     }
 
     #[test]

@@ -10,11 +10,17 @@ pub mod scheduler;
 pub mod sync;
 mod trial;
 
-use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt, sync::Arc, time::Instant};
+use std::{
+    collections::HashMap,
+    fs::DirBuilder,
+    os::unix::fs::DirBuilderExt,
+    sync::{Arc, RwLock},
+    time::Instant,
+};
 
 use anyhow::Result;
 pub use routes::router;
-use tb_core::{DaemonEvent, DiscoverOptions, RunRecord, TbConfig};
+use tb_core::{AtifStep, DaemonEvent, DiscoverOptions, RunRecord, TbConfig};
 use tb_engines::EngineRegistry;
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +36,7 @@ pub struct Daemon {
     pub events: broadcast::Sender<DaemonEvent>,
     pub shutdown: CancellationToken,
     pub scheduler: scheduler::Scheduler,
+    live_steps: RwLock<HashMap<String, Vec<AtifStep>>>,
     started: Instant,
     sync: sync::SyncService,
     notifications: TaskTracker,
@@ -57,6 +64,7 @@ impl Daemon {
             events: broadcast::channel(2048).0,
             shutdown: CancellationToken::new(),
             scheduler: scheduler::Scheduler::default(),
+            live_steps: RwLock::default(),
             started,
             sync: sync::SyncService::default(),
             notifications: TaskTracker::new(),

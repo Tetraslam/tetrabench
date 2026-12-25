@@ -150,6 +150,17 @@ fn spec() -> AppSpec<App> {
                 scene_view(s, View::Trajectory);
                 views::trajectory::scene_live(s);
             }),
+            ("live-paused", |s| {
+                scene_view(s, View::Trajectory);
+                views::trajectory::scene_live(s);
+                s.traj.follow = false;
+                s.traj.step = 2;
+            }),
+            ("live-logs", |s| {
+                scene_view(s, View::Trajectory);
+                views::trajectory::scene_live(s);
+                views::trajectory::scene_agent_output(s);
+            }),
             ("cancel", |s| {
                 scene_view(s, View::Runs);
                 let mut tx = Tx::default();

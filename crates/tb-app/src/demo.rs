@@ -1379,6 +1379,7 @@ fn build_run(cast: &Cast) -> Run {
                     unified(def.file, patch)
                 },
                 verifier_log: rw.as_ref().map(verifier_log).unwrap_or_default(),
+                agent_log: String::new(),
             });
             if done {
                 offset += (agent_ms / 1000 / 4) as i64;

@@ -239,7 +239,9 @@ async fn http_completion(events: &mut reqwest::Response) -> Result<RunSummary> {
                 continue;
             };
             match serde_json::from_slice(data)? {
-                DaemonEvent::TrialStarted(_) => started = Instant::now(),
+                DaemonEvent::TrialStarted(t) if t.status == TrialStatus::Preparing => {
+                    started = Instant::now();
+                }
                 DaemonEvent::TrialFinished(t) => eprintln!(
                     "{} HTTP trial.started -> trial.finished {:?}",
                     t.task_id,
@@ -472,7 +474,9 @@ async fn cancel_and_resume_over_http() {
     let mut started = async || {
         timeout(LIMIT, async {
             loop {
-                if let DaemonEvent::TrialStarted(trial) = events.recv().await.unwrap() {
+                if let DaemonEvent::TrialStarted(trial) = events.recv().await.unwrap()
+                    && trial.status == TrialStatus::Preparing
+                {
                     break trial.trial_id;
                 }
             }

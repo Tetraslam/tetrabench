@@ -42,11 +42,67 @@ pub struct Trial {
     pub steps_loaded: bool,
     pub diff: String,
     pub verifier_log: String,
+    /// The tail of what the agent's process printed, as it streamed in.
+    pub agent_log: String,
+}
+
+/// The most of an agent's output kept in memory; the artifact on disk has the rest.
+pub const AGENT_LOG_CAP: usize = 256 * 1024;
+
+fn unix_of(at: Option<&str>) -> Option<i64> {
+    Some(chrono::DateTime::parse_from_rfc3339(at?).ok()?.timestamp())
 }
 
 impl Trial {
     pub fn wall_ms(&self) -> u64 {
         self.rec.setup_ms + self.rec.agent_ms + self.rec.verify_ms
+    }
+
+    /// Wall time as of `now_unix`: a live attempt's clock runs from its start (or its first
+    /// step, when the daemon has not said when it started), a finished one reads its record.
+    pub fn elapsed_ms(&self, now_unix: i64) -> u64 {
+        let wall = self.wall_ms();
+        if !self.live() {
+            return wall;
+        }
+        let first = || self.steps.first().and_then(|s| s.timestamp.as_deref());
+        let since = unix_of(self.rec.started_at.as_deref()).or_else(|| unix_of(first()));
+        let running = since.map_or(0, |at| (now_unix - at).max(0) as u64 * 1000);
+        wall.max(running)
+    }
+
+    /// Appends streamed agent output, keeping the newest [`AGENT_LOG_CAP`] bytes whole-line.
+    pub fn push_agent_log(&mut self, line: &str) {
+        let log = &mut self.agent_log;
+        if !log.is_empty() && !log.ends_with('\n') {
+            log.push('\n');
+        }
+        log.push_str(line);
+        if log.len() > AGENT_LOG_CAP {
+            let mut cut = log.len() - AGENT_LOG_CAP * 3 / 4;
+            while !log.is_char_boundary(cut) {
+                cut += 1;
+            }
+            let cut = log[cut..].find('\n').map_or(cut, |i| cut + i + 1);
+            log.drain(..cut);
+        }
+    }
+
+    /// Takes the live totals its steps add up to, never below what the record already says:
+    /// the daemon prices an attempt when it ends, the steps say what it has spent so far.
+    pub fn fold_step_metrics(&mut self) {
+        let (mut tin, mut tout, mut cached, mut cost) = (0u64, 0u64, 0u64, 0.0f64);
+        for m in self.steps.iter().filter_map(|s| s.metrics.as_ref()) {
+            tin += m.prompt_tokens.unwrap_or(0);
+            tout += m.completion_tokens.unwrap_or(0);
+            cached += m.cached_tokens.unwrap_or(0);
+            cost += m.cost_usd.unwrap_or(0.0);
+        }
+        let rec = &mut self.rec;
+        rec.tokens_in = rec.tokens_in.max(tin);
+        rec.tokens_out = rec.tokens_out.max(tout);
+        rec.tokens_cache_read = rec.tokens_cache_read.max(cached);
+        rec.cost_usd = rec.cost_usd.max(cost);
     }
 
     pub fn live(&self) -> bool {
@@ -570,6 +626,24 @@ pub fn call_args(v: &serde_json::Value) -> String {
         }
     }
     lines.join("\n")
+}
+
+/// A step with nothing in it yet: the harness opened it and the model has not answered.
+pub fn step_blank(step: &AtifStep) -> bool {
+    let no_message = match &step.message {
+        serde_json::Value::Null => true,
+        serde_json::Value::String(m) => m.trim().is_empty(),
+        serde_json::Value::Array(parts) => parts.is_empty(),
+        _ => false,
+    };
+    let no_reasoning = (step.reasoning_content.as_deref()).is_none_or(|r| r.trim().is_empty());
+    let no_output = (step.observation.as_ref()).is_none_or(|o| o.results.is_empty());
+    no_message && no_reasoning && step.tool_calls.is_empty() && no_output
+}
+
+/// How much a step says, to tell a filled-in copy of it from the placeholder it replaces.
+pub fn step_weight(step: &AtifStep) -> usize {
+    step_text(step).len() + usize::from(step.metrics.is_some())
 }
 
 pub fn step_duration_ms(step: &AtifStep) -> Option<u64> {

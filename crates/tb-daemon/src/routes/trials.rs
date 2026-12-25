@@ -68,7 +68,7 @@ fn count_files(mut patch: impl BufRead) -> std::io::Result<u64> {
     Ok(count)
 }
 
-/// A trial that has not written its trajectory yet has no steps.
+/// The finalized file supersedes any in-flight parser snapshot.
 pub async fn trajectory(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -76,16 +76,36 @@ pub async fn trajectory(
 ) -> ApiResult<Json<TrajectoryResponse>> {
     let page = blocking(move || {
         let (_, layout) = find(&state, &id)?;
-        let Some(mut file) = open(&state, layout.trajectory_json())? else {
-            return Ok(TrajectoryResponse::default());
-        };
-        let mut json = Vec::new();
-        file.read_to_end(&mut json)?;
         let page = Page {
             offset: query.offset.unwrap_or(0),
             // An empty page would point back at itself.
             limit: query.limit.unwrap_or(DEFAULT_STEPS).clamp(1, MAX_STEPS),
         };
+        let mut file = match open(&state, layout.trajectory_json())? {
+            Some(file) => file,
+            None => {
+                if let Some(steps) = state
+                    .live_steps
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&id)
+                {
+                    let start = page.offset.min(steps.len());
+                    let end = start.saturating_add(page.limit).min(steps.len());
+                    return Ok(TrajectoryResponse {
+                        steps: steps[start..end].to_vec(),
+                        next_offset: (end < steps.len()).then_some(end),
+                    });
+                }
+                // Finalization may have retired the live entry since the first open.
+                let Some(file) = open(&state, layout.trajectory_json())? else {
+                    return Ok(TrajectoryResponse::default());
+                };
+                file
+            }
+        };
+        let mut json = Vec::new();
+        file.read_to_end(&mut json)?;
         Ok(page.read(&json)?)
     });
     Ok(Json(page.await?))

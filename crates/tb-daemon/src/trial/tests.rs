@@ -113,7 +113,17 @@ echo "{\"reward\":$r}" >/logs/verifier/reward.json
             ..Default::default()
         };
         let layout = RunLayout::new(self.config.runs_dir(), "r1")?.trial("t1")?;
-        execute(state, &run, &mut trial, &self.task, &layout, bundle, token).await?;
+        execute(
+            state.clone(),
+            &run,
+            &mut trial,
+            &self.task,
+            &layout,
+            bundle,
+            token,
+        )
+        .await?;
+        assert!(state.live_steps.read().unwrap().is_empty());
         assert!(trial.status.is_terminal() && trial.ended_at.is_some());
         let mut seen = Vec::new();
         while let Ok(event) = events.try_recv() {

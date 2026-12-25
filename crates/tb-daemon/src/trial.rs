@@ -1,6 +1,6 @@
 //! One trial, start to finish: agent sandbox, live stream, snapshot, separate verifier.
 //!
-//! The scheduler owns the queue, `trial.json`, metrics and the started/finished events.
+//! The scheduler owns the queue, `trial.json`, metrics and the initial/terminal events.
 //! This module owns everything between: it fills in the [`TrialRecord`] and writes the
 //! logs, trajectory, diff and artifacts next to it.
 //!
@@ -192,6 +192,8 @@ impl Job<'_> {
                 trial, &*sandbox, &engine, &launch, &scratch, &mut live, limit, started,
             ))
             .await;
+        // A cancelled work future may leave a blocking SQLite write in flight.
+        live.flush_update().await;
         if engine.kind() == "docker" && launch.has_credentials() {
             sandbox
                 .destroy_and_wait()
@@ -219,7 +221,8 @@ impl Job<'_> {
             );
         }
 
-        self.phase(trial, TrialStatus::Grading).await;
+        live.phase(trial, TrialStatus::Grading).await;
+        drop(live);
         let verifier = self.verifier_engine(&engine)?;
         // Docker uploads an immutable snapshot. Only judges need the patch
         // before grading, so overlap Git and verifier startup for other tasks.
@@ -312,9 +315,9 @@ impl Job<'_> {
         let mut exec = command.exec;
         exec.timeout_secs = limit;
         trial.setup_ms = (started.elapsed().as_millis() as u64).max(1);
-        self.phase(trial, TrialStatus::RunningAgent).await;
+        live.phase(trial, TrialStatus::RunningAgent).await;
         let began = Instant::now();
-        let output = live.run(sandbox, exec).await;
+        let output = live.run(sandbox, exec, trial, began).await;
         trial.agent_ms = (began.elapsed().as_millis() as u64).max(1);
         let output = output.context("agent process")?;
         trial.exit_code = Some(output.exit_code);
@@ -428,12 +431,6 @@ impl Job<'_> {
         })
         .await;
         Ok(())
-    }
-
-    async fn phase(&self, trial: &mut TrialRecord, status: TrialStatus) {
-        trial.status = status;
-        let (state, trial) = (self.state.clone(), trial.clone());
-        index(move || state.db.upsert_trial(&trial)).await;
     }
 
     /// Dropping the work is safe: engines kill commands and remove sandboxes on drop.

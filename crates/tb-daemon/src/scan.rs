@@ -111,9 +111,20 @@ fn writer_active(layout: &RunLayout) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error.into()),
     }
-    match fs::File::open(path)?.try_lock_shared() {
+    let file = fs::File::open(path)?;
+    match file.try_lock_shared() {
         Ok(()) => Ok(false),
-        Err(fs::TryLockError::WouldBlock) => Ok(true),
+        Err(fs::TryLockError::WouldBlock) => {
+            // A concurrent fork() in this process inherits O_CLOEXEC descriptors briefly
+            // until exec(); re-check once after a short yield so transient fork windows
+            // never misclassify a dropped writer as still alive.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            match file.try_lock_shared() {
+                Ok(()) => Ok(false),
+                Err(fs::TryLockError::WouldBlock) => Ok(true),
+                Err(fs::TryLockError::Error(error)) => Err(error.into()),
+            }
+        }
         Err(fs::TryLockError::Error(error)) => Err(error.into()),
     }
 }

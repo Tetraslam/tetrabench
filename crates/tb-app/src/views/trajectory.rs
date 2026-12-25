@@ -5,7 +5,7 @@ pub mod find;
 
 use rune::{
     Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Shape, Span, TextEdit, TextHighlight, Tx,
-    canvas, col, el, rich, row, text,
+    canvas, col, el, icon, rich, row, text,
 };
 use rune_ui::{
     EmptyState, Paint, SearchBar, SearchBarState, TabBar, TabItem, cycle_tab, icons, interact,
@@ -15,6 +15,7 @@ use tb_core::{AtifStep, GateResult, StepKind, ToolCall, TrialStatus};
 
 use super::Hint;
 use crate::app::{App, Press};
+use crate::client::{self, Req};
 use crate::data::{self, Run, Trial};
 use crate::theme::verdict;
 use crate::ui;
@@ -22,13 +23,22 @@ use find::{Find, Terms};
 
 const SEARCH: &str = "traj-search";
 const SEARCH_INPUT: &str = "traj-search-input";
-const RAIL_W: f32 = 300.0;
-/// Below this pane width the evidence rail gives its room to the trace.
-const RAIL_MIN_PANE: f32 = 1000.0;
+/// The evidence rail, right of the trace.
+const RAIL_W: f32 = 272.0;
+/// The trace keeps at least this much room; under it the evidence rail gives its own up.
+const TRACE_MIN: f32 = 640.0;
+/// The rollouts rail, left of the trace.
+const ROLLOUTS_W: f32 = 280.0;
+/// Below this window width the rollouts rail folds into a switcher in the header.
+const ROLLOUTS_MIN_WIN: f32 = 1050.0;
+const ROLLOUT_ROW: f32 = 30.0;
+const ROLLOUTS_SCROLL: &str = "rollouts-scroll";
+/// Height of the line that says what a live attempt is doing.
+const ACTIVITY_H: f32 = 34.0;
 const NUM_W: f32 = 38.0;
 /// The number gutter once a trial runs past the hour.
 const NUM_W_HOURS: f32 = 52.0;
-const KIND_W: f32 = 54.0;
+const KIND_W: f32 = 60.0;
 const TRAIL_W: f32 = 72.0;
 /// Output lines shown by a step at rest, and by the selected step before `Enter` opens it.
 const REST_LINES: usize = 3;
@@ -87,6 +97,10 @@ pub struct State {
     pub find: Find,
     /// Whether the open timeline has been laid out and brought its selection into view.
     shown: bool,
+    /// The rollouts rail is put away with `b`.
+    pub rail_hidden: bool,
+    /// A run picked in the rail whose rollouts have not arrived yet, by id.
+    pub run: Option<String>,
 }
 
 impl State {
@@ -95,6 +109,7 @@ impl State {
             trial: Some((run, trial)),
             step: if live { usize::MAX } else { 0 },
             follow: live,
+            rail_hidden: self.rail_hidden,
             ..Self::default()
         };
     }
@@ -104,9 +119,34 @@ impl State {
     }
 }
 
+/// The rollouts rail has room and has not been put away.
+fn rollouts_shown(s: &App) -> bool {
+    !s.traj.rail_hidden && s.win.get().0 >= ROLLOUTS_MIN_WIN && !s.data.runs.is_empty()
+}
+
+/// Width left for the trace and its evidence.
+fn trace_w(s: &App) -> f32 {
+    let rail = if rollouts_shown(s) {
+        ROLLOUTS_W + 1.0
+    } else {
+        0.0
+    };
+    s.pane_w() - rail
+}
+
 /// No room for the evidence rail beside the trace.
 fn narrow(s: &App) -> bool {
-    s.pane_w() < RAIL_MIN_PANE
+    trace_w(s) < TRACE_MIN + RAIL_W
+}
+
+/// The run the rollouts rail lists: one just picked, else the open attempt's.
+fn rail_run(s: &App) -> Option<usize> {
+    let picked = s.traj.run.as_ref().and_then(|id| s.data.run_index(id));
+    picked.or(s.traj.trial.map(|t| t.0))
+}
+
+fn rollout_key(i: usize) -> String {
+    format!("rollout-{i}")
 }
 
 fn current(s: &App) -> Option<(&Run, &Trial)> {
@@ -280,6 +320,89 @@ fn open_attempt(s: &mut App, run: usize, trial: usize, tx: &mut Tx) {
     }
 }
 
+/// The attempt a run opens on from the rail: one running now, else the first failure, else the
+/// first.
+fn first_rollout(run: &Run) -> Option<usize> {
+    let of = |f: &dyn Fn(&Trial) -> bool| run.trials.iter().position(f);
+    of(&Trial::live)
+        .or_else(|| of(&|t| t.scored() && !t.passed()))
+        .or_else(|| of(&|_| true))
+}
+
+/// Opens a rollout from the rail or its keys, keeping the tab and the query.
+fn open_rollout(s: &mut App, run: usize, trial: usize, tx: &mut Tx) {
+    s.select_run(run);
+    open_attempt(s, run, trial, tx);
+    tx.scroll_into_view_in(ROLLOUTS_SCROLL, rollout_key(trial));
+}
+
+/// The rollout before or after the open one in its run, in the rail's order.
+fn step_rollout(s: &mut App, by: isize, tx: &mut Tx) {
+    let Some((run, trial)) = s.traj.trial else {
+        return;
+    };
+    let n = s.data.runs.get(run).map_or(0, |r| r.trials.len());
+    if let Some(to) = trial.checked_add_signed(by).filter(|&to| to < n) {
+        open_rollout(s, run, to, tx);
+    }
+}
+
+/// Shows `run` in the rail and opens its most telling rollout, asking for them when the run has
+/// never been fetched.
+fn set_run(s: &mut App, run: usize, tx: &mut Tx) {
+    let Some(r) = s.data.runs.get(run) else {
+        return;
+    };
+    match first_rollout(r) {
+        Some(trial) => open_rollout(s, run, trial, tx),
+        None => {
+            let id = r.id.clone();
+            s.select_run(run);
+            s.send(Req::LoadRun(id.clone()));
+            s.traj.trial = None;
+            s.traj.run = Some(id);
+            tx.instant();
+        }
+    }
+}
+
+/// The run above or below the rail's, newest first.
+fn step_run(s: &mut App, by: isize, tx: &mut Tx) {
+    let n = s.data.runs.len();
+    let at = rail_run(s).unwrap_or(s.runs.run);
+    if let Some(to) = at.checked_add_signed(by).filter(|&to| to < n) {
+        set_run(s, to, tx);
+    }
+}
+
+/// A run's rollouts arrived: one picked in the rail while it was still empty opens now.
+pub fn on_run(s: &mut App, tx: &mut Tx) {
+    let Some(run) = s.traj.run.as_ref().and_then(|id| s.data.run_index(id)) else {
+        return;
+    };
+    if s.traj.trial.is_none()
+        && let Some(trial) = first_rollout(&s.data.runs[run])
+    {
+        let here = s.view;
+        let back = s.back.clone();
+        open_rollout(s, run, trial, tx);
+        // Opening is not a request to come here; the rollouts may land while looking elsewhere.
+        s.view = here;
+        s.back = back;
+    }
+}
+
+/// Agent output streamed into the open attempt.
+pub fn on_log(s: &mut App, tx: &mut Tx) {
+    if let Some((_, trial)) = current(s)
+        && s.traj.follow
+        && s.traj.tab == Tab::Logs
+    {
+        tx.scroll_to_bottom_instant(scroll_key(trial, Tab::Logs));
+    }
+}
+
+/// A step arrived or was filled in on the open attempt.
 pub fn on_stream(s: &mut App, tx: &mut Tx) {
     let Some((_, trial)) = current(s) else {
         return;
@@ -331,6 +454,19 @@ pub fn scene_live(s: &mut App) {
     }
 }
 
+/// The open attempt on its Logs tab, with output its agent might have printed.
+pub fn scene_agent_output(s: &mut App) {
+    let Some((r, t)) = s.traj.trial else {
+        return;
+    };
+    let trial = &mut s.data.runs[r].trials[t];
+    for i in 0..trial.steps.len() {
+        let line = format!("[step {}] {}", i + 1, log_line(&trial.steps[i]));
+        trial.push_agent_log(&line);
+    }
+    s.traj.tab = Tab::Logs;
+}
+
 pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
     if press == Press::Esc {
         let open = s.traj.search.is_active();
@@ -349,6 +485,23 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
     s.traj.search.open = false;
     if find::on_key(s, press, tx) {
         return true;
+    }
+    // The rail's keys work whatever is open, and with nothing open.
+    match press {
+        Press::Char('b') => {
+            s.traj.rail_hidden = !s.traj.rail_hidden;
+            tx.instant();
+            return true;
+        }
+        Press::Char('<') => {
+            step_run(s, -1, tx);
+            return true;
+        }
+        Press::Char('>') => {
+            step_run(s, 1, tx);
+            return true;
+        }
+        _ => {}
     }
     let Some((_, trial)) = current(s) else {
         return false;
@@ -374,6 +527,8 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
             let on = !s.traj.follow;
             follow(s, on, tx);
         }
+        Press::Char('[') => step_rollout(s, -1, tx),
+        Press::Char(']') => step_rollout(s, 1, tx),
         Press::Char(',') => switch_attempt(s, -1, tx),
         Press::Char('.') => switch_attempt(s, 1, tx),
         Press::Char('m') if !s.traj.matches.is_empty() => next_match(s, 1, tx),
@@ -453,7 +608,14 @@ pub fn hints(s: &App) -> Vec<Hint> {
     }
     // The search keys take its room.
     if s.traj.query().is_empty() {
-        out.push((&[",", "."], "attempt"));
+        out.push((&["[", "]"], "rollout"));
+        if !narrow(s) {
+            out.push((&[",", "."], "attempt"));
+            out.push((&["<", ">"], "run"));
+        }
+        if s.win.get().0 >= ROLLOUTS_MIN_WIN {
+            out.push((&["b"], "rollouts"));
+        }
     }
     out
 }
@@ -463,15 +625,23 @@ pub fn hints(s: &App) -> Vec<Hint> {
 pub fn view(s: &App, p: Paint) -> El {
     let pane = col()
         .key("traj-pane")
-        .w_full()
+        .grow(1.0)
+        .shrink()
+        .w(0.0)
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
         .on_layout_tx(|s: &mut App, _, tx| {
             let first = !std::mem::replace(&mut s.traj.shown, true);
+            if !first {
+                return;
+            }
+            if let Some((_, t)) = s.traj.trial {
+                tx.instant();
+                tx.scroll_into_view_in(ROLLOUTS_SCROLL, rollout_key(t));
+            }
             // A trial opened on a step further down starts with that step in view.
-            if first
-                && s.traj.step > 0
+            if s.traj.step > 0
                 && !s.traj.follow
                 && let Some((_, t)) = current(s)
             {
@@ -479,55 +649,422 @@ pub fn view(s: &App, p: Paint) -> El {
                 tx.scroll_into_view_in(scroll_key(t, Tab::Timeline), row_key(selected(s)));
             }
         });
+    let mut frame = row()
+        .key("traj")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .items_stretch();
+    if rollouts_shown(s) {
+        frame = frame.child(rollouts(s, p)).child(ui::vrule(p));
+    }
     let Some((run, trial)) = current(s) else {
-        let bar = row()
+        let mut bar = row()
             .key("traj-toolbar")
             .w_full()
             .h(ui::BAR_H)
             .px(ui::PAD)
+            .gap(12.0)
             .center_y()
-            .child(el().grow(1.0))
-            .child(search_field(s, p));
-        let empty = EmptyState::new("no-trial", &icons::TERMINAL, "No attempt open")
-            .description("Press 1 for the matrix, then Enter on a cell to read its attempt.")
-            .hint(&["1"])
-            .build(p);
-        return pane
-            .child(bar)
-            .child(ui::hrule(p))
-            .children(find::strip(s, p))
-            .child(col().w_full().grow(1.0).min_h(0.0).center().child(empty));
+            .child(el().grow(1.0));
+        if !rollouts_shown(s) && rail_run(s).is_some() {
+            bar = bar.child(switcher(s, p));
+        }
+        let waiting = s.traj.run.is_some();
+        let empty = if waiting {
+            quiet_line(p, "loading this run's rollouts", true)
+        } else {
+            EmptyState::new("no-trial", &icons::TERMINAL, "No attempt open")
+                .description("Press 1 for the matrix, then Enter on a cell to read its attempt.")
+                .hint(&["1"])
+                .build(p)
+        };
+        return frame.child(
+            pane.child(bar.child(search_field(s, p)))
+                .child(ui::hrule(p))
+                .children(find::strip(s, p))
+                .child(col().w_full().grow(1.0).min_h(0.0).center().child(empty)),
+        );
     };
     let body = match s.traj.tab {
         Tab::Timeline => timeline(s, p, trial),
         Tab::Verifier => lit(s, p, verifier(p, trial)),
         Tab::Diff => lit(s, p, diff_tab(p, trial)),
-        Tab::Logs => logs(p, trial),
+        Tab::Logs => logs(s, p, trial),
     };
+    let mut main = col()
+        .key("traj-body")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .min_h(0.0)
+        .children(find::strip(s, p))
+        .child(body);
+    if trial.live() {
+        main = main.child(ui::hrule(p)).child(activity(s, p, trial));
+    }
     let mut split = row()
         .key("traj-split")
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .items_stretch()
+        .child(main);
+    if !narrow(s) {
+        split = split
+            .child(ui::vrule(p))
+            .child(rail(p, trial, s.data.now_unix));
+    }
+    frame.child(
+        pane.child(head(s, p, run, trial))
+            .child(ui::hrule(p))
+            .child(toolbar(s, p, trial))
+            .child(ui::hrule(p))
+            .child(split),
+    )
+}
+
+// The rollouts rail.
+
+/// A small square button that is a glyph.
+fn glyph_button(p: Paint, key: &str, glyph: &str, said: &str, on: bool) -> El {
+    let b = p
+        .corner(row().key(key.to_owned()), p.m.radii.sm)
+        .role("button")
+        .label(said.to_owned())
+        .help(said.to_owned())
+        .size(24.0, 24.0)
+        .center()
+        .child(
+            text(glyph.to_owned())
+                .font(ui::fig(p, 13.0))
+                .color(if on { p.text() } else { p.faint() })
+                .nowrap(),
+        );
+    if on {
+        ui::tactile(b, p)
+    } else {
+        b.disabled(true)
+    }
+}
+
+/// Which run this is, and the way to the ones either side of it.
+fn run_picker(s: &App, p: Paint, at: usize, run: &Run) -> El {
+    let n = s.data.runs.len();
+    let st = run.stats();
+    let score = if st.scored == 0 {
+        format!("{} queued", st.trials)
+    } else {
+        format!("{}/{} pass", st.passed, st.scored)
+    };
+    let mut name = row().gap(7.0).items_baseline().min_w(0.0).child(
+        text(run.name.clone())
+            .font(ui::title(p, 13.5))
+            .color(p.text())
+            .truncate()
+            .shrink()
+            .min_w(0.0),
+    );
+    if let Some(mark) = super::runs::id_mark(s, p, run) {
+        name = name.child(mark);
+    }
+    let mut facts = row().gap(6.0).center_y();
+    if run.live() {
+        facts = facts.child(ui::run_dot(p, s.offline(), 5.0));
+    }
+    facts = facts.child(ui::word(p, &score, p.muted())).child(ui::word(
+        p,
+        &format!("\u{b7} run {}/{n}", at + 1),
+        p.faint(),
+    ));
+    row()
+        .key("run-picker")
+        .role("group")
+        .label(format!("Run {}", run.name))
+        .w_full()
+        .h(ui::BAR_H + 12.0)
+        .pl(ui::PAD - 4.0)
+        .pr(8.0)
+        .gap(2.0)
+        .center_y()
         .child(
             col()
-                .key("traj-body")
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .min_h(0.0)
-                .children(find::strip(s, p))
-                .child(body),
-        );
-    if !narrow(s) {
-        split = split.child(ui::vrule(p)).child(rail(p, trial));
+                .gap(1.0)
+                .child(name)
+                .child(facts),
+        )
+        .child(
+            glyph_button(p, "traj-run-prev", "\u{2190}", "Newer run", at > 0)
+                .on_press(|s: &mut App, tx: &mut Tx| step_run(s, -1, tx)),
+        )
+        .child(
+            glyph_button(p, "traj-run-next", "\u{2192}", "Older run", at + 1 < n)
+                .on_press(|s: &mut App, tx: &mut Tx| step_run(s, 1, tx)),
+        )
+}
+
+fn rollouts(s: &App, p: Paint) -> El {
+    let v = verdict(p);
+    let base = col()
+        .key("rollouts")
+        .w(ROLLOUTS_W)
+        .h_full()
+        .min_h(0.0)
+        .fill(p.spec.bg_panel);
+    let Some((at, run)) = rail_run(s)
+        .or(Some(s.runs.run))
+        .and_then(|i| Some((i, s.data.runs.get(i)?)))
+    else {
+        return base;
+    };
+    let n = run.trials.len();
+    let live = run.trials.iter().filter(|t| t.live()).count();
+    let mut tally = row().gap(8.0).center_y();
+    if live > 0 {
+        tally = tally.child(ui::word(p, &format!("{live} live"), v.live));
     }
-    pane.child(head(s, p, run, trial))
+    tally = tally.child(ui::word(p, &n.to_string(), p.muted()));
+    let label = row()
+        .key("rollouts-head")
+        .w_full()
+        .h(30.0)
+        .pl(ui::PAD - 4.0)
+        .pr(8.0)
+        .gap(8.0)
+        .center_y()
+        .child(row().grow(1.0).min_w(0.0).child(ui::eyebrow(p, "rollouts")))
+        .child(tally)
+        .child(
+            ui::tactile(
+                p.corner(row().key("rollouts-hide"), p.m.radii.sm)
+                    .role("button")
+                    .label("Hide the rollouts rail")
+                    .help("Hide rollouts  B")
+                    .size(24.0, 24.0)
+                    .center(),
+                p,
+            )
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                s.traj.rail_hidden = true;
+                tx.instant();
+            })
+            .child(
+                icon(&icons::LAYOUT_LEFT, 13.0)
+                    .color(p.muted())
+                    .a11y_hidden(),
+            ),
+        );
+    let list: El = if n == 0 {
+        let copy = if s.traj.run.is_some() || run.live() {
+            "loading rollouts"
+        } else {
+            "no rollouts recorded"
+        };
+        col().w_full().grow(1.0).min_h(0.0).child(
+            row()
+                .w_full()
+                .h(ROLLOUT_ROW)
+                .pl(ui::PAD - 4.0)
+                .center_y()
+                .child(ui::word(p, copy, p.muted())),
+        )
+    } else {
+        ui::scroller(
+            p,
+            col()
+                .key(ROLLOUTS_SCROLL)
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .scroll(ScrollSpec::default())
+                .child(
+                    col()
+                        .key("rollout-rows")
+                        .w_full()
+                        .instant_changes()
+                        .growth(GrowthSpec::default())
+                        .virtual_rows(
+                            n,
+                            ROLLOUT_ROW,
+                            |_: &App, i| rollout_key(i).into(),
+                            move |s: &App, i| rollout_row(s, p, at, i),
+                        )
+                        .virtual_rows_version(&run.id),
+                ),
+        )
+    };
+    base.child(run_picker(s, p, at, run))
         .child(ui::hrule(p))
-        .child(toolbar(s, p, trial))
-        .child(ui::hrule(p))
-        .child(split)
+        .child(label)
+        .child(list)
+}
+
+/// A rollout's mark: breathing teal while it runs, its verdict once it has one.
+fn rollout_mark(s: &App, p: Paint, t: &Trial) -> El {
+    let v = verdict(p);
+    let slot = |mark: El| row().w(14.0).h(14.0).center().child(mark);
+    match t.rec.status {
+        _ if t.live() => slot(ui::run_dot(p, s.offline(), 7.0)),
+        TrialStatus::Passed => slot(ui::dot(v.pass, 7.0)),
+        TrialStatus::Failed | TrialStatus::TimedOut | TrialStatus::Errored => {
+            slot(ui::dot(v.fail, 7.0))
+        }
+        TrialStatus::Cancelled => slot(ui::dot(v.warn, 7.0)),
+        _ => slot(el().size(7.0, 7.0).radius(3.5).border(1.0, p.faint())),
+    }
+}
+
+/// `42s`, `1m`, `1h 07m`: a duration in a rail's width.
+fn short_dur(ms: u64) -> String {
+    match ms {
+        0..=999 => format!("{ms}ms"),
+        1000..=59_999 => format!("{}s", ms / 1000),
+        60_000..=3_599_999 => format!("{}m", ms / 60_000),
+        _ => format!("{}h {:02}m", ms / 3_600_000, ms % 3_600_000 / 60_000),
+    }
+}
+
+/// What a rollout has to show for itself: its step while it runs, its reward and time after.
+/// The second is a duration, kept in a column of its own so rewards line up down the rail.
+fn rollout_readout(p: Paint, t: &Trial) -> (String, Option<String>, Color) {
+    let v = verdict(p);
+    let wall = Some(short_dur(t.wall_ms()));
+    let word = |w: &str, ink| (w.to_owned(), None, ink);
+    match t.rec.status {
+        TrialStatus::Preparing => word("preparing", v.live),
+        TrialStatus::Grading => word("grading", v.live),
+        TrialStatus::RunningAgent if t.steps.is_empty() => word("running", v.live),
+        TrialStatus::RunningAgent => (format!("step {}", t.steps.len()), None, v.live),
+        TrialStatus::Passed | TrialStatus::Failed => match &t.rec.reward {
+            Some(r) => (ui::rate(r.reward), wall, p.muted()),
+            None => (String::new(), wall, p.muted()),
+        },
+        TrialStatus::TimedOut => ("timeout".to_owned(), wall, v.fail),
+        TrialStatus::Errored => ("error".to_owned(), wall, v.fail),
+        TrialStatus::Cancelled => word("cancelled", p.muted()),
+        _ => word("queued", p.faint()),
+    }
+}
+
+fn rollout_row(s: &App, p: Paint, run: usize, i: usize) -> El {
+    let Some(t) = s.data.runs.get(run).and_then(|r| r.trials.get(i)) else {
+        return el();
+    };
+    let on = s.traj.trial == Some((run, i));
+    let (on_ink, on_muted) = ornament::selected_inks(p);
+    let (word, _, _) = status_word(p, t);
+    let (readout, wall, tone) = rollout_readout(p, t);
+    let tone = if on && tone == p.muted() {
+        on_muted
+    } else {
+        tone
+    };
+    let figure = |copy: String| text(copy).font(ui::fig(p, 11.5)).color(tone).nowrap();
+    let id = t.rec.trial_id.clone();
+    let base = row()
+        .key(rollout_key(i))
+        .w_full()
+        .h(ROLLOUT_ROW)
+        .pl(ui::PAD - 6.0)
+        .pr(12.0)
+        .gap(7.0)
+        .center_y();
+    let line = if on {
+        ornament::selected(base, p, 0.0)
+    } else {
+        interact::hover_row(base, p, 0.0)
+    };
+    line.press(p.k.c.pressed)
+        .role("row")
+        .label(format!(
+            "{} attempt {}, {word}",
+            t.rec.task_id, t.rec.attempt
+        ))
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            if let Some((r, t)) = client::locate_any(&s.data, &id) {
+                open_rollout(s, r, t, tx);
+            }
+        })
+        .child(rollout_mark(s, p, t))
+        .child(
+            text(t.rec.task_id.clone())
+                .font(if on { p.strong() } else { p.row_title() })
+                .color(if on { on_ink } else { p.text() })
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(format!("a{}", t.rec.attempt))
+                .font(ui::fig(p, 11.0))
+                .color(if on { on_muted } else { p.faint() })
+                .nowrap(),
+        )
+        .child(row().min_w(24.0).justify_end().child(figure(readout)))
+        .children(wall.map(|w| row().w(28.0).justify_end().child(figure(w))))
+}
+
+/// Steps through the rollouts by hand where the rail that lists them is away.
+fn switcher(s: &App, p: Paint) -> El {
+    let (at, n) = match s.traj.trial {
+        Some((r, t)) => (Some(t), s.data.runs.get(r).map_or(0, |r| r.trials.len())),
+        None => (None, 0),
+    };
+    let can_show = s.win.get().0 >= ROLLOUTS_MIN_WIN;
+    let count = match at {
+        Some(at) => format!("rollout {}/{n}", at + 1),
+        None => "rollouts".to_owned(),
+    };
+    let mut middle = row()
+        .key("rollouts-show")
+        .h(24.0)
+        .px(4.0)
+        .center_y()
+        .child(text(count).font(ui::fig(p, 11.5)).color(p.muted()).nowrap());
+    if can_show {
+        middle = ui::tactile(p.corner(middle, p.m.radii.sm), p)
+            .role("button")
+            .label("Show the rollouts rail")
+            .help("Show rollouts  B")
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                s.traj.rail_hidden = false;
+                tx.instant();
+            });
+    }
+    row()
+        .key("rollout-switcher")
+        .role("group")
+        .label("Pick a rollout")
+        .h(28.0)
+        .px(2.0)
+        .center_y()
+        .border(p.hair.max(0.5), p.spec.border_strong)
+        .radius(p.m.radii.sm)
+        .child(
+            glyph_button(
+                p,
+                "rollout-prev",
+                "\u{2190}",
+                "Previous rollout",
+                at.is_some_and(|at| at > 0),
+            )
+            .on_press(|s: &mut App, tx: &mut Tx| step_rollout(s, -1, tx)),
+        )
+        .child(middle)
+        .child(
+            glyph_button(
+                p,
+                "rollout-next",
+                "\u{2192}",
+                "Next rollout",
+                at.is_some_and(|at| at + 1 < n),
+            )
+            .on_press(|s: &mut App, tx: &mut Tx| step_rollout(s, 1, tx)),
+        )
 }
 
 /// Lights the query's words wherever `body` shows them.
@@ -570,15 +1107,50 @@ fn status_word(p: Paint, t: &Trial) -> (&'static str, Color, bool) {
 fn head(s: &App, p: Paint, run: &Run, trial: &Trial) -> El {
     let rec = &trial.rec;
     let siblings: Vec<(usize, &Trial)> = run.trials_for(&rec.task_id).collect();
-    let context = format!(
-        "{} · {} · {} · a{}/{} · {}",
-        run.id,
-        rec.model,
-        rec.harness,
-        rec.attempt,
-        siblings.len(),
-        rec.engine_kind
-    );
+    // Which rollout this is comes first and is never cut: the task, then the attempt.
+    let pill = p
+        .corner(row().key("attempt-pill"), p.m.radii.sm)
+        .h(20.0)
+        .px(7.0)
+        .center_y()
+        .border(p.hair.max(0.5), p.spec.border_strong)
+        .child(
+            text(format!(
+                "attempt {} of {}",
+                rec.attempt,
+                siblings.len().max(1)
+            ))
+            .font(ui::fig(p, 11.0))
+            .color(p.text())
+            .nowrap(),
+        );
+    // The rail's own heading names the run beside this one; without it the run leads.
+    let facts = if rollouts_shown(s) {
+        [&rec.model, &rec.harness, &rec.engine_kind, &run.name]
+    } else {
+        [&run.name, &rec.model, &rec.harness, &rec.engine_kind]
+    };
+    let facts: Vec<&str> = (facts.iter())
+        .map(|f| f.as_str())
+        .filter(|f| !f.is_empty())
+        .collect();
+    let context = row()
+        .key("traj-context")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y()
+        .child(pill)
+        .child(
+            text(facts.join(" \u{b7} "))
+                .font(ui::fig(p, 11.5))
+                .color(p.muted())
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
     let (word, ink, live) = status_word(p, trial);
     let mut state = row().key("verdict").gap(7.0).center_y();
     if live {
@@ -597,11 +1169,16 @@ fn head(s: &App, p: Paint, run: &Run, trial: &Trial) -> El {
         );
     }
     trailing.push(figure(ui::usd(rec.cost_usd)));
-    trailing.push(figure(ui::dur(trial.wall_ms())));
-    if siblings.len() > 1 {
+    trailing.push(figure(ui::dur(trial.elapsed_ms(s.data.now_unix))).key("wall"));
+    let railed = rollouts_shown(s);
+    // Without the rail the switcher says where this is among the rollouts, and takes the room.
+    if siblings.len() > 1 && (railed || s.win.get().0 >= ROLLOUTS_MIN_WIN) {
         trailing.push(attempts(s, p, &siblings));
     }
-    ui::header(p, "traj-head", &rec.task_id, &context, trailing)
+    if !railed {
+        trailing.push(switcher(s, p));
+    }
+    ui::header_with(p, "traj-head", &rec.task_id, context, trailing)
 }
 
 /// Sibling attempts at the same task, each in its own verdict, the open one underlined.
@@ -871,6 +1448,12 @@ fn step_row(s: &App, p: Paint, i: usize) -> El {
     }
 
     let kind = step.kind();
+    let blank = data::step_blank(step);
+    // The newest step of a running attempt is the one the model is answering now.
+    let awaited = blank
+        && current(s).is_some_and(|(_, t)| {
+            t.rec.status == TrialStatus::RunningAgent && i + 1 == t.steps.len()
+        });
     let quiet = second_ink(p, on);
     let long = current(s)
         .and_then(|(_, t)| elapsed(first, t.steps.last()?))
@@ -892,10 +1475,14 @@ fn step_row(s: &App, p: Paint, i: usize) -> El {
 
     // One word of several is not a match, so only a step that has them all lights up.
     let terms = Terms::parse(if hit { s.traj.query() } else { "" });
-    let mut body = step_body(p, step, on, on && s.traj.expanded, &terms)
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0);
+    let mut body = if blank {
+        waiting(p, awaited, current(s).is_some_and(|(_, t)| t.live()))
+    } else {
+        step_body(p, step, on, on && s.traj.expanded, &terms)
+    }
+    .grow(1.0)
+    .shrink()
+    .min_w(0.0);
     if !terms.is_empty() {
         body = body.highlight_texts(|shown| marks(p, &terms, shown));
     }
@@ -903,18 +1490,157 @@ fn step_row(s: &App, p: Paint, i: usize) -> El {
     line.child(gutter)
         .child(
             row().w(KIND_W + 16.0).pl(16.0).child(
-                text(data::kind_label(kind))
-                    .font(ui::fig(p, 12.0))
-                    .color(if kind == StepKind::System {
-                        quiet
-                    } else {
-                        kind_ink(p, kind)
-                    })
-                    .nowrap(),
+                text(if blank {
+                    "working"
+                } else {
+                    data::kind_label(kind)
+                })
+                .font(ui::fig(p, 12.0))
+                .color(if awaited {
+                    verdict(p).live
+                } else if blank || kind == StepKind::System {
+                    quiet
+                } else {
+                    kind_ink(p, kind)
+                })
+                .nowrap(),
             ),
         )
         .child(body)
         .child(trail(p, step, on))
+}
+
+/// A step the harness has opened and the model has not filled in: never an empty row.
+fn waiting(p: Paint, awaited: bool, live: bool) -> El {
+    let v = verdict(p);
+    let (copy, ink) = match (awaited, live) {
+        (true, _) => ("thinking\u{2026}", v.live),
+        (false, true) => ("waiting for model\u{2026}", p.muted()),
+        (false, false) => ("no output recorded", p.muted()),
+    };
+    let mut line = row().key("waiting").gap(8.0).center_y().h(19.0);
+    if awaited {
+        line = line.child(ui::live_dot(ink, 6.0));
+    }
+    col().child(line.child(text(copy).font(ui::fig(p, 12.0)).color(ink).nowrap()))
+}
+
+/// What the newest step is, in a line: the call it made, or how its words begin.
+fn doing(step: &AtifStep) -> String {
+    if data::step_blank(step) {
+        return "waiting for model".to_owned();
+    }
+    let first = |t: &str| {
+        let line: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
+        line.chars().take(160).collect::<String>()
+    };
+    if let Some(call) = step.tool_calls.last() {
+        let args = args_of(call);
+        let what = args.block.unwrap_or(args.rest);
+        let what = what.lines().next().unwrap_or_default();
+        return match what.is_empty() {
+            true => call.function_name.clone(),
+            false => format!("{}: {what}", call.function_name),
+        };
+    }
+    let message = message_text(step);
+    if !message.trim().is_empty() {
+        return first(&message);
+    }
+    match step.reasoning_content.as_deref() {
+        Some(r) if !r.trim().is_empty() => format!("thinking: {}", first(r)),
+        _ => first(&data::step_text(step)),
+    }
+}
+
+/// One line under a live attempt's pages: what it is doing right now, how long it has been at
+/// it and what it has spent.
+fn activity(s: &App, p: Paint, trial: &Trial) -> El {
+    let v = verdict(p);
+    let rec = &trial.rec;
+    let stale = s.offline();
+    let (word, detail) = match rec.status {
+        TrialStatus::Preparing => (
+            "preparing",
+            match rec.engine_kind.as_str() {
+                "" => "starting the sandbox".to_owned(),
+                engine => format!("starting the {engine} sandbox"),
+            },
+        ),
+        TrialStatus::Grading => ("grading", "running the verifier".to_owned()),
+        _ => (
+            "running",
+            match trial.steps.last() {
+                Some(step) => format!("step {} \u{b7} {}", trial.steps.len(), doing(step)),
+                None => "sandbox is up, waiting for the first step".to_owned(),
+            },
+        ),
+    };
+    let ink = if stale { p.muted() } else { v.live };
+    let tokens = rec.tokens_in + rec.tokens_out;
+    let mut figures = vec![ui::dur(trial.elapsed_ms(s.data.now_unix))];
+    if tokens > 0 {
+        figures.push(format!("{} tok", compact(tokens)));
+    }
+    if rec.cost_usd > 0.0 {
+        figures.push(ui::usd(rec.cost_usd));
+    }
+    let mut bar = row()
+        .key("activity")
+        .role("status")
+        .label(format!("{word}, {detail}"))
+        .w_full()
+        .h(ACTIVITY_H)
+        .px(ui::PAD)
+        .gap(10.0)
+        .center_y()
+        .fill(p.spec.bg_panel)
+        .child(ui::run_dot(p, stale, 6.0))
+        .child(
+            text(if stale { "was running" } else { word })
+                .font(ui::fig_strong(p, 12.0))
+                .color(ink)
+                .nowrap(),
+        )
+        .child(
+            text(detail)
+                .key("activity-now")
+                .font(ui::fig(p, 12.0))
+                .color(p.text())
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        )
+        .child(
+            text(figures.join(" \u{b7} "))
+                .key("activity-figures")
+                .font(ui::fig(p, 11.5))
+                .color(p.muted())
+                .nowrap(),
+        );
+    if !s.traj.follow {
+        bar = bar.child(
+            ui::tactile(p.corner(row().key("jump-live"), p.m.radii.sm), p)
+                .role("button")
+                .label("Jump to live")
+                .h(24.0)
+                .pl(9.0)
+                .pr(5.0)
+                .gap(7.0)
+                .center_y()
+                .border(1.0, v.live)
+                .on_press(|s: &mut App, tx: &mut Tx| follow(s, true, tx))
+                .child(
+                    text("Jump to live")
+                        .font(ui::sans(p, 12.0, 550.0))
+                        .color(v.live)
+                        .nowrap(),
+                )
+                .child(ui::keys(p, "jump-cap", &["F"])),
+        );
+    }
+    bar
 }
 
 /// What the step took: its duration, then its cost, then (when selected) its tokens.
@@ -1245,7 +1971,7 @@ fn gate_tally(p: Paint, gates: &[(&str, &GateResult)]) -> Option<El> {
     })
 }
 
-fn rail(p: Paint, trial: &Trial) -> El {
+fn rail(p: Paint, trial: &Trial, now: i64) -> El {
     let rec = &trial.rec;
     let v = verdict(p);
     let gates = trial.gates();
@@ -1343,7 +2069,7 @@ fn rail(p: Paint, trial: &Trial) -> El {
                     "rail-time",
                     "Wall time",
                     Some(
-                        text(ui::dur(trial.wall_ms()))
+                        text(ui::dur(trial.elapsed_ms(now)))
                             .font(ui::fig(p, 11.5))
                             .color(p.muted())
                             .nowrap(),
@@ -1523,17 +2249,22 @@ fn diff_tab(p: Paint, trial: &Trial) -> El {
     )
 }
 
-/// The verifier's output, then the agent's log rebuilt from its steps, one line each.
-fn logs(p: Paint, trial: &Trial) -> El {
-    let verifier = trial.verifier_log.lines().count();
-    // Two headings; a missing verifier log still gets a line saying so.
-    let n = 2 + verifier.max(1) + trial.steps.len().max(1);
+/// The verifier's output, the agent's log rebuilt from its steps, one line each, then what the
+/// agent's process printed as it streamed.
+fn logs(s: &App, p: Paint, trial: &Trial) -> El {
+    let verifier = trial.verifier_log.lines().count().max(1);
+    let steps = trial.steps.len().max(1);
+    let raw = trial.agent_log.lines().count();
+    // A heading each; a missing verifier log or trace still gets a line saying so.
+    let n = 2 + verifier + steps + if raw > 0 { 1 + raw } else { 0 };
     let viewport = col()
         .key(scroll_key(trial, Tab::Logs))
         .w_full()
         .grow(1.0)
         .min_h(0.0)
-        .scroll(ScrollSpec::default())
+        .scroll(ScrollSpec {
+            stick_bottom: s.traj.follow && trial.live(),
+        })
         .child(
             col()
                 .key("log-lines")
@@ -1568,32 +2299,54 @@ fn log_row(s: &App, p: Paint, i: usize) -> El {
     };
     let line = || row().w_full().h(LOG_ROW).px(ui::PAD).gap(14.0).center_y();
     let quiet = |copy: &str| line().child(text(copy.to_owned()).font(f).color(p.muted()).nowrap());
+    let plain = |l: &str, ink: Color| {
+        line().child(
+            text(l.to_owned())
+                .font(f)
+                .color(ink)
+                .truncate()
+                .selectable(true),
+        )
+    };
     let body = trial.verifier_log.lines().count().max(1);
     if i == 0 {
         return head("Verifier log");
     }
     if i <= body {
         let Some(l) = trial.verifier_log.lines().nth(i - 1) else {
-            return quiet("no output");
+            return quiet(match trial.rec.status {
+                TrialStatus::Grading => "verifier is running",
+                _ if trial.live() => "verifier runs when the agent stops",
+                _ => "no output",
+            });
         };
         let ink = if l.starts_with("FAIL") {
             v.fail
         } else {
             p.muted()
         };
-        return line().child(
-            text(l.to_owned())
-                .font(f)
-                .color(ink)
-                .truncate()
-                .selectable(true),
-        );
+        return plain(l, ink);
     }
     if i == body + 1 {
         return head("Agent log");
     }
+    let steps = trial.steps.len().max(1);
+    if i > body + 1 + steps {
+        // The stream: what the agent's own process printed.
+        return match i - body - 2 - steps {
+            0 => head("Agent output"),
+            at => match trial.agent_log.lines().nth(at - 1) {
+                Some(l) => plain(l, p.muted()),
+                None => el(),
+            },
+        };
+    }
     let Some(step) = trial.steps.get(i - body - 2) else {
-        return quiet("no steps");
+        return quiet(if trial.live() {
+            "waiting for the first step"
+        } else {
+            "no steps"
+        });
     };
     let clock = step
         .timestamp
@@ -1604,14 +2357,19 @@ fn log_row(s: &App, p: Paint, i: usize) -> El {
             |t| t.format("%H:%M:%S").to_string(),
         );
     let kind = step.kind();
+    let blank = data::step_blank(step);
     line()
         .child(text(clock).font(f).color(p.muted()).nowrap().w(62.0))
         .child(
-            text(data::kind_label(kind))
-                .font(f)
-                .color(kind_ink(p, kind))
-                .nowrap()
-                .w(46.0),
+            text(if blank {
+                "working"
+            } else {
+                data::kind_label(kind)
+            })
+            .font(f)
+            .color(if blank { p.muted() } else { kind_ink(p, kind) })
+            .nowrap()
+            .w(54.0),
         )
         .child(
             text(log_line(step))
@@ -1630,6 +2388,9 @@ fn log_row(s: &App, p: Paint, i: usize) -> El {
 }
 
 fn log_line(step: &AtifStep) -> String {
+    if data::step_blank(step) {
+        return "waiting for model".to_owned();
+    }
     if let Some(call) = step.tool_calls.first() {
         let args = args_of(call);
         let what = args.block.unwrap_or(args.rest);
@@ -1839,6 +2600,219 @@ mod tests {
         assert_eq!(selected(&rt.state), at);
         press(&mut rt, Press::Char('f'));
         assert_eq!(selected(&rt.state) + 1, step_count(&rt.state));
+    }
+
+    /// The live fixture attempt, open and following, and where it is.
+    fn live() -> (Runtime<App>, usize, usize) {
+        let mut rt = demo();
+        rt.update(|s, _| scene_live(s));
+        rt.frame(0.0);
+        let (r, t) = rt.state.traj.trial.unwrap();
+        (rt, r, t)
+    }
+
+    /// Sends one step through the daemon's own event path.
+    fn stream(rt: &mut Runtime<App>, r: usize, t: usize, step: AtifStep) {
+        rt.update(|s, tx| {
+            let rec = &s.data.runs[r].trials[t].rec;
+            let ev = tb_core::DaemonEvent::TrialStep {
+                run_id: rec.run_id.clone(),
+                trial_id: rec.trial_id.clone(),
+                step: Box::new(step),
+            };
+            client::apply(s, client::Msg::Event(Box::new(ev)), tx);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+    }
+
+    fn opened(id: u64) -> AtifStep {
+        AtifStep {
+            step_id: id,
+            source: tb_core::StepSource::Agent,
+            message: serde_json::Value::String(String::new()),
+            ..Default::default()
+        }
+    }
+
+    fn drawn(rt: &Runtime<App>, key: &str) -> Option<rune::ElementInfo> {
+        let end = format!("/{key}");
+        let all = rt.elements().into_iter();
+        all.filter(|e| !e.exiting).find(|e| e.path.ends_with(&end))
+    }
+
+    fn says(rt: &Runtime<App>, within: &str, copy: &str) -> bool {
+        let within = format!("/{within}/");
+        rt.elements().iter().any(|e| {
+            !e.exiting
+                && e.path.contains(&within)
+                && e.text.as_deref().is_some_and(|t| t.contains(copy))
+        })
+    }
+
+    #[test]
+    fn an_opened_step_reads_as_working_never_as_an_empty_say() {
+        let (mut rt, r, t) = live();
+        let n = step_count(&rt.state);
+        let id = rt.state.data.runs[r].trials[t].steps[n - 1].step_id + 1;
+        stream(&mut rt, r, t, opened(id));
+        let row = row_key(n);
+        assert_eq!(step_count(&rt.state), n + 1);
+        assert!(says(&rt, &row, "working") && says(&rt, &row, "thinking"));
+        assert!(!says(&rt, &row, "say"));
+        assert!(says(&rt, "activity", "waiting for model"));
+
+        // A finished attempt that left a step empty says so, and still never an empty `say`.
+        rt.update(|s, _| s.data.runs[r].trials[t].rec.status = TrialStatus::Failed);
+        rt.frame(1.0 / 60.0);
+        assert!(says(&rt, &row, "no output recorded") && !says(&rt, &row, "say"));
+        assert!(drawn(&rt, "activity").is_none());
+    }
+
+    #[test]
+    fn following_holds_through_a_step_filled_in_under_its_own_id() {
+        let (mut rt, r, t) = live();
+        let n = step_count(&rt.state);
+        let id = rt.state.data.runs[r].trials[t].steps[n - 1].step_id + 1;
+        let page = scroll_key(current(&rt.state).unwrap().1, Tab::Timeline);
+        let in_view = |rt: &Runtime<App>| {
+            let (row, view) = (
+                drawn(rt, &row_key(n)).expect("the newest step is drawn"),
+                drawn(rt, &page).unwrap(),
+            );
+            let (bottom, floor) = (row.rect[1] + row.rect[3], view.rect[1] + view.rect[3]);
+            assert!(bottom <= floor + 1.0, "row ends {bottom}, page {floor}");
+            assert!(row.visible[3] > 8.0);
+        };
+
+        stream(&mut rt, r, t, opened(id));
+        assert!(rt.state.traj.follow);
+        in_view(&rt);
+
+        // The same id again, now with reasoning, a call and a long output: one step, far taller.
+        let mut full = opened(id);
+        full.reasoning_content = Some("Check the suite before claiming anything.".into());
+        full.tool_calls = vec![tb_core::ToolCall {
+            tool_call_id: "c".into(),
+            function_name: "shell".into(),
+            arguments: serde_json::json!({ "command": "pytest -q" }),
+            ..Default::default()
+        }];
+        stream(&mut rt, r, t, full.clone());
+        full.observation = Some(tb_core::Observation {
+            results: vec![tb_core::ObservationResult {
+                source_call_id: Some("c".into()),
+                content: "collected 40 items\n".repeat(30).into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        stream(&mut rt, r, t, full);
+        assert_eq!(step_count(&rt.state), n + 1, "filled in, not appended");
+        assert!(rt.state.traj.follow, "an upsert is not a reason to stop");
+        assert_eq!(selected(&rt.state), n);
+        assert!(says(&rt, &row_key(n), "pytest -q"));
+        assert!(says(&rt, "activity", "shell: pytest -q"));
+        in_view(&rt);
+
+        // Reading an earlier step pauses, offers the way back, and upserts leave it alone.
+        assert!(drawn(&rt, "jump-live").is_none());
+        press(&mut rt, Press::Up);
+        assert!(!rt.state.traj.follow);
+        assert!(drawn(&rt, "jump-live").is_some());
+        let at = selected(&rt.state);
+        stream(&mut rt, r, t, opened(id + 1));
+        assert_eq!(selected(&rt.state), at);
+        press(&mut rt, Press::Char('f'));
+        assert!(rt.state.traj.follow && drawn(&rt, "jump-live").is_none());
+        assert_eq!(selected(&rt.state) + 1, step_count(&rt.state));
+    }
+
+    #[test]
+    fn the_rail_keys_step_rollouts_and_runs_and_put_it_away() {
+        let mut rt = demo();
+        let (r, t) = rt.state.traj.trial.unwrap();
+        assert!(drawn(&rt, "rollouts").is_some());
+        assert!(press(&mut rt, Press::Char(']')));
+        assert_eq!(rt.state.traj.trial, Some((r, t + 1)));
+        assert!(press(&mut rt, Press::Char('[')));
+        assert_eq!(rt.state.traj.trial, Some((r, t)));
+
+        // Another run opens on its own most telling rollout, and the runs view agrees.
+        assert!(press(&mut rt, Press::Char('<')));
+        let (to, at) = rt.state.traj.trial.unwrap();
+        assert_eq!((to, rt.state.runs.run), (r - 1, r - 1));
+        assert_eq!(Some(at), first_rollout(&rt.state.data.runs[to]));
+        assert!(press(&mut rt, Press::Char('>')));
+        assert_eq!(rt.state.traj.trial.map(|t| t.0), Some(r));
+
+        // `b` gives the trace the rail's room and leaves a switcher in the header.
+        assert!(press(&mut rt, Press::Char('b')));
+        assert!(drawn(&rt, "rollouts").is_none() && drawn(&rt, "rollout-switcher").is_some());
+        assert!(
+            press(&mut rt, Press::Char(']')),
+            "the keys outlive the rail"
+        );
+        assert!(rt.state.traj.rail_hidden, "opening a rollout keeps it away");
+        assert!(press(&mut rt, Press::Char('b')));
+        assert!(drawn(&rt, "rollouts").is_some() && drawn(&rt, "rollout-switcher").is_none());
+    }
+
+    #[test]
+    fn a_run_with_no_rollouts_yet_opens_when_they_arrive() {
+        let mut rt = demo();
+        let (r, _) = rt.state.traj.trial.unwrap();
+        let held = std::mem::take(&mut rt.state.data.runs[r + 1].trials);
+        let id = rt.state.data.runs[r + 1].id.clone();
+        assert!(press(&mut rt, Press::Char('>')));
+        assert_eq!(rt.state.traj.trial, None);
+        assert_eq!(rt.state.traj.run.as_deref(), Some(id.as_str()));
+        assert!(says(&rt, "rollouts", "loading rollouts"));
+        // Nothing else opens meanwhile.
+        rt.update(|s, _| s.settle());
+        assert_eq!(rt.state.traj.trial, None);
+
+        rt.update(|s, tx| {
+            s.data.runs[r + 1].trials = held;
+            on_run(s, tx);
+        });
+        rt.frame(1.0 / 60.0);
+        let (to, at) = rt.state.traj.trial.unwrap();
+        assert_eq!(to, r + 1);
+        assert_eq!(Some(at), first_rollout(&rt.state.data.runs[to]));
+        assert_eq!(rt.state.view, View::Trajectory);
+    }
+
+    #[test]
+    fn a_narrow_window_folds_the_rail_into_the_header() {
+        let mut rt = Runtime::new(App::demo(), app::view, (960.0, 640.0), Env::new(true, 2.0));
+        rt.state.view = View::Trajectory;
+        rt.frame(0.0);
+        assert!(drawn(&rt, "rollouts").is_none());
+        assert!(drawn(&rt, "rollout-switcher").is_some());
+        let (r, t) = rt.state.traj.trial.unwrap();
+        assert!(press(&mut rt, Press::Char(']')));
+        assert_eq!(rt.state.traj.trial, Some((r, t + 1)));
+    }
+
+    #[test]
+    fn the_logs_tab_shows_what_the_agent_printed() {
+        let (mut rt, r, t) = live();
+        rt.update(|s, tx| {
+            let rec = &s.data.runs[r].trials[t].rec;
+            let ev = tb_core::DaemonEvent::TrialLog {
+                run_id: rec.run_id.clone(),
+                trial_id: rec.trial_id.clone(),
+                stream: tb_core::LogStream::Agent,
+                line: "opencode: tool shell exited 0".into(),
+            };
+            client::apply(s, client::Msg::Event(Box::new(ev)), tx);
+            s.traj.tab = Tab::Logs;
+        });
+        rt.frame(1.0 / 60.0);
+        rt.frame(1.0 / 60.0);
+        assert!(says(&rt, "log-lines", "AGENT OUTPUT"));
+        assert!(says(&rt, "log-lines", "tool shell exited 0"));
     }
 
     #[test]

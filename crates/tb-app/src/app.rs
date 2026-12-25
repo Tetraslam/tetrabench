@@ -32,8 +32,8 @@ const BANNER_H: f32 = 34.0;
 const HINTS_H: f32 = 34.0;
 const START_TBD: &str = "systemctl --user start tbd";
 const FIRST_RUN: &str = "tb run @systems-hard --oracle";
-/// How often a running demo trial takes another step.
-const DEMO_STEP_SECS: f64 = 1.4;
+/// How often a running demo trial opens a step or fills one in.
+const DEMO_STEP_SECS: f64 = 0.7;
 /// A connection attempt shows nothing for this long, so a fast daemon never flashes a ghost.
 pub const GHOST_DELAY: f64 = 0.2;
 
@@ -327,7 +327,8 @@ impl App {
     pub fn settle(&mut self) {
         let n = self.data.runs.len();
         self.runs.run = self.runs.run.min(n.saturating_sub(1));
-        if n > 0 && self.traj.trial.is_none() {
+        // A run picked in the trajectory rail is waiting on its rollouts; nothing else opens.
+        if n > 0 && self.traj.trial.is_none() && self.traj.run.is_none() {
             // Open on the most instructive trial: a failure in the newest finished run.
             let run = (0..n).find(|&i| !self.data.runs[i].live()).unwrap_or(0);
             let r = &self.data.runs[run];
@@ -646,11 +647,14 @@ impl App {
         }
         let mut changed = false;
         let now = chrono::Utc::now().timestamp();
-        if now / 30 != self.data.now_unix / 30 {
+        // A live attempt's clock is read to the second; ages only to the half minute.
+        let live = self.data.runs.iter().any(|r| r.live());
+        let beat = if live { 1 } else { 30 };
+        if now / beat != self.data.now_unix / beat {
             self.data.now_unix = now;
             changed = true;
         }
-        tx.wake_after(Duration::from_secs(30));
+        tx.wake_after(Duration::from_secs(beat as u64));
         if self.view == View::Engines {
             if self.engines.ask(self.now) {
                 self.send(Req::LoadEngines);
@@ -681,14 +685,27 @@ impl App {
                 if !self.data.runs[ri].trials[ti].live() {
                     continue;
                 }
+                // As a harness does: a step opens empty, then is filled in under the same id.
+                let trial = &mut self.data.runs[ri].trials[ti];
+                let opened = trial.steps.last().is_some_and(crate::data::step_blank);
+                if opened {
+                    trial.steps.pop();
+                }
                 let run = &self.data.runs[ri];
                 match demo::next_live_step(run, &run.trials[ti]) {
-                    Some(step) => {
+                    Some(step) if opened => {
                         let t = &mut self.data.runs[ri].trials[ti];
-                        t.rec.agent_ms += (DEMO_STEP_SECS * 1000.0) as u64;
+                        t.rec.agent_ms += (2.0 * DEMO_STEP_SECS * 1000.0) as u64;
                         t.rec.cost_usd *= 1.0 + 1.0 / (t.steps.len().max(1) as f64);
                         t.steps.push(step);
                     }
+                    Some(step) => self.data.runs[ri].trials[ti].steps.push(tb_core::AtifStep {
+                        step_id: step.step_id,
+                        timestamp: step.timestamp,
+                        source: step.source,
+                        message: serde_json::Value::String(String::new()),
+                        ..Default::default()
+                    }),
                     None => demo::finish_live(&mut self.data.runs[ri].trials[ti]),
                 }
                 changed = true;
@@ -775,6 +792,13 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         return false;
     };
     if press == Press::Esc && s.cancel.disarm() {
+        return true;
+    }
+    // In the trace the brackets step through rollouts; everywhere else they try a direction.
+    if s.view == View::Trajectory
+        && matches!(press, Press::Char('[' | ']'))
+        && views::on_key(s, press, tx)
+    {
         return true;
     }
     match press {

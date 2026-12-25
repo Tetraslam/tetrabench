@@ -1,10 +1,10 @@
 //! The agent's output as it happens: `agent.log`, normalized steps, and SSE events.
 
-use std::path::Path;
+use std::{path::Path, time::Instant};
 
 use anyhow::{Context, Result};
 use serde_json::json;
-use tb_core::{AtifStep, DaemonEvent, LogStream, TrialLayout, TrialRecord};
+use tb_core::{AtifStep, DaemonEvent, LogStream, TrialLayout, TrialRecord, TrialStatus};
 use tb_engines::{ExecOutput, ExecRequest, SandboxHandle};
 use tb_harnesses::{ParserEvent, StreamParser, TokenUsage, lookup};
 use tokio::{fs::File, io::AsyncWriteExt, sync::mpsc};
@@ -24,7 +24,18 @@ pub(super) struct Live {
     redactor: Redactor,
     /// Unfinished line and bytes seen so far, for stdout and stderr.
     streams: [(Vec<u8>, usize); 2],
-    started: bool,
+    started: Option<Instant>,
+    pending: Option<tokio::task::JoinHandle<Result<()>>>,
+}
+
+impl Drop for Live {
+    fn drop(&mut self) {
+        self.state
+            .live_steps
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.trial_id);
+    }
 }
 
 impl Live {
@@ -46,7 +57,8 @@ impl Live {
             parser,
             redactor,
             streams: Default::default(),
-            started: false,
+            started: None,
+            pending: None,
         })
     }
 
@@ -58,15 +70,18 @@ impl Live {
         &mut self,
         sandbox: &dyn SandboxHandle,
         mut exec: ExecRequest,
+        trial: &mut TrialRecord,
+        began: Instant,
     ) -> Result<ExecOutput> {
-        self.started = true;
+        self.started = Some(began);
         let (sender, mut chunks) = mpsc::channel(256);
         exec.stream = Some(sender);
         let live = &mut *self;
+        let record = &mut *trial;
         // Owns the receiver, so that a failed write unblocks the engine's sender.
         let streamed = async move {
             while let Some(chunk) = chunks.recv().await {
-                live.push(chunk.stderr, &chunk.data).await?;
+                live.push(record, chunk.stderr, &chunk.data).await?;
             }
             anyhow::Ok(())
         };
@@ -77,13 +92,13 @@ impl Live {
         for (stderr, collected) in [(false, &output.stdout), (true, &output.stderr)] {
             let seen = self.streams[usize::from(stderr)].1;
             if let Some(rest) = collected.get(seen..).filter(|rest| !rest.is_empty()) {
-                self.push(stderr, rest).await?;
+                self.push(trial, stderr, rest).await?;
             }
         }
         Ok(output)
     }
 
-    async fn push(&mut self, stderr: bool, data: &[u8]) -> Result<()> {
+    async fn push(&mut self, trial: &mut TrialRecord, stderr: bool, data: &[u8]) -> Result<()> {
         let (partial, seen) = &mut self.streams[usize::from(stderr)];
         *seen += data.len();
         let Some(end) = data.iter().rposition(|byte| *byte == b'\n') else {
@@ -93,11 +108,11 @@ impl Live {
         let mut lines = std::mem::take(partial);
         lines.extend_from_slice(&data[..end]);
         partial.extend_from_slice(&data[end + 1..]);
-        self.lines(&lines).await
+        self.lines(trial, &lines).await
     }
 
     /// Whole lines only, so a credential can never straddle two redactions.
-    async fn lines(&mut self, lines: &[u8]) -> Result<()> {
+    async fn lines(&mut self, trial: &mut TrialRecord, lines: &[u8]) -> Result<()> {
         let mut log = String::with_capacity(lines.len() + 1);
         for line in lines.split(|byte| *byte == b'\n') {
             let line = String::from_utf8_lossy(line);
@@ -109,7 +124,7 @@ impl Live {
                 line: clip(&line, EVENT_BYTES).into(),
             });
             let events = self.parser.parse_line(&line);
-            self.publish(events);
+            self.publish(trial, events).await;
             log.push_str(&line);
             log.push('\n');
         }
@@ -119,36 +134,83 @@ impl Live {
         Ok(())
     }
 
-    fn publish(&self, events: Vec<ParserEvent>) {
+    pub async fn phase(&mut self, trial: &mut TrialRecord, status: TrialStatus) {
+        trial.status = status;
+        self.update(trial).await;
+    }
+
+    async fn update(&mut self, trial: &TrialRecord) {
+        let (state, record) = (self.state.clone(), trial.clone());
+        self.pending = Some(tokio::task::spawn_blocking(move || {
+            state.db.upsert_trial(&record)
+        }));
+        self.flush_update().await;
+        self.state
+            .emit(DaemonEvent::TrialStarted(Box::new(trial.clone())));
+    }
+
+    // Await by reference so cancellation cannot detach a stale write past trial.finished.
+    pub async fn flush_update(&mut self) {
+        if let Some(write) = &mut self.pending {
+            let result = write.await;
+            self.pending = None;
+            if let Err(error) = result.map_err(anyhow::Error::from).and_then(|r| r) {
+                tracing::warn!("trial index update failed: {error:#}");
+            }
+        }
+    }
+
+    async fn publish(&mut self, trial: &mut TrialRecord, events: Vec<ParserEvent>) {
         for event in events {
-            if let ParserEvent::Step(step) = event {
-                self.state.emit(DaemonEvent::TrialStep {
-                    run_id: self.run_id.clone(),
-                    trial_id: self.trial_id.clone(),
-                    step,
-                });
+            match event {
+                ParserEvent::Step(step) => {
+                    {
+                        let mut registry = self
+                            .state
+                            .live_steps
+                            .write()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let steps = registry.entry(self.trial_id.clone()).or_default();
+                        match steps.binary_search_by_key(&step.step_id, |s| s.step_id) {
+                            Ok(i) => steps[i] = (*step).clone(),
+                            Err(i) => steps.insert(i, (*step).clone()),
+                        }
+                    }
+                    self.state.emit(DaemonEvent::TrialStep {
+                        run_id: self.run_id.clone(),
+                        trial_id: self.trial_id.clone(),
+                        step,
+                    });
+                }
+                ParserEvent::Usage(usage) => {
+                    apply(trial, usage);
+                    if let Some(started) = self.started {
+                        trial.agent_ms = (started.elapsed().as_millis() as u64).max(1);
+                    }
+                    self.update(trial).await;
+                }
             }
         }
     }
 
     /// Writes the trajectory and usage for whatever the agent got done.
     pub async fn finish(
-        mut self,
+        &mut self,
         trial: &mut TrialRecord,
         layout: &TrialLayout,
         scratch: &Path,
     ) -> Result<Vec<AtifStep>> {
-        if !self.started {
+        if self.started.take().is_none() {
             return Ok(Vec::new());
         }
         for stream in 0..2 {
             let partial = std::mem::take(&mut self.streams[stream].0);
             if !partial.is_empty() {
-                self.lines(&partial).await?;
+                self.lines(trial, &partial).await?;
             }
         }
         let events = self.parser.finish();
-        self.publish(events);
+        self.publish(trial, events).await;
         apply(trial, self.parser.usage());
 
         let extra = scratch.join("extra");
@@ -184,7 +246,7 @@ impl Live {
         })
         .await?;
         apply(trial, usage);
-        let (state, record) = (self.state, trial.clone());
+        let (state, record) = (self.state.clone(), trial.clone());
         index(move || state.db.upsert_trial(&record)).await;
         Ok(steps)
     }
@@ -206,3 +268,6 @@ pub(super) fn clip(text: &str, limit: usize) -> &str {
     }
     &text[..end]
 }
+
+#[cfg(test)]
+mod tests;
