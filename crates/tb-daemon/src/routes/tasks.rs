@@ -61,10 +61,22 @@ pub async fn list(
             tasks.retain(|task| mentions(task, &text));
         }
         // One broken suite.toml must not take the task list down with it.
-        let suites = discover_suites(&state.discovery).unwrap_or_else(|error| {
+        let mut suites = discover_suites(&state.discovery).unwrap_or_else(|error| {
             tracing::warn!("cannot list suites: {error}");
             Vec::new()
         });
+        let names: HashMap<_, _> = suites
+            .iter()
+            .map(|suite| (suite.path.as_path(), suite.name.as_str()))
+            .collect();
+        let suite_name =
+            |task: &TaskSpec| task.path.ancestors().skip(1).find_map(|dir| names.get(dir));
+        tasks.sort_by(|a, b| {
+            suite_name(a)
+                .cmp(&suite_name(b))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        suites.dedup_by(|a, b| a.name == b.name);
         Ok(TasksResponse {
             tasks,
             suites: suites.into_iter().map(|suite| suite.name).collect(),

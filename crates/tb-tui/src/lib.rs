@@ -4,6 +4,7 @@
 mod app;
 mod charts;
 mod client;
+pub mod launch;
 mod views;
 
 use std::path::PathBuf;

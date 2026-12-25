@@ -51,18 +51,29 @@ impl Fixture {
         task(&tasks, "alpha", "true")?;
         task(&tasks, "beta", "sleep 1")?;
         task(&tasks, "gamma", "true")?;
-        let mut config = TbConfig::default();
-        config.eventsd_url.clear();
-        config.paths.data_dir = dir.path().join("data");
-        config.paths.cache_dir = dir.path().join("cache");
-        let state = Daemon::open(
-            config,
+        Self::serve(
+            dir,
             DiscoverOptions {
                 roots: vec![tasks.clone()],
                 cwd: Some(tasks),
                 ..Default::default()
             },
-        )?;
+            vec![],
+        )
+        .await
+    }
+
+    async fn serve(
+        dir: tempfile::TempDir,
+        discovery: DiscoverOptions,
+        task_dirs: Vec<std::path::PathBuf>,
+    ) -> Result<Self> {
+        let mut config = TbConfig::default();
+        config.eventsd_url.clear();
+        config.paths.data_dir = dir.path().join("data");
+        config.paths.cache_dir = dir.path().join("cache");
+        config.paths.task_dirs = task_dirs;
+        let state = Daemon::open(config, discovery)?;
         let tcp = TcpListener::bind("127.0.0.1:0").await?;
         let base = format!("http://{}/api", tcp.local_addr()?);
         let app = router(state.clone());
@@ -124,6 +135,46 @@ impl Drop for Fixture {
         self.state.shutdown.cancel();
         self.server.abort();
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configured_benchmarks_list_and_launch_from_empty_cwd() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let cwd = dir.path().join("empty");
+    fs::create_dir(&cwd)?;
+    let root = dir.path().join("benchmarks-external");
+    task(&root.join("z"), "third", "true")?;
+    task(&root.join("z"), "second", "true")?;
+    fs::write(root.join("z/suite.toml"), "name = 'early'\n")?;
+    task(&root.join("late"), "first", "true")?;
+    let f = Fixture::serve(
+        dir,
+        DiscoverOptions {
+            cwd: Some(cwd),
+            ..Default::default()
+        },
+        vec![root],
+    )
+    .await?;
+    let listed: TasksResponse = f.get("/tasks").await?;
+    assert_eq!(listed.suites, ["early", "late"]);
+    assert_eq!(
+        listed.tasks.iter().map(|t| &t.id).collect::<Vec<_>>(),
+        ["second", "third", "first"]
+    );
+    let mut events = Events::open(&f).await?;
+    for (selector, expected) in [
+        ("@early", vec!["second", "third"]),
+        ("first", vec!["first"]),
+    ] {
+        let id = f.create(&[selector]).await?;
+        events.finish(&id).await?;
+        let trials: Vec<TrialRecord> = f.get(&format!("/runs/{id}/trials")).await?;
+        let mut ids: Vec<_> = trials.iter().map(|t| t.task_id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(ids, expected);
+    }
+    Ok(())
 }
 
 struct Events {

@@ -328,3 +328,91 @@ fn snapshots_preserve_run_identity_through_reconnect() {
     assert_eq!(ui.borrow().state.run, 0);
     assert_eq!(ui.borrow().state.inspected, selected);
 }
+
+#[test]
+fn new_run_prefills_task_cycles_fields_and_cancels() {
+    let (app, ui) = setup();
+    app.press("5");
+    app.press("j");
+    let selected = ui.borrow().state.data.tasks[1].clone();
+    let before = snapshot(&app);
+    app.press("n");
+    expect(
+        &app,
+        &[
+            "NEW RUN",
+            &format!("tb run {selected}"),
+            "Demo mode",
+            "n new run",
+        ],
+    );
+    app.press("down");
+    app.press("right");
+    expect(&app, &["--harness claude-code"]);
+    for _ in 0..3 {
+        app.press("j");
+        app.press("l");
+    }
+    expect(&app, &["-k 3"]);
+    app.press("enter");
+    expect(&app, &["Demo mode"]);
+    app.press("escape");
+    assert_eq!(snapshot(&app), before);
+    app.press("1");
+    app.press("n");
+    expect(&app, &["tb run @all"]);
+    app.press("right");
+    let frame = snapshot(&app);
+    assert!(frame.contains("tb run @") && !frame.contains("tb run @all"));
+    app.press("escape");
+    app.press("?");
+    expect(&app, &["new run (starts"]);
+}
+
+#[test]
+fn submit_once_then_watch_acknowledged_run_after_stale_snapshot() {
+    let (app, ui) = setup();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    {
+        let mut ui = ui.borrow_mut();
+        ui.state.demo = false;
+        ui.state.tx = Some(tx);
+        ui.state.defaults.models = vec!["my/model".into()];
+    }
+    app.press("5");
+    app.press("n");
+    expect(&app, &["--model my/model"]);
+    app.press("enter");
+    app.press("enter");
+    expect(&app, &["Submitting"]);
+    let Command::Launch(spec) = rx.try_recv().unwrap() else {
+        panic!("expected launch")
+    };
+    assert_eq!(spec.tasks, [ui.borrow().state.data.tasks[0].clone()]);
+    assert_eq!(spec.models, ["my/model"]);
+    assert!(rx.try_recv().is_err());
+    {
+        let mut ui = ui.borrow_mut();
+        ui.state.update(Update::Event(DaemonEvent::RunStarted(
+            tb_core::RunSummary {
+                run_id: "new-id".into(),
+                ..Default::default()
+            },
+        )));
+        ui.state.update(Update::Launched(Ok("new-id".into())));
+        ui.state.update(Update::Data(client::demo()));
+        ui.draw(&app);
+    }
+    expect(&app, &["[1 runs]", "Submitted new-id"]);
+    let mut data = client::demo();
+    data.runs[2].run_id = "new-id".into();
+    data.runs[2].name = "fresh sweep".into();
+    {
+        let mut ui = ui.borrow_mut();
+        ui.state.update(Update::Data(data));
+        ui.draw(&app);
+        assert_eq!(ui.state.run, 2);
+    }
+    expect(&app, &["[1 runs]", "fresh sweep"]);
+    assert!(!snapshot(&app).contains("Submitting"));
+}

@@ -44,7 +44,20 @@ pub(super) fn load(runs_dir: &Path) -> Data {
         );
     }
 
-    match discover_tasks_lenient::<&str>(&[], &DiscoverOptions::default()) {
+    let config = match tb_core::TbConfig::load(std::env::current_dir().ok().as_deref()) {
+        Ok(config) => config,
+        Err(e) => {
+            push_error(&mut data.error, format!("config: {e}"));
+            return data;
+        }
+    };
+    let opts = DiscoverOptions::from_config(&config, None);
+    data.suite_names = tb_core::discover_suites(&opts)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    match discover_tasks_lenient::<&str>(&[], &opts) {
         Ok(found) => {
             data.set_tasks(found.tasks);
             if let Some(first) = found.errors.first() {

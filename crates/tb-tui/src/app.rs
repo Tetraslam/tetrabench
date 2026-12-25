@@ -1,8 +1,10 @@
+mod new_run;
 use crate::{
     TuiOptions, charts,
     client::{self, Command, Data, Trace, Update},
     views::{analytics, diff, matrix, tasks, trajectory},
 };
+use new_run::NewRun;
 use opentui::{
     native::{ImageFit, KittyImageTransport},
     prelude::*,
@@ -72,6 +74,9 @@ pub(crate) struct State {
     back: Option<(Screen, usize)>,
     light: bool,
     help: bool,
+    defaults: tb_core::RunDefaults,
+    new_run: Option<NewRun>,
+    pending_id: Option<String>,
     searching: bool,
     demo: bool,
     offline: bool,
@@ -260,6 +265,10 @@ impl State {
         }
     }
     fn key(&mut self, key: &KeyEvent) {
+        if self.new_run.is_some() {
+            self.launch_key(key);
+            return;
+        }
         let esc = key.matches("escape");
         if self.searching || esc || key.matches("/") || key.matches("d") || key.matches("shift+g") {
             self.detail_scroll.set(None);
@@ -299,7 +308,9 @@ impl State {
                 self.select_screen(Matrix);
             }
         } else if !self.help {
-            if let Some(i) = ["1", "2", "3", "4", "5"]
+            if key.matches("n") {
+                self.new_run = Some(NewRun::open(self));
+            } else if let Some(i) = ["1", "2", "3", "4", "5"]
                 .iter()
                 .position(|k| key.matches(*k))
             {
@@ -348,6 +359,21 @@ impl State {
     }
     fn update(&mut self, msg: Update) -> bool {
         match msg {
+            Update::Launched(result) => match result {
+                Ok(id) => {
+                    self.new_run = None;
+                    self.select_screen(Matrix);
+                    self.query.clear();
+                    self.pending_id = Some(id);
+                    self.select_launch(false);
+                }
+                Err(error) => {
+                    if let Some(dialog) = &mut self.new_run {
+                        dialog.sending = false;
+                        dialog.message = Some(format!("Launch failed: {error}"));
+                    }
+                }
+            },
             Update::Data(mut data) => {
                 data.tasks.sort_unstable();
                 if self.screen == Tasks {
@@ -363,6 +389,7 @@ impl State {
                 let base = index(self.base);
                 self.run = index(self.run).unwrap_or_default();
                 self.data = data;
+                self.select_launch(true);
                 self.loading = false;
                 if let Some(i) = base
                     && i != self.run
@@ -443,6 +470,7 @@ impl State {
                         self.data.runs.push(r);
                         self.send(Command::Refresh);
                     }
+                    self.select_launch(false);
                 }
                 DaemonEvent::TrialStarted(t) | DaemonEvent::TrialFinished(t) => {
                     self.live_steps.remove(&t.trial_id);
@@ -507,9 +535,10 @@ fn content(lines: impl IntoIterator<Item = Line>) -> Content {
     Content(spans)
 }
 
-const HELP: [&str; 12] = [
+const HELP: [&str; 13] = [
     " KEYBOARD   /   Esc to return",
     " 1–5       runs · trajectory · charts · diff · tasks & engines",
+    " n         new run (starts with the selected task on view 5)",
     " Tab       next view     Shift+Tab   previous view",
     " j/k       tasks, steps or rows     h/l   models or runs",
     " [ / ]     previous / next run      a     next attempt",
@@ -563,7 +592,17 @@ impl Ui {
             Diff => "h/l baseline A   [ ] candidate B   j/k task   Enter inspect B",
             Tasks => "j/k task   [ ] run   Enter inspect trial",
         };
-        let (status, c) = if s.help {
+        let (status, c) = if s.new_run.is_some() {
+            (
+                " NEW RUN   ↑↓ field   ←→ change   Enter launch   Esc cancel".into(),
+                p.accent,
+            )
+        } else if let Some(id) = &s.pending_id {
+            (
+                format!(" Submitted {id} · waiting for run snapshot"),
+                p.accent,
+            )
+        } else if s.help {
             (" shortcuts".into(), p.accent)
         } else if s.searching || !s.query.is_empty() {
             (
@@ -578,15 +617,16 @@ impl Ui {
         self.status.set_text(content([vec![(status, c)]]));
         let shortcuts = match w {
             106.. => {
-                " 1–5 views   Tab next   hjkl move   Enter/Esc   / search   d diff   t theme   r refresh   ? help   q quit"
+                " 1–5 views   n new run   hjkl move   Enter/Esc   / search   d diff   t theme   r refresh   ? help   q quit"
             }
-            73.. => " 1–5/Tab views  hjkl  Enter/Esc  / find  d diff  t theme  ? help  q quit",
-            _ => " 1–5 views  ? help  q quit",
+            73.. => " 1–5 views  n new run  hjkl  Enter/Esc  / find  d diff  ? help  q quit",
+            _ => " n new run  1–5 views  ? help  q quit",
         };
         self.footer.bg(p.panel).fg(p.ink).set_text(shortcuts);
         s.kitty = s.graphics
             && s.screen == Charts
             && !s.help
+            && s.new_run.is_none()
             && !s.trials().is_empty()
             && h >= 16
             && w >= 52;
@@ -609,7 +649,9 @@ impl Ui {
         }
         self.image.visible(s.kitty);
         s.viewport = (w, h);
-        let lines = if s.help {
+        let lines = if let Some(dialog) = &s.new_run {
+            dialog.render(s, w, h)
+        } else if s.help {
             HELP.iter()
                 .enumerate()
                 .map(|(i, t)| vec![(t.to_string(), if i == 0 { p.accent } else { p.ink })])
@@ -738,6 +780,7 @@ pub(super) fn run(opts: TuiOptions) -> anyhow::Result<()> {
                 .any(|t| name.contains(t))
         });
     let mut state = State {
+        defaults: tb_core::TbConfig::load(Some(&std::env::current_dir()?))?.defaults,
         demo: opts.demo,
         offline: opts.offline,
         graphics,

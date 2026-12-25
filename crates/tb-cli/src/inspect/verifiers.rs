@@ -29,7 +29,7 @@ pub(super) async fn export(
     if let Some(run) = run {
         return export_run(ctx, &run, out, all).await;
     }
-    match discover_tasks(&[target], &DiscoverOptions::default()) {
+    match discover_tasks(&[target], &DiscoverOptions::from_config(&ctx.config, None)) {
         Ok(tasks) => {
             ensure!(!tasks.is_empty(), "{target} selects no tasks");
             create_out(out)?;
@@ -80,7 +80,7 @@ async fn export_run(ctx: &crate::Context, run: &Run, out: &Path, all: bool) -> R
     let mut tasks: BTreeMap<&str, TaskSpec> = BTreeMap::new();
     let mut missing = vec![];
     for id in ids {
-        match find_task(id, &paths) {
+        match find_task(id, &paths, &ctx.config) {
             Some(task) => {
                 tasks.insert(id, task);
             }
@@ -191,13 +191,17 @@ pub(super) fn recorded_paths(local: Option<&RunLayout>, spec: &RunSpec) -> Resul
     Ok(paths)
 }
 
-pub(super) fn find_task(id: &str, paths: &[PathBuf]) -> Option<TaskSpec> {
+pub(super) fn find_task(
+    id: &str,
+    paths: &[PathBuf],
+    config: &tb_core::TbConfig,
+) -> Option<TaskSpec> {
     let recorded = paths
         .iter()
         .filter_map(|path| TaskSpec::load(path).ok())
         .find(|task| task.id == id);
     recorded.or_else(|| {
-        let mut found = discover_tasks(&[id], &DiscoverOptions::default()).ok()?;
+        let mut found = discover_tasks(&[id], &DiscoverOptions::from_config(config, None)).ok()?;
         // Several suites may use the same ID, and guessing would mislabel the data.
         (found.len() == 1).then(|| found.remove(0))
     })

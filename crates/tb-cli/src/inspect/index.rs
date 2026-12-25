@@ -81,11 +81,16 @@ fn open_index(runs_dir: &Path) -> Option<Connection> {
 // SQL
 // ---------------------------------------------------------------------------
 
-pub(super) fn sql(runs_dir: &Path, query: &str, limit: usize) -> Result<SqlResponse> {
+pub(super) fn sql(
+    config: &tb_core::TbConfig,
+    runs_dir: &Path,
+    query: &str,
+    limit: usize,
+) -> Result<SqlResponse> {
     ensure_select(query)?;
     let conn = match open_index(runs_dir) {
         Some(conn) => conn,
-        None => build(runs_dir, query)?,
+        None => build(config, runs_dir, query)?,
     };
     let mut stmt = conn.prepare(query)?;
     ensure!(stmt.readonly(), "only read-only queries are allowed");
@@ -146,7 +151,7 @@ fn to_json(value: ValueRef<'_>) -> Value {
 }
 
 /// Loads run files into memory. Trajectories and tasks are only read if the query needs them.
-fn build(runs_dir: &Path, query: &str) -> Result<Connection> {
+fn build(config: &tb_core::TbConfig, runs_dir: &Path, query: &str) -> Result<Connection> {
     let query = query.to_ascii_lowercase();
     // `SELECT *` includes the step counts of runs and trials.
     let with_steps = query.contains("steps") || query.replace("(*)", "").contains('*');
@@ -170,7 +175,7 @@ fn build(runs_dir: &Path, query: &str) -> Result<Connection> {
     }
     if query.contains("tasks") {
         let mut insert = tx.prepare("INSERT INTO tasks VALUES(?,?,?,?,?,?,?,?)")?;
-        for task in tasks() {
+        for task in tasks(config) {
             insert.execute(params![
                 task.id,
                 task.name,
@@ -187,8 +192,8 @@ fn build(runs_dir: &Path, query: &str) -> Result<Connection> {
     Ok(conn)
 }
 
-fn tasks() -> Vec<TaskSpec> {
-    match discover_tasks_lenient::<&str>(&[], &DiscoverOptions::default()) {
+fn tasks(config: &tb_core::TbConfig) -> Vec<TaskSpec> {
+    match discover_tasks_lenient::<&str>(&[], &DiscoverOptions::from_config(config, None)) {
         Ok(found) => found.tasks,
         Err(error) => {
             eprintln!("warning: tasks unavailable: {error}");
@@ -369,7 +374,11 @@ fn terms(q: &str) -> Vec<Term> {
     terms
 }
 
-pub(super) fn search(runs_dir: &Path, query: &SearchQuery) -> Result<Vec<SearchHit>> {
+pub(super) fn search(
+    config: &tb_core::TbConfig,
+    runs_dir: &Path,
+    query: &SearchQuery,
+) -> Result<Vec<SearchHit>> {
     let mut terms = terms(&query.q);
     ensure!(!terms.is_empty(), "nothing to search for in {:?}", query.q);
     let run_id = query.run_id.as_deref();
@@ -379,7 +388,7 @@ pub(super) fn search(runs_dir: &Path, query: &SearchQuery) -> Result<Vec<SearchH
     {
         return Ok(hits);
     }
-    let conn = build_search(runs_dir, &terms, run_id)?;
+    let conn = build_search(config, runs_dir, &terms, run_id)?;
     search_in(&conn, &mut terms, run_id, limit)
 }
 
@@ -456,7 +465,12 @@ fn matches(
 }
 
 /// Indexes the files that can match `terms` in memory.
-fn build_search(runs_dir: &Path, terms: &[Term], run_id: Option<&str>) -> Result<Connection> {
+fn build_search(
+    config: &tb_core::TbConfig,
+    runs_dir: &Path,
+    terms: &[Term],
+    run_id: Option<&str>,
+) -> Result<Connection> {
     let mut conn = Connection::open_in_memory()?;
     conn.execute_batch(SEARCH_SCHEMA)?;
     let tx = conn.transaction()?;
@@ -520,7 +534,7 @@ fn build_search(runs_dir: &Path, terms: &[Term], run_id: Option<&str>) -> Result
     }
     // Instructions belong to no run.
     if run_id.is_none() {
-        for task in tasks() {
+        for task in tasks(config) {
             add(None, &task.id, None, "instruction", &task.instruction)?;
         }
     }

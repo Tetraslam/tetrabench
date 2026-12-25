@@ -79,11 +79,17 @@ enum Command {
     #[command(hide = true)]
     Worker { id: String },
     /// Run tasks, suites or a Cartesian sweep.
-    Run(launch::Run),
+    Run {
+        /// Choose tasks and run settings interactively (requires a TTY).
+        #[arg(short, long)]
+        interactive: bool,
+        #[command(flatten)]
+        run: launch::RunArgs,
+    },
     /// Compare variants in one named matrix run.
     Ablate {
         #[command(flatten)]
-        run: launch::Run,
+        run: launch::RunArgs,
         /// An axis, e.g. model=a,b or mod=none,./config. Repeat to cross axes.
         #[arg(long, required = true)]
         vary: Vec<String>,
@@ -123,7 +129,7 @@ pub fn run() -> ExitCode {
     {
         return failure(machine, "credentials must be supplied by reference", 2);
     }
-    let cli = match Cli::try_parse() {
+    let mut cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) if machine || credentials.contains(e.to_string().as_bytes()) => {
             let code = e.exit_code();
@@ -137,6 +143,22 @@ pub fn run() -> ExitCode {
         }
         Err(e) => e.exit(),
     };
+    if let Command::Run { interactive, run } = &mut cli.command {
+        match run.picker_mode(
+            *interactive,
+            cli.json,
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        ) {
+            Ok(enabled) => *interactive = enabled,
+            Err(e) => return failure(machine, &e.to_string(), 2),
+        }
+    }
+    if let Command::Ablate { run, .. } = &cli.command
+        && run.missing_targets()
+    {
+        return failure(machine, "tb ablate requires a target or --tag", 2);
+    }
     let worker = matches!(cli.command, Command::Worker { .. });
     match dispatch(cli) {
         Ok(value) => {
@@ -185,7 +207,15 @@ fn dispatch(cli: Cli) -> Result<Value> {
                     let (spec, budget) = serde_json::from_reader(std::io::stdin().lock())?;
                     launch::local(&ctx, &id, spec, budget, false).await
                 }
-                Command::Run(run) => launch::start(run, vec![], &ctx).await,
+                Command::Run {
+                    mut run,
+                    interactive,
+                } => {
+                    if interactive && !run.pick(&ctx).await? {
+                        return Ok(Value::Null);
+                    }
+                    launch::start(run, vec![], &ctx).await
+                }
                 Command::Ablate { run, vary } => launch::start(run, vary, &ctx).await,
                 Command::Watch { run_id } => client::watch(&ctx, &run_id).await,
                 Command::Cancel { run_id } => launch::control(&ctx, &run_id, "cancel").await,
@@ -197,6 +227,17 @@ fn dispatch(cli: Cli) -> Result<Value> {
                 Command::Completions { .. } => unreachable!(),
             }
         })
+}
+
+fn terminal_size() -> (usize, usize) {
+    // SAFETY: ioctl receives a writable winsize, zero is valid for all fields.
+    unsafe {
+        let mut size: libc::winsize = std::mem::zeroed();
+        if libc::ioctl(1, libc::TIOCGWINSZ, &mut size) < 0 || size.ws_row == 0 || size.ws_col == 0 {
+            return (80, 24);
+        }
+        (size.ws_col.into(), size.ws_row.into())
+    }
 }
 
 fn table(headers: &[&str], mut rows: Vec<Vec<String>>) {

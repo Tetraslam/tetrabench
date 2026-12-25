@@ -325,6 +325,21 @@ async fn respond(mut socket: TcpStream, drop_stream: Arc<Notify>) {
     }
     let step = |id| AtifStep::new(id, StepKind::Assistant, "live");
     let body = match path {
+        "/api/runs" => {
+            assert!(request.starts_with("POST /api/runs "));
+            let len = request
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .unwrap()
+                .parse()
+                .unwrap();
+            let mut body = vec![0; len];
+            socket.read_exact(&mut body).await.unwrap();
+            let spec: tb_core::CreateRunRequest = serde_json::from_slice(&body).unwrap();
+            assert_eq!(spec.tasks, ["@systems-hard"]);
+            assert_eq!(spec.k, 3);
+            json!({"run_id":"new-run"})
+        }
         "/api/runs?limit=200" => json!([RunSummary {
             run_id: "live".into(),
             ..Default::default()
@@ -416,6 +431,20 @@ async fn live_worker_loads_traces_and_reconnects() {
     .await;
     assert_eq!(steps.len(), 2);
 
+    commands
+        .send(Command::Launch(Box::new(RunSpec {
+            tasks: vec!["@systems-hard".into()],
+            k: 3,
+            ..Default::default()
+        })))
+        .unwrap();
+    let accepted = wait(&mut updates, |u| match u {
+        Update::Launched(result) => Some(result),
+        _ => None,
+    })
+    .await;
+    assert_eq!(accepted.unwrap(), "new-run");
+    data(&mut updates).await;
     drop_stream.notify_one();
     connected(&mut updates, false).await;
     connected(&mut updates, true).await;

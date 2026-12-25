@@ -1388,6 +1388,30 @@ pub struct DiscoverOptions {
 }
 
 impl DiscoverOptions {
+    /// Builds discovery options combining the nearest local `benchmarks/` root,
+    /// the user data benchmarks root, and any configured `paths.task_dirs`.
+    pub fn from_config(config: &crate::TbConfig, cwd: Option<PathBuf>) -> Self {
+        let base_cwd = cwd
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_else(|| PathBuf::from("."));
+        let mut roots = default_task_roots(&base_cwd);
+        for dir in &config.paths.task_dirs {
+            if dir.is_dir()
+                && let Ok(canon) = dir.canonicalize()
+                && !roots.contains(&canon)
+            {
+                roots.push(canon);
+            }
+        }
+        Self {
+            cwd,
+            roots,
+            tags: Vec::new(),
+            exclude_tags: Vec::new(),
+        }
+    }
+
     fn resolved_cwd(&self) -> Result<PathBuf, TaskError> {
         match &self.cwd {
             Some(cwd) => Ok(cwd.clone()),

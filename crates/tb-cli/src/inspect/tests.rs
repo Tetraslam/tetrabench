@@ -172,7 +172,7 @@ fn sql_from_files_is_read_only() {
     let dir = tempfile::tempdir().unwrap();
     let runs = dir.path().join("runs");
     write_run(&runs, "r", RunStatus::Completed);
-    let query = |sql: &str| index::sql(&runs, sql, 3);
+    let query = |sql: &str| index::sql(&Default::default(), &runs, sql, 3);
     let got = query("SELECT run_id, status, passed, cost_usd FROM runs").unwrap();
     assert_eq!(
         got.rows,
@@ -211,7 +211,7 @@ fn searches_files_without_an_index() {
             run_id: run.map(Into::into),
             limit: Some(50),
         };
-        index::search(&runs, &query)
+        index::search(&Default::default(), &runs, &query)
     };
     let hits = search("foo::bar PANICKED", None).unwrap();
     assert_eq!(hits.len(), 8);
@@ -249,16 +249,21 @@ fn reads_the_daemon_index_until_runs_are_newer() {
         run_id: Some("r".into()),
         limit: None,
     };
-    let hits = index::search(&runs, &query).unwrap();
+    let hits = index::search(&Default::default(), &runs, &query).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(
         (hits[0].step_id, hits[0].task_id.as_deref()),
         (Some(3), Some("a"))
     );
     let ids = || {
-        index::sql(&runs, "SELECT run_id FROM runs ORDER BY run_id", 10)
-            .unwrap()
-            .rows
+        index::sql(
+            &Default::default(),
+            &runs,
+            "SELECT run_id FROM runs ORDER BY run_id",
+            10,
+        )
+        .unwrap()
+        .rows
     };
     assert_eq!(ids(), [[json!("indexed")]]);
 
@@ -267,7 +272,11 @@ fn reads_the_daemon_index_until_runs_are_newer() {
     let soon = std::time::SystemTime::now() + std::time::Duration::from_secs(5);
     later.set_modified(soon).unwrap();
     assert_eq!(ids(), [[json!("later")], [json!("r")]]);
-    assert!(index::search(&runs, &query).unwrap().is_empty());
+    assert!(
+        index::search(&Default::default(), &runs, &query)
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[test]
@@ -323,11 +332,13 @@ fn exports_find_tasks_outside_the_default_roots() {
     let paths = verifiers::recorded_paths(layout.as_ref(), &spec).unwrap();
     for id in ["adhoc-pinned", "adhoc-listed"] {
         assert_eq!(
-            verifiers::find_task(id, &paths).unwrap().instruction,
+            verifiers::find_task(id, &paths, &Default::default())
+                .unwrap()
+                .instruction,
             "fix it"
         );
     }
-    assert!(verifiers::find_task("adhoc-missing", &paths).is_none());
+    assert!(verifiers::find_task("adhoc-missing", &paths, &Default::default()).is_none());
 }
 
 #[test]

@@ -55,11 +55,29 @@ impl Args {
         if let Some(path) = self.data_dir {
             config.paths.data_dir = std::path::absolute(path)?;
         }
-        let discovery = DiscoverOptions {
-            roots: self.tasks_dir,
-            ..Default::default()
-        };
         config.validate()?;
+        let discovery = if self.tasks_dir.is_empty() {
+            DiscoverOptions::from_config(&config, None)
+        } else {
+            let mut seen = std::collections::HashSet::new();
+            let roots = self
+                .tasks_dir
+                .into_iter()
+                .chain(
+                    config
+                        .paths
+                        .task_dirs
+                        .iter()
+                        .filter(|p| p.is_dir())
+                        .cloned(),
+                )
+                .filter(|root| seen.insert(root.canonicalize().unwrap_or_else(|_| root.clone())))
+                .collect();
+            DiscoverOptions {
+                roots,
+                ..Default::default()
+            }
+        };
         Ok((config, discovery))
     }
 }
@@ -233,6 +251,24 @@ mod tests {
             [PathBuf::from("one"), PathBuf::from("two")]
         );
         assert!(args("0.0.0.0:4741")?.settings().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_task_dirs_precede_configured_roots_without_duplicates() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("config.toml");
+        fs::write(
+            &path,
+            "[paths]\ntask_dirs = ['extra', 'preferred', 'extra']\n",
+        )?;
+        let preferred = dir.path().join("preferred");
+        let extra = dir.path().join("extra");
+        fs::create_dir(&preferred)?;
+        fs::create_dir(&extra)?;
+        let mut args = Args::try_parse_from(["tbd", "--config", path.to_str().unwrap()])?;
+        args.tasks_dir = vec![preferred.clone(), preferred.clone()];
+        assert_eq!(args.settings()?.1.roots, [preferred, extra]);
         Ok(())
     }
 

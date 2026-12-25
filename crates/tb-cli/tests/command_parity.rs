@@ -255,3 +255,154 @@ fn closed_pipe_keeps_the_exit_status() {
         assert!(!stderr.contains("panicked"), "{line}: {stderr}");
     }
 }
+
+#[test]
+fn picker_refuses_pipes_and_json_without_reading_input() {
+    let bin = install();
+    let dir = tempdir().unwrap();
+    for line in ["tb run", "tb run -i", "tb run --interactive sample"] {
+        for args in forms(line) {
+            let out = command(bin.path(), dir.path(), &args).output().unwrap();
+            assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
+            if args.iter().any(|a| a == "--json") {
+                let json: Value = serde_json::from_slice(&out.stdout).unwrap();
+                assert!(json["error"].is_string());
+            } else {
+                assert!(out.stdout.is_empty());
+            }
+            assert!(describe(&out).contains(if line == "tb run" {
+                "requires a target"
+            } else {
+                "requires a TTY"
+            }));
+        }
+    }
+}
+
+#[test]
+fn configured_tasks_are_visible_outside_the_repository() {
+    let bin = install();
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let run = |line: &str| {
+        let out = command(bin.path(), root, &forms(line)[1]).output().unwrap();
+        assert!(out.status.success(), "{line}: {}", describe(&out));
+        serde_json::from_slice::<Value>(&out.stdout).unwrap()
+    };
+    let config = root.join(".config/tetrabench");
+    fs::create_dir_all(&config).unwrap();
+    fs::write(
+        config.join("config.toml"),
+        "[paths]\ntask_dirs = ['~/library']\n",
+    )
+    .unwrap();
+    fs::create_dir_all(root.join("library/systems")).unwrap();
+    run("tb task new library/systems/sample --tags wal");
+    for line in [
+        "tb task ls",
+        "tb task ls --suite systems",
+        "tb task ls @systems",
+        "tb task ls --tag wal",
+    ] {
+        assert_eq!(run(line)["tasks"][0]["id"], "sample");
+    }
+    assert_eq!(
+        run("tb task ls --tag other")["tasks"],
+        serde_json::json!([])
+    );
+    assert_eq!(run("tb task check sample --lint-only")["passed"], true);
+    for line in [
+        "tb run sample --engine local-ns --oracle",
+        "tb run @systems --engine local-ns --oracle",
+        "tb ablate @systems --engine local-ns --oracle --vary mod=none",
+    ] {
+        assert!(run(line)["run_id"].is_string());
+    }
+}
+
+#[test]
+fn picker_restores_terminal_on_escape_interrupt_and_confirmation() {
+    use std::{
+        fs::File,
+        io::Write,
+        os::fd::{AsRawFd, FromRawFd},
+        ptr::null_mut,
+    };
+    fn mode(tty: &File) -> libc::termios {
+        // SAFETY: tcgetattr initializes the struct on success.
+        unsafe {
+            let mut mode = std::mem::MaybeUninit::uninit();
+            assert_eq!(libc::tcgetattr(tty.as_raw_fd(), mode.as_mut_ptr()), 0);
+            mode.assume_init()
+        }
+    }
+    let bin = install();
+    let dir = tempdir().unwrap();
+    fs::create_dir_all(dir.path().join("benchmarks/demo")).unwrap();
+    assert!(
+        command(
+            bin.path(),
+            dir.path(),
+            &forms("tb task new benchmarks/demo/sample")[0]
+        )
+        .output()
+        .unwrap()
+        .status
+        .success()
+    );
+    for keys in [&b"\x1b"[..], b"sample\r\x03", b"sample\r\r"] {
+        // SAFETY: openpty writes two fresh descriptors, each transferred to one File.
+        let (mut master, slave) = unsafe {
+            let (mut m, mut s) = (-1, -1);
+            assert_eq!(
+                libc::openpty(&mut m, &mut s, null_mut(), null_mut(), null_mut()),
+                0
+            );
+            (File::from_raw_fd(m), File::from_raw_fd(s))
+        };
+        let before = mode(&slave);
+        let mut child = command(
+            bin.path(),
+            dir.path(),
+            &forms("tb run --oracle --engine local-ns")[0],
+        )
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+        let mut output = Vec::new();
+        let mut sent = false;
+        loop {
+            let mut fd = libc::pollfd {
+                fd: master.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one initialized descriptor. Bound failure time if raw input is broken.
+            if unsafe { libc::poll(&mut fd, 1, 5000) } != 1 {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("picker stalled: {}", String::from_utf8_lossy(&output));
+            }
+            let mut buf = [0; 4096];
+            let n = master.read(&mut buf).unwrap();
+            output.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&output);
+            if !sent && text.contains("Pick tasks") {
+                assert_eq!(mode(&slave).c_lflag & libc::ICANON, 0);
+                master.write_all(keys).unwrap();
+                sent = true;
+            }
+            if sent && mode(&slave).c_lflag == before.c_lflag {
+                break;
+            }
+        }
+        let after = mode(&slave);
+        assert_eq!(before.c_lflag, after.c_lflag);
+        assert_eq!(before.c_iflag, after.c_iflag);
+        assert_eq!(before.c_cc, after.c_cc);
+        assert!(child.wait().unwrap().success());
+        let runs = dir.path().join("runs");
+        assert_eq!(runs.exists(), keys == b"sample\r\r");
+    }
+}

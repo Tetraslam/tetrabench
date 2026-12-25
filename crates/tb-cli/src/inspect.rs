@@ -752,7 +752,7 @@ async fn search(
         .and_then(|run| run.local.as_ref()?.dir().parent())
         .filter(|root| *root != ctx.runs_dir);
     let hits: Vec<SearchHit> = match (elsewhere, ctx.daemon().await) {
-        (Some(root), _) => index::search(root, &query)?,
+        (Some(root), _) => index::search(&ctx.config, root, &query)?,
         (None, Some(daemon)) => {
             let mut path = format!("/api/search?q={}&limit={limit}", encode(&query.q));
             if let Some(id) = &query.run_id {
@@ -760,7 +760,7 @@ async fn search(
             }
             source::get(daemon, &path).await?
         }
-        (None, None) => index::search(&ctx.runs_dir, &query)?,
+        (None, None) => index::search(&ctx.config, &ctx.runs_dir, &query)?,
     };
     if !ctx.json {
         if hits.is_empty() {
@@ -796,7 +796,7 @@ async fn sql(ctx: &crate::Context, mut query: String, limit: usize) -> Result<Va
                 .await?;
             serde_json::from_value(value).context("unexpected response from /api/sql")?
         }
-        None => index::sql(&ctx.runs_dir, &query, limit)?,
+        None => index::sql(&ctx.config, &ctx.runs_dir, &query, limit)?,
     };
     if !ctx.json {
         let headers: Vec<&str> = response.columns.iter().map(String::as_str).collect();

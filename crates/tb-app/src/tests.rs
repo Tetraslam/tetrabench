@@ -486,6 +486,34 @@ fn sheet_key(caps: &[&str], ready: &dyn Fn(&mut App)) -> bool {
     })
 }
 
+/// Whether `cap` is handled with the new-run sheet open, and does what it should.
+fn in_new_run(cap: &str, ctrl: bool) -> bool {
+    let mut r = Rig::new();
+    r.keys("n");
+    r.app.new_run.clear();
+    let k = match cap {
+        "\u{2191}" => Key::Up,
+        "\u{2193}" => Key::Down,
+        "Space" => Key::Text(" ".into()),
+        _ => Key::Enter,
+    };
+    let handled = r.press(KeyEvent {
+        key: k.clone(),
+        mods: Mods {
+            ctrl,
+            ..Mods::default()
+        },
+    });
+    let n = &r.app.new_run;
+    handled
+        && match (k, ctrl) {
+            // Nothing is chosen, so the launch is refused and says why.
+            (Key::Enter, true) => n.error.is_some() && r.app.dialog.is_some(),
+            (Key::Up | Key::Down, _) => n.cursor.is_some(),
+            _ => n.picked.len() == 1,
+        }
+}
+
 #[test]
 fn every_key_on_the_sheet_does_something_where_the_sheet_says() {
     let on = |view: View| move |s: &mut App| s.view = view;
@@ -500,6 +528,10 @@ fn every_key_on_the_sheet_does_something_where_the_sheet_says() {
     for (group, keys) in overlays::SHORTCUTS.iter().flat_map(|c| c.iter()) {
         for (caps, what) in keys.iter() {
             let works = match (*group, *caps) {
+                ("In the new-run sheet", caps) => caps
+                    .iter()
+                    .filter(|c| **c != "Ctrl")
+                    .all(|c| in_new_run(c, caps[0] == "Ctrl")),
                 // The field has its own keys, which `views::trajectory` tests in place.
                 ("Typing a search", _) => continue,
                 (_, ["Ctrl", c]) => Rig::new().press(ctrl(c.to_ascii_lowercase().parse().unwrap())),
@@ -742,7 +774,15 @@ fn the_new_run_sheet_writes_the_command_it_will_run() {
     r.keys("n");
     assert_eq!(
         r.app.new_run.command(),
-        "tb run @systems-hard --harness opencode --model claude-opus-5 --engine docker -k 3"
+        "tb run @systems-hard --harness opencode --model ~deepseek/deepseek-flash-latest \
+         --mod none --engine docker -k 3"
+    );
+    r.app.new_run.mods = 1;
+    assert!(
+        r.app
+            .new_run
+            .command()
+            .contains(" --mod ~/Programming/dotagents ")
     );
     r.app.new_run.harness = 4;
     r.app.new_run.engine = 0;
@@ -751,17 +791,83 @@ fn the_new_run_sheet_writes_the_command_it_will_run() {
         r.app.new_run.command(),
         "tb run @systems-hard --oracle --engine local-ns -k 1"
     );
-    r.app.new_run.tasks = rune::TextEdit::new("  ");
+    r.app.new_run.clear();
     r.app.launch(&mut r.tx);
     assert!(r.app.new_run.error.is_some());
     assert_eq!(
         r.app.dialog,
         Some(Dialog::NewRun),
-        "an empty selector launches nothing"
+        "nothing selected launches nothing"
     );
-    r.app.new_run.tasks = rune::TextEdit::new("@perf-extreme");
+    r.app.new_run.filter = rune::TextEdit::new("@perf-extreme");
     r.app.launch(&mut r.tx);
     assert_eq!(r.app.dialog, None);
+    // What was typed is still the selection the next time the sheet opens.
+    r.keys("n");
+    assert!(r.app.new_run.command().starts_with("tb run @perf-extreme "));
+}
+
+#[test]
+fn n_opens_the_sheet_on_the_selected_task_only_from_the_catalogue() {
+    let mut r = Rig::new();
+    r.keys("5jj");
+    let id = r.app.data.tasks[2].id.clone();
+    r.keys("n");
+    assert_eq!(r.app.dialog, Some(Dialog::NewRun));
+    assert_eq!(r.app.new_run.targets(), std::slice::from_ref(&id));
+    assert_eq!(r.app.new_run.cursor.as_deref(), Some(id.as_str()));
+    assert!(
+        r.app
+            .new_run
+            .command()
+            .starts_with(&format!("tb run {id} "))
+    );
+    // From the miner, and from every other workspace, it opens on what it last held.
+    for view in View::ALL {
+        let mut r = Rig::new();
+        r.app.view = view;
+        r.app.tasks.miner = true;
+        r.keys("n");
+        assert_eq!(r.app.dialog, Some(Dialog::NewRun), "{view:?}");
+        assert_eq!(r.app.new_run.targets(), ["@systems-hard"], "{view:?}");
+    }
+    assert!(
+        hinted(&{
+            let mut s = App::demo();
+            s.view = View::Tasks;
+            s
+        })
+        .contains(&"run task")
+    );
+}
+
+#[test]
+fn the_sheets_keys_walk_and_tick_the_task_list() {
+    let mut r = Rig::new();
+    r.keys("n");
+    r.app.new_run.clear();
+    let ids: Vec<String> = r.app.data.tasks.iter().map(|t| t.id.clone()).collect();
+    assert!(r.press(key(Key::Down)) && r.press(key(Key::Down)));
+    assert_eq!(r.app.new_run.cursor.as_deref(), Some(ids[1].as_str()));
+    assert!(r.press(ch(' ')));
+    assert!(r.press(key(Key::Down)) && r.press(key(Key::Enter)));
+    assert_eq!(r.app.new_run.picked, ids[1..3]);
+    assert!(r.press(key(Key::Up)) && r.press(ch(' ')));
+    assert_eq!(r.app.new_run.picked, [ids[2].clone()]);
+    // Ctrl+Enter launches from anywhere in the sheet.
+    assert!(r.press(KeyEvent {
+        key: Key::Enter,
+        mods: Mods {
+            ctrl: true,
+            ..Mods::default()
+        },
+    }));
+    assert_eq!(r.app.dialog, None);
+    r.keys("n");
+    // Everything else on the keyboard is the sheet's own.
+    assert!(!r.press(ch('2')) && !r.press(ch('j')));
+    assert_eq!(r.app.view, View::Runs);
+    assert_eq!(r.app.dialog, Some(Dialog::NewRun));
 }
 
 #[test]

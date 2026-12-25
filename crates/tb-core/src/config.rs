@@ -284,6 +284,9 @@ pub struct DaemonConfig {
 pub struct PathsConfig {
     pub data_dir: PathBuf,
     pub cache_dir: PathBuf,
+    /// Additional roots scanned for benchmark suites and tasks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub task_dirs: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -487,6 +490,7 @@ impl TbConfig {
             paths: PathsConfig {
                 data_dir: dirs.data.join(APP),
                 cache_dir: dirs.cache.join(APP),
+                task_dirs: Vec::new(),
             },
             defaults: RunDefaults::default(),
             storage: StorageConfig::default(),
@@ -600,6 +604,15 @@ impl TbConfig {
         ] {
             if path.is_some_and(|path| !path.is_absolute()) {
                 return Err(invalid(field, "must be an absolute path"));
+            }
+        }
+
+        for (i, path) in self.paths.task_dirs.iter().enumerate() {
+            if !path.is_absolute() {
+                return Err(invalid(
+                    format!("paths.task_dirs[{i}]"),
+                    "must be an absolute path",
+                ));
             }
         }
 
@@ -884,6 +897,13 @@ fn anchor_paths(table: &mut Table, base: &Path, home: &Path) {
             ("env" | "secrets", _) => {}
             ("socket" | "data_dir" | "cache_dir" | "export_dir", Value::String(path)) => {
                 *path = anchor(path, base, home);
+            }
+            ("task_dirs", Value::Array(dirs)) => {
+                for entry in dirs {
+                    if let Value::String(path) = entry {
+                        *path = anchor(path, base, home);
+                    }
+                }
             }
             ("mods", Value::Array(mods)) => {
                 for entry in mods {

@@ -28,6 +28,7 @@ pub(crate) struct Data {
     /// Keyed by run ID.
     pub trials: HashMap<String, Vec<TrialRecord>>,
     pub tasks: Vec<String>,
+    pub suite_names: Vec<String>,
     /// Task ID to the name of the directory containing it.
     pub suites: HashMap<String, String>,
     pub engines: Vec<EngineStatus>,
@@ -44,12 +45,14 @@ pub(crate) struct Trace {
 
 #[derive(Debug)]
 pub(crate) enum Command {
+    Launch(Box<tb_core::RunSpec>),
     Refresh,
     Inspect { run_id: String, trial_id: String },
 }
 
 #[derive(Debug)]
 pub(crate) enum Update {
+    Launched(Result<String, String>),
     /// Replaces everything loaded so far.
     Data(Data),
     /// Trial ID and its full trace, replacing any steps streamed earlier.
@@ -128,6 +131,7 @@ impl TuiDataSource {
 }
 
 enum Done {
+    Launched(anyhow::Result<String>),
     Loaded(Data),
     Mined(anyhow::Result<Vec<MineSessionSummary>>),
     Traced(String, anyhow::Result<Trace>),
@@ -168,6 +172,10 @@ pub(crate) async fn worker(
         tokio::select! {
             command = commands.recv() => match command {
                 None => return,
+                Some(Command::Launch(spec))=>{
+                    let Some(daemon)=source.daemon.clone() else {send(Update::Launched(Err("offline: start tbd to launch runs".into())));continue;};
+                    jobs.spawn(async move {Done::Launched(daemon.launch(&spec).await)});
+                }
                 Some(Command::Refresh) => {
                     state.refresh(&source, &mut jobs);
                     state.mine(&source, &mut jobs);
@@ -203,6 +211,11 @@ pub(crate) async fn worker(
                     // Which job died is unknown, so unblock all of them.
                     state = State { sessions: state.sessions, ..Default::default() };
                     send(Update::Error(format!("background job failed: {error}")));
+                }
+                Ok(Done::Launched(result))=>{
+                    let accepted=result.is_ok();
+                    send(Update::Launched(result.map_err(|e|format!("{e:#}"))));
+                    if accepted {state.refresh(&source,&mut jobs);}
                 }
                 Ok(Done::Loaded(mut data)) => {
                     data.sessions.clone_from(&state.sessions);

@@ -13,6 +13,7 @@ mod commands;
 mod data;
 mod demo;
 mod overlays;
+mod picker;
 mod theme;
 mod ui;
 mod views;
@@ -116,7 +117,31 @@ fn spec() -> AppSpec<App> {
             }),
             ("palette", |s| s.palette.open()),
             ("shortcuts", |s| s.dialog = Some(Dialog::Shortcuts)),
-            ("new-run", |s| s.dialog = Some(Dialog::NewRun)),
+            ("new-run", |s| {
+                s.new_run.seed(&s.data);
+                s.dialog = Some(Dialog::NewRun);
+            }),
+            ("new-run-task", |s| {
+                scene_view(s, View::Tasks);
+                let id = s
+                    .data
+                    .tasks
+                    .get(5)
+                    .map(|t| t.id.clone())
+                    .unwrap_or_default();
+                s.new_run.seed(&s.data);
+                s.new_run.only_task(&id);
+                s.new_run.mods = 2;
+                s.new_run.mod_path =
+                    rune::TextEdit::new("~/Programming/dotagents?disable=skill:critique");
+                s.dialog = Some(Dialog::NewRun);
+            }),
+            ("new-run-filter", |s| {
+                s.new_run.seed(&s.data);
+                s.new_run.filter = rune::TextEdit::new("cache");
+                s.new_run.mods = 1;
+                s.dialog = Some(Dialog::NewRun);
+            }),
             ("search", |s| {
                 scene_view(s, View::Trajectory);
                 views::trajectory::scene_search(s, "fsync");

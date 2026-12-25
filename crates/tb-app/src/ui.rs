@@ -322,23 +322,6 @@ pub fn code(p: Paint, key: &str, src: &str, max_lines: Option<usize>, ink: Color
     well(p, block)
 }
 
-/// One command in a well, wrapped rather than cut: a command is only useful whole.
-pub fn command(p: Paint, key: &str, cmd: &str) -> El {
-    well(
-        p,
-        row().key(key.to_owned()).w_full().px(12.0).py(9.0).child(
-            text(cmd.to_owned())
-                .font(fig(p, 12.0))
-                .color(p.text())
-                .wrap()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .selectable(true),
-        ),
-    )
-}
-
 /// A unified diff: additions and removals in the verdict inks over a faint wash, hunk headers
 /// in the accent, context quiet.
 pub fn diff(p: Paint, key: &str, patch: &str, max_lines: Option<usize>) -> El {

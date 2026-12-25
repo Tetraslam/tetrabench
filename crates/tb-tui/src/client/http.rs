@@ -37,6 +37,22 @@ impl Daemon {
         })
     }
 
+    pub(super) async fn launch(&self, spec: &tb_core::RunSpec) -> Result<String> {
+        let response = self
+            .client
+            .post(format!("{}/api/runs", self.base))
+            .timeout(TIMEOUT)
+            .json(spec)
+            .send()
+            .await?;
+        let accepted: tb_core::CreateRunResponse = ok(response).await?.json().await?;
+        ensure!(
+            !accepted.run_id.trim().is_empty(),
+            "daemon returned no run_id"
+        );
+        Ok(accepted.run_id)
+    }
+
     /// Opens the event stream. Only the response headers are subject to a timeout.
     pub(super) async fn events(&self) -> Result<Response> {
         let request = self
@@ -95,6 +111,7 @@ impl Daemon {
             runs,
             trials,
             engines: engines.engines,
+            suite_names: tasks.suites,
             error,
             ..Default::default()
         };

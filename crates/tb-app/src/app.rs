@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use rune::{Cx, El, Key, KeyEvent, TextEdit, Tx, Waker, col, el, icon, row, text};
+use rune::{Cx, El, Key, KeyEvent, Tx, Waker, col, el, icon, row, text};
 use rune_ui::{
     AppShell, Button, ButtonSize, ChordBar, ChordHint, ChordState, ConfirmState, Density,
     EmptyState, NavItem, Paint, PaletteState, SidebarState, Toast, ToastHost, ToastOverlay, icons,
@@ -14,6 +14,7 @@ use tb_core::{RunStatus, TrialStatus};
 
 use crate::client::{self, Bridge, Req};
 use crate::data::Dataset;
+use crate::picker::NewRun;
 use crate::theme::{self, BenchTheme, verdict};
 use crate::views::{self, Hint, diff, engines, pareto, runs, tasks, trajectory};
 use crate::{commands, demo, overlays, ui};
@@ -213,50 +214,6 @@ pub fn press_of(ev: &KeyEvent) -> Option<Press> {
 pub const HARNESSES: [&str; 5] = ["opencode", "claude-code", "codex", "pi", "oracle"];
 pub const ENGINES: [&str; 4] = ["local-ns", "docker", "modal", "ssh"];
 pub const ATTEMPTS: [u32; 3] = [1, 3, 5];
-
-/// The run being composed in the new-run sheet.
-pub struct NewRun {
-    pub tasks: TextEdit,
-    pub model: TextEdit,
-    pub harness: usize,
-    pub engine: usize,
-    pub k: usize,
-    pub error: Option<&'static str>,
-}
-
-impl Default for NewRun {
-    fn default() -> Self {
-        Self {
-            tasks: TextEdit::new("@systems-hard"),
-            model: TextEdit::new("claude-opus-5"),
-            harness: 0,
-            engine: 1,
-            k: 1,
-            error: None,
-        }
-    }
-}
-
-impl NewRun {
-    /// The command this sheet stands for, as you would type it.
-    pub fn command(&self) -> String {
-        let harness = HARNESSES[self.harness];
-        let mut cmd = format!("tb run {}", self.tasks.text.trim());
-        if harness == "oracle" {
-            cmd.push_str(" --oracle");
-        } else {
-            cmd.push_str(&format!(
-                " --harness {harness} --model {}",
-                self.model.text.trim()
-            ));
-        }
-        cmd.push_str(&format!(
-            " --engine {} -k {}",
-            ENGINES[self.engine], ATTEMPTS[self.k]
-        ));
-        cmd
-    }
-}
 
 pub struct App {
     pub theme: BenchTheme,
@@ -548,27 +505,53 @@ impl App {
         }
     }
 
+    /// `n`: the sheet, on the task selected in Tasks & Mine, else on what it last held.
     pub fn open_new_run(&mut self, tx: &mut Tx) {
+        match tasks::run_target(self) {
+            Some(id) => self.open_new_run_for(&id, tx),
+            None => {
+                self.show_new_run(tx);
+            }
+        }
+    }
+
+    /// The sheet with exactly one task chosen.
+    pub fn open_new_run_for(&mut self, task: &str, tx: &mut Tx) {
+        if self.show_new_run(tx) {
+            self.new_run.only_task(task);
+            tx.scroll_into_view_in(overlays::PICK_ROWS, overlays::pick_key(task));
+        }
+    }
+
+    fn show_new_run(&mut self, tx: &mut Tx) -> bool {
         if self.offline() {
             self.say_offline(tx);
-            return;
+            return false;
         }
         self.palette.close();
-        self.new_run.error = None;
+        self.new_run.seed(&self.data);
         self.dialog = Some(Dialog::NewRun);
-        tx.focus_when_shown("new-run-tasks-input", false);
+        tx.focus_when_shown(overlays::FILTER_INPUT, false);
+        true
     }
 
     /// Launches what the new-run sheet describes.
     pub fn launch(&mut self, tx: &mut Tx) {
-        if self.new_run.tasks.text.trim().is_empty() {
-            self.new_run.error = Some("Name a suite, a tag or a task path.");
+        if !self.new_run.check() {
+            // The keyboard goes to the field that has to change.
+            let at_fault = match self.new_run.mod_error {
+                Some(_) => overlays::MOD_INPUT,
+                None => overlays::FILTER_INPUT,
+            };
+            tx.focus(at_fault, false);
             return;
         }
         if self.offline() {
             self.say_offline(tx);
             return;
         }
+        // What was typed as a selector is part of the selection the sheet reopens on.
+        self.new_run.keep_typed(&self.data);
         let cmd = self.new_run.command();
         self.dialog = None;
         tx.blur();
@@ -579,22 +562,7 @@ impl App {
             );
             return;
         }
-        let harness = HARNESSES[self.new_run.harness];
-        let spec = tb_core::RunSpec {
-            name: self
-                .new_run
-                .tasks
-                .text
-                .trim()
-                .trim_start_matches('@')
-                .to_owned(),
-            tasks: vec![self.new_run.tasks.text.trim().to_owned()],
-            models: vec![self.new_run.model.text.trim().to_owned()],
-            harnesses: vec![harness.to_owned()],
-            engine: ENGINES[self.new_run.engine].to_owned(),
-            k: ATTEMPTS[self.new_run.k],
-            ..Default::default()
-        };
+        let spec = self.new_run.spec();
         self.send(Req::Launch(Box::new(spec)));
         self.toast(Toast::new("Launching").description(cmd), tx);
     }
@@ -763,6 +731,12 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if s.dialog == Some(Dialog::NewRun) && ev.key == Key::Enter && (ev.mods.ctrl || ev.mods.cmd) {
         s.launch(tx);
         return true;
+    }
+    // The task list answers the arrows and Space whenever no field is being typed in; the
+    // filter field hands them over itself.
+    if s.dialog == Some(Dialog::NewRun) && !s.palette.is_open() {
+        let typing = tx.focused() == Some(overlays::FILTER_INPUT);
+        return (typing || tx.focused().is_none()) && overlays::on_list_key(s, ev, tx, typing);
     }
     if s.palette.is_open() || s.dialog.is_some() {
         return false;
@@ -1450,5 +1424,9 @@ pub fn hint_list(s: &App) -> Vec<Hint> {
 
 /// Whether a hinted key would do anything: those that change something need the daemon.
 pub fn hint_works(s: &App, (_, what): Hint) -> bool {
-    !(s.offline() && matches!(what, "new run" | "cancel" | "check" | "draft task"))
+    !(s.offline()
+        && matches!(
+            what,
+            "new run" | "run task" | "cancel" | "check" | "draft task"
+        ))
 }

@@ -1,3 +1,5 @@
+mod picker;
+mod terminal;
 use crate::{Context, offline, table};
 use anyhow::{Context as _, Result, bail, ensure};
 use clap::Args;
@@ -13,9 +15,8 @@ use tb_core::{DiscoverOptions, RunLayout, RunSpec, discover_tasks};
 use tb_harnesses::{ModResolveOptions, ModStack, ResolvedModBundle};
 
 #[derive(Args)]
-pub struct Run {
+pub struct RunArgs {
     /// Task paths, suite directories, @suite or globs. Defaults to all when filtering by tag.
-    #[arg(required_unless_present = "tag")]
     targets: Vec<String>,
     #[arg(long,value_parser=["local-ns","docker","modal","ssh","plugin","harbor"])]
     engine: Option<String>,
@@ -77,7 +78,7 @@ fn axes(spec: &mut RunSpec, expressions: &[String]) -> Result<()> {
     Ok(())
 }
 
-fn stack_name(raw: &str, run: &Run) -> Result<String> {
+fn stack_name(raw: &str, run: &RunArgs) -> Result<String> {
     if raw == "none" {
         return Ok(raw.into());
     }
@@ -156,7 +157,7 @@ pub fn resolve_mod(name: &str, harness: &str) -> Result<ResolvedModBundle> {
     stack.resolve(harness, &opts)
 }
 
-impl Run {
+impl RunArgs {
     fn plan(&self, mut vary: Vec<String>, ctx: &Context) -> Result<RunSpec> {
         ensure!(
             self.budget.is_none_or(|x| x.is_finite() && x > 0.),
@@ -176,7 +177,7 @@ impl Run {
             } else {
                 vec![]
             },
-            ..Default::default()
+            ..DiscoverOptions::from_config(&ctx.config, None)
         };
         spec.tasks = discover_tasks(&selectors, &opts)?
             .into_iter()
@@ -288,7 +289,7 @@ impl Run {
     }
 }
 
-pub async fn start(args: Run, vary: Vec<String>, ctx: &Context) -> Result<Value> {
+pub async fn start(args: RunArgs, vary: Vec<String>, ctx: &Context) -> Result<Value> {
     let spec = args.plan(vary, ctx)?;
     if args.budget.is_none()
         && let Some(d) = ctx.daemon().await
@@ -500,7 +501,7 @@ mod tests {
             "foo=a+b&c",
             "--mod-strip-missing-secrets",
         ])?;
-        let crate::Command::Run(args) = parsed.command else {
+        let crate::Command::Run { run: args, .. } = parsed.command else {
             unreachable!()
         };
         let name = stack_name(&format!("{}+{}", base.display(), overlay.display()), &args)?;

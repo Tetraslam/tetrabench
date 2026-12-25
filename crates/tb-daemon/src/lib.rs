@@ -37,8 +37,11 @@ pub struct Daemon {
 
 impl Daemon {
     /// Open and reconcile on a blocking thread, before accepting requests.
-    pub fn open(config: TbConfig, discovery: DiscoverOptions) -> Result<AppState> {
+    pub fn open(config: TbConfig, mut discovery: DiscoverOptions) -> Result<AppState> {
         config.validate()?;
+        if discovery.roots.is_empty() {
+            discovery.roots = DiscoverOptions::from_config(&config, discovery.cwd.clone()).roots;
+        }
         let started = Instant::now();
         DirBuilder::new()
             .recursive(true)

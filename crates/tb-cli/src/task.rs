@@ -47,6 +47,9 @@ pub enum Task {
     Ls {
         /// Directories, globs, ids, `@suite`, or `tag:name`. Default: every known task.
         selectors: Vec<String>,
+        /// Select a named suite (equivalent to @name).
+        #[arg(long, conflicts_with = "selectors")]
+        suite: Option<String>,
         /// Keep tasks with any of these tags.
         #[arg(long, value_delimiter = ',')]
         tag: Vec<String>,
@@ -113,7 +116,16 @@ pub enum Template {
 
 pub async fn run(cmd: Task, ctx: &crate::Context) -> Result<Value> {
     match cmd {
-        Task::Ls { selectors, tag } => list(selectors, tag, ctx.json).await,
+        Task::Ls {
+            mut selectors,
+            suite,
+            tag,
+        } => {
+            if let Some(name) = suite {
+                selectors.push(format!("@{}", name.trim_start_matches('@')));
+            }
+            list(selectors, tag, ctx).await
+        }
         Task::New {
             path,
             template,
@@ -135,7 +147,15 @@ pub async fn run(cmd: Task, ctx: &crate::Context) -> Result<Value> {
             mutants: _,
         } => {
             let jobs = jobs.map(usize::from);
-            let checked = check(selectors, engine.as_deref(), jobs, lint_only, ctx.json).await?;
+            let checked = check(
+                selectors,
+                DiscoverOptions::from_config(&ctx.config, None),
+                engine.as_deref(),
+                jobs,
+                lint_only,
+                ctx.json,
+            )
+            .await?;
             let failed = checked.iter().filter(|task| !task.passed).count();
             let value = json!({"passed": failed == 0, "tasks": checked});
             if !ctx.json {
@@ -154,7 +174,7 @@ pub async fn run(cmd: Task, ctx: &crate::Context) -> Result<Value> {
                 !ctx.json || !command.is_empty(),
                 "--json needs a command: tb --json task shell {task} -- <command>"
             );
-            let spec = find_one(task).await?;
+            let spec = find_one(task, DiscoverOptions::from_config(&ctx.config, None)).await?;
             let interactive = command.is_empty();
             let (value, code) = shell(spec, engine.as_deref(), oracle, command).await?;
             if !ctx.json && !interactive {
@@ -183,10 +203,10 @@ fn finish(value: Value, code: i32, json: bool) -> Value {
 // ls
 // ---------------------------------------------------------------------------
 
-async fn list(selectors: Vec<String>, tags: Vec<String>, json: bool) -> Result<Value> {
+async fn list(selectors: Vec<String>, tags: Vec<String>, ctx: &crate::Context) -> Result<Value> {
     let options = DiscoverOptions {
         tags,
-        ..Default::default()
+        ..DiscoverOptions::from_config(&ctx.config, None)
     };
     let (found, suites) = tokio::task::spawn_blocking(move || {
         let found = discover_tasks_lenient(&selectors, &options)?;
@@ -194,21 +214,48 @@ async fn list(selectors: Vec<String>, tags: Vec<String>, json: bool) -> Result<V
         Ok::<_, TaskError>((found, suites))
     })
     .await??;
-    if !json {
-        let cwd = std::env::current_dir()?;
-        let rows = found.tasks.iter().map(|task| {
-            vec![
-                task.id.clone(),
-                task.difficulty.clone().unwrap_or_else(|| "-".into()),
-                task.config.mutants.len().to_string(),
-                task.tags.join(","),
-                relative(&task.path, &cwd),
-            ]
-        });
-        crate::table(
-            &["TASK", "DIFFICULTY", "MUTANTS", "TAGS", "PATH"],
-            rows.collect(),
-        );
+    if !ctx.json {
+        let mut rows: Vec<_> = found
+            .tasks
+            .iter()
+            .map(|task| {
+                vec![
+                    suite_name(task, &suites).to_owned(),
+                    task.id.clone(),
+                    task.difficulty.clone().unwrap_or_else(|| "-".into()),
+                    task.tags.join(", "),
+                    task.config.mutants.len().to_string(),
+                ]
+            })
+            .collect();
+        rows.sort_unstable();
+        for i in (1..rows.len()).rev() {
+            if rows[i][0] == rows[i - 1][0] {
+                rows[i][0].clear();
+            }
+        }
+        let headers = ["SUITE", "TASK", "DIFFICULTY", "TAGS", "MUTANTS"];
+        if std::io::stdout().is_terminal() {
+            // Keep the last column visible on laptops. Redirected output retains every tag.
+            let fixed = 8 + [0, 1, 2, 4]
+                .into_iter()
+                .map(|i| {
+                    rows.iter()
+                        .map(|r| r[i].chars().count())
+                        .max()
+                        .unwrap_or(0)
+                        .max(headers[i].len())
+                })
+                .sum::<usize>();
+            let width = crate::terminal_size().0.saturating_sub(fixed).max(4);
+            for row in &mut rows {
+                if row[3].chars().count() > width {
+                    row[3] = row[3].chars().take(width - 1).collect();
+                    row[3].push('…');
+                }
+            }
+        }
+        crate::table(&headers, rows);
         for error in &found.errors {
             eprintln!("skipped: {}", printable(&error.to_string()));
         }
@@ -217,12 +264,11 @@ async fn list(selectors: Vec<String>, tags: Vec<String>, json: bool) -> Result<V
     Ok(json!({"tasks": found.tasks, "suites": suites, "errors": found.errors}))
 }
 
-fn relative(path: &Path, cwd: &Path) -> String {
-    match path.strip_prefix(cwd) {
-        Ok(inside) if inside.as_os_str().is_empty() => ".".into(),
-        Ok(inside) => inside.display().to_string(),
-        Err(_) => path.display().to_string(),
-    }
+pub(crate) fn suite_name<'a>(task: &TaskSpec, suites: &'a [tb_core::SuiteSpec]) -> &'a str {
+    suites
+        .iter()
+        .find(|s| task.path.starts_with(&s.path))
+        .map_or("-", |s| s.name.as_str())
 }
 
 /// Task output may hold terminal escapes.
@@ -302,13 +348,14 @@ impl Checked {
 
 async fn check(
     selectors: Vec<String>,
+    options: DiscoverOptions,
     engine: Option<&str>,
     jobs: Option<usize>,
     lint: bool,
     quiet: bool,
 ) -> Result<Vec<Checked>> {
     let (tasks, mut checked) = tokio::task::spawn_blocking(move || {
-        let found = discover_tasks_lenient(&selectors, &DiscoverOptions::default())?;
+        let found = discover_tasks_lenient(&selectors, &options)?;
         let broken: Vec<_> = found.errors.into_iter().map(Checked::unloadable).collect();
         let validations = validate_tasks(&found.tasks);
         let tasks: Vec<_> = found.tasks.into_iter().zip(validations).collect();
@@ -627,15 +674,14 @@ impl Signals {
 // shell
 // ---------------------------------------------------------------------------
 
-async fn find_one(selector: String) -> Result<TaskSpec> {
+async fn find_one(selector: String, options: DiscoverOptions) -> Result<TaskSpec> {
     if Path::new(&selector).join(tb_core::TASK_FILE).is_file() {
         return Ok(TaskSpec::load(&selector)?);
     }
     let shown = selector.clone();
-    let mut tasks = tokio::task::spawn_blocking(move || {
-        tb_core::discover_tasks(&[selector], &DiscoverOptions::default())
-    })
-    .await??;
+    let mut tasks =
+        tokio::task::spawn_blocking(move || tb_core::discover_tasks(&[selector], &options))
+            .await??;
     ensure!(
         tasks.len() == 1,
         "`{shown}` matches {} tasks, expected one",
@@ -1771,9 +1817,16 @@ mod tests {
             }
         }
         let expected = selectors.len();
-        let checked = check(selectors, Some("local-ns"), None, false, true)
-            .await
-            .unwrap();
+        let checked = check(
+            selectors,
+            DiscoverOptions::default(),
+            Some("local-ns"),
+            None,
+            false,
+            true,
+        )
+        .await
+        .unwrap();
         assert_eq!(checked.len(), expected);
         for task in &checked {
             let report = serde_json::to_string_pretty(task).unwrap();

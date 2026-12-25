@@ -11,7 +11,7 @@ use rune_ui::{
 };
 
 use super::Hint;
-use crate::app::{App, Conn, Press};
+use crate::app::{App, Conn, Press, View};
 use crate::client::Req;
 use crate::data::{MineSession, Run, TaskInfo};
 use crate::theme::verdict;
@@ -238,6 +238,14 @@ fn started_unix(m: &MineSession) -> Option<i64> {
 
 // ---- actions ----
 
+/// The task a new run opens on from here: the one selected in the catalogue.
+pub fn run_target(s: &App) -> Option<String> {
+    if s.view != View::Tasks || s.tasks.miner {
+        return None;
+    }
+    selected_task(s).map(|t| t.id.clone())
+}
+
 fn copy_run_command(s: &mut App, tx: &mut Tx) {
     if let Some((a, b)) = selected_task(s).map(|t| run_parts(s, t)) {
         s.copy(format!("{a} {b}"), tx);
@@ -445,14 +453,20 @@ pub fn hints(s: &App) -> Vec<Hint> {
             (&["Tab"], "tasks"),
         ];
     }
-    vec![
+    let mut out: Vec<Hint> = vec![
         (&["j", "k"], "task"),
+        (&["n"], "run task"),
         (&["o"], "check"),
         (&["s"], "copy command"),
         (&["↵"], "last failure"),
         (&["/"], "filter"),
         (&["Tab"], "miner"),
-    ]
+    ];
+    // The narrowest window has no room for all seven beside the global three.
+    if s.pane_w() < 800.0 {
+        out.retain(|(_, what)| *what != "last failure");
+    }
+    out
 }
 
 // ---- view ----
@@ -1009,13 +1023,32 @@ fn task_detail(s: &App, p: Paint) -> El {
         .w_full()
         .gap(6.0)
         .child(
-            text(t.id.clone())
-                .role("heading")
-                .level(2)
-                .font(ui::title(p, 18.0))
-                .color(p.text())
-                .truncate()
-                .selectable(true),
+            row()
+                .key("title-row")
+                .w_full()
+                .gap(12.0)
+                .center_y()
+                .child(
+                    text(t.id.clone())
+                        .role("heading")
+                        .level(2)
+                        .font(ui::title(p, 18.0))
+                        .color(p.text())
+                        .truncate()
+                        .selectable(true)
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(ui::keys(p, "run-task-cap", &["n"]))
+                .child(
+                    Button::new("Run")
+                        .key("task-run")
+                        .size(ButtonSize::Small)
+                        .disabled(s.offline())
+                        .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_new_run(tx))
+                        .build(p),
+                ),
         )
         .child(
             text(t.description.clone())

@@ -1077,3 +1077,365 @@ fn a_toast_closes_by_click() {
     click(&mut rt, &close);
     assert!(!says(&rt, "Refreshed"));
 }
+
+// ---- the new-run sheet ----
+
+/// The sheet, opened with `n` from `view`, settled and with its filter field focused.
+fn sheet(view: View) -> Rt {
+    let mut rt = at(view);
+    type_keys(&mut rt, "n");
+    rt.settle_all();
+    rt.frame(DT);
+    assert_eq!(rt.state.dialog, Some(Dialog::NewRun));
+    rt
+}
+
+fn focused(rt: &Rt) -> Option<String> {
+    rt.elements().into_iter().find(|e| e.focused)?.key
+}
+
+/// Types into whatever has the keyboard, through the runtime's own key path.
+fn type_text(rt: &mut Rt, copy: &str) {
+    for c in copy.chars() {
+        rt.key(ch(c));
+    }
+    rt.frame(DT);
+    rt.frame(DT);
+}
+
+/// The task rows the sheet has drawn, top to bottom.
+fn picks(rt: &Rt) -> Vec<String> {
+    rt.elements()
+        .into_iter()
+        .filter(|e| !e.exiting && e.role == "checkbox")
+        .filter_map(|e| e.key?.strip_prefix("pick-").map(str::to_owned))
+        .collect()
+}
+
+fn suite_tasks(rt: &Rt, suite: &str) -> Vec<String> {
+    let tasks = rt.state.data.tasks.iter();
+    tasks
+        .filter(|t| t.suite == suite)
+        .map(|t| t.id.clone())
+        .collect()
+}
+
+#[test]
+fn suite_chips_choose_whole_suites_and_all_of_them() {
+    let mut rt = sheet(View::Runs);
+    let suites: Vec<String> = rt.state.data.suites().into_iter().map(Into::into).collect();
+    assert!(suites.len() > 2);
+    assert_eq!(rt.state.new_run.suites, [suites[0].clone()]);
+    // Every discovered suite has a chip that says how many tasks it holds.
+    for suite in &suites {
+        let chip = found(&rt, &format!("suite-chip-{suite}")).remove(0);
+        let n = suite_tasks(&rt, suite).len();
+        assert_eq!(
+            chip.label.as_deref(),
+            Some(format!("@{suite}, {n}").as_str())
+        );
+    }
+    click(&mut rt, &format!("suite-chip-{}", suites[1]));
+    assert_eq!(rt.state.new_run.suites, suites[..2]);
+    assert!(says(&rt, &format!("@{}, @{}", suites[0], suites[1])));
+    click(&mut rt, &format!("suite-chip-{}", suites[0]));
+    assert_eq!(rt.state.new_run.suites, [suites[1].clone()]);
+    assert_eq!(
+        rt.state.new_run.targets(),
+        [format!("@{}", suites[1])],
+        "a second press takes the suite back out"
+    );
+
+    click(&mut rt, "suite-chip-all");
+    assert!(rt.state.new_run.all);
+    assert_eq!(rt.state.new_run.targets(), ["@all"]);
+    let total = rt.state.data.tasks.len();
+    assert!(says(&rt, &format!("{total} of {total}")));
+    // From everything, a suite's chip narrows to that suite alone.
+    click(&mut rt, &format!("suite-chip-{}", suites[2]));
+    assert_eq!(rt.state.new_run.targets(), [format!("@{}", suites[2])]);
+    assert_eq!(rt.state.dialog, Some(Dialog::NewRun));
+}
+
+#[test]
+fn task_rows_tick_one_by_one_and_split_a_suite() {
+    let mut rt = sheet(View::Runs);
+    let suites: Vec<String> = rt.state.data.suites().into_iter().map(Into::into).collect();
+    let (first, second) = (suite_tasks(&rt, &suites[0]), suite_tasks(&rt, &suites[1]));
+    // Every task is in the list, and the list shows seven rows of them at a time.
+    assert_eq!(picks(&rt).len(), rt.state.data.tasks.len());
+    let list = found(&rt, crate::overlays::PICK_ROWS).remove(0);
+    let row = found(&rt, &pick(&first[0])).remove(0);
+    assert_eq!(list.rect[3], 7.0 * row.rect[3]);
+    for id in [&second[0], &second[1]] {
+        click(&mut rt, &pick(id));
+    }
+    assert_eq!(rt.state.new_run.picked, second[..2]);
+    assert_eq!(rt.state.new_run.suites, [suites[0].clone()]);
+    assert!(says(&rt, &format!("@{} + 2 tasks", suites[0])));
+    assert!(says(&rt, &format!("2/{}", second.len())), "the chip counts");
+    // The row last pressed is where the keys are.
+    assert!(barred(&rt, &pick(&second[1])));
+
+    // Unticking a task of a whole suite leaves the rest of that suite ticked.
+    click(&mut rt, &pick(&first[0]));
+    assert!(rt.state.new_run.suites.is_empty());
+    let n = &rt.state.new_run;
+    assert_eq!(n.picked.len(), first.len() - 1 + 2);
+    assert!(!n.picked.contains(&first[0]));
+    assert!(says(&rt, &format!("{} tasks selected", first.len() + 1)));
+    click(&mut rt, &pick(&second[0]));
+    assert!(!rt.state.new_run.picked.contains(&second[0]));
+    let cmd = rt.state.new_run.command();
+    assert!(cmd.contains(&second[1]) && !cmd.contains(&second[0]));
+}
+
+/// The command the sheet shows it will run.
+fn previews(rt: &Rt) -> String {
+    let parts = rt.elements().into_iter().filter(|e| !e.exiting);
+    parts
+        .filter(|e| e.path.contains("/new-run-command/parts/"))
+        .filter_map(|e| e.text)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn pick(id: &str) -> String {
+    crate::overlays::pick_key(id)
+}
+
+#[test]
+fn typing_filters_the_list_and_the_keys_tick_what_is_left() {
+    let mut rt = sheet(View::Runs);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(crate::overlays::FILTER_INPUT),
+        "the sheet opens ready to type"
+    );
+    let all = rt.state.data.tasks.len();
+    // Letters scattered through one task's id.
+    let target = rt.state.data.tasks[all - 1].id.clone();
+    let loose: String = target.chars().filter(|c| *c != '-').step_by(2).collect();
+    type_text(&mut rt, &loose);
+    assert_eq!(rt.state.new_run.filter.text, loose);
+    let drawn = picks(&rt);
+    assert!(drawn.contains(&target), "{loose} finds {target}: {drawn:?}");
+    assert!(drawn.len() < all.min(7));
+    assert_eq!(
+        rt.state.view,
+        View::Runs,
+        "typing never reaches the workspace"
+    );
+
+    // Down and Space, in the field: the second row, if there is one, else the only one.
+    rt.key(key(Key::Down));
+    rt.key(key(Key::Down));
+    rt.key(ch(' '));
+    rt.frame(DT);
+    let at = (drawn.len() - 1).min(1);
+    assert_eq!(rt.state.new_run.picked, [drawn[at].clone()]);
+    assert_eq!(
+        rt.state.new_run.filter.text, loose,
+        "Space ticked, not typed"
+    );
+    // Enter does the same, and here takes it back out.
+    rt.key(key(Key::Enter));
+    rt.frame(DT);
+    assert!(rt.state.new_run.picked.is_empty());
+    assert_eq!(
+        rt.state.dialog,
+        Some(Dialog::NewRun),
+        "Enter alone launches nothing"
+    );
+
+    // A click on a filtered row ticks it too.
+    click(&mut rt, &pick(&target));
+    assert_eq!(rt.state.new_run.picked, std::slice::from_ref(&target));
+
+    // Nothing matches: the list says so, and the selection is untouched.
+    rt.update(|s, _| s.new_run.filter = rune::TextEdit::new("zzzz"));
+    rt.frame(DT);
+    assert!(picks(&rt).is_empty());
+    assert!(says(&rt, "No task matches"));
+    assert_eq!(rt.state.new_run.picked, [target]);
+}
+
+#[test]
+fn a_typed_selector_is_a_target_as_it_stands() {
+    let mut rt = sheet(View::Runs);
+    click(&mut rt, "suite-chip-all");
+    click(&mut rt, "suite-chip-all");
+    assert!(rt.state.new_run.targets().is_empty());
+    type_text(&mut rt, "./benchmarks/mine/new-task");
+    assert_eq!(rt.state.new_run.targets(), ["./benchmarks/mine/new-task"]);
+    assert!(says(&rt, "runs as typed"));
+    assert!(
+        rt.state
+            .new_run
+            .command()
+            .starts_with("tb run ./benchmarks/mine/new-task --harness")
+    );
+    // Enter keeps it as a chip and frees the field for the next one.
+    rt.key(key(Key::Enter));
+    rt.frame(DT);
+    assert_eq!(rt.state.new_run.custom, ["./benchmarks/mine/new-task"]);
+    assert!(rt.state.new_run.filter.text.is_empty());
+    assert!(shown(&rt, "custom-chip-0"));
+    type_text(&mut rt, "tag:perf");
+    assert_eq!(
+        rt.state.new_run.targets(),
+        ["./benchmarks/mine/new-task", "tag:perf"]
+    );
+    // The chip's press drops the kept selector.
+    click(&mut rt, "custom-chip-0");
+    assert_eq!(rt.state.new_run.targets(), ["tag:perf"]);
+}
+
+#[test]
+fn a_model_chip_sets_the_model_in_one_click() {
+    let mut rt = sheet(View::Runs);
+    let models = crate::picker::NewRun::model_choices(&rt.state.data);
+    assert!(
+        models.len() > crate::picker::MODELS.len(),
+        "runs add theirs"
+    );
+    assert_eq!(rt.state.new_run.model.text, models[0]);
+    for i in [2, models.len() - 1, 0] {
+        click(&mut rt, &format!("model-chip-{i}"));
+        assert_eq!(rt.state.new_run.model.text, models[i]);
+        assert!(
+            rt.state
+                .new_run
+                .command()
+                .contains(&format!("--model {} ", models[i]))
+        );
+        let chip = found(&rt, &format!("model-chip-{i}")).remove(0);
+        assert_eq!(chip.label.as_deref(), Some(models[i].as_str()));
+    }
+    // The field is still free text.
+    click(&mut rt, "new-run-model-input");
+    assert_eq!(focused(&rt).as_deref(), Some("new-run-model-input"));
+    rt.key(key(Key::End));
+    type_text(&mut rt, "-x");
+    assert_eq!(rt.state.new_run.model.text, format!("{}-x", models[0]));
+    // The oracle takes no model and no mods: neither is offered.
+    click(&mut rt, "harness-4");
+    assert!(!shown(&rt, "model-chip-0") && !shown(&rt, "mod-0"));
+}
+
+#[test]
+fn the_mod_stack_switches_and_custom_asks_for_its_path() {
+    let mut rt = sheet(View::Runs);
+    assert!(rt.state.new_run.command().contains(" --mod none "));
+    assert!(!shown(&rt, "new-run-mod-input"));
+    click(&mut rt, "mod-1");
+    assert_eq!(rt.state.new_run.mods, 1);
+    assert!(
+        rt.state
+            .new_run
+            .command()
+            .contains(" --mod ~/Programming/dotagents ")
+    );
+    assert!(says(&rt, "--mod ~/Programming/dotagents"), "in the preview");
+
+    click(&mut rt, "mod-2");
+    rt.settle_all();
+    rt.frame(DT);
+    assert!(shown(&rt, "new-run-mod-input"));
+    assert_eq!(focused(&rt).as_deref(), Some("new-run-mod-input"));
+    // No path yet: the launch is refused in place.
+    click(&mut rt, "new-run-launch");
+    assert_eq!(rt.state.dialog, Some(Dialog::NewRun));
+    assert!(says(&rt, crate::picker::NO_MOD));
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some("new-run-mod-input"),
+        "the keyboard is on the field at fault"
+    );
+    type_text(&mut rt, "./mods/lean");
+    assert_eq!(rt.state.new_run.spec().mods, ["./mods/lean"]);
+    assert!(previews(&rt).contains(" --mod ./mods/lean --engine"));
+    assert_eq!(previews(&rt), rt.state.new_run.command());
+
+    click(&mut rt, "mod-0");
+    assert!(!shown(&rt, "new-run-mod-input"));
+    assert_eq!(rt.state.new_run.spec().mods, ["none"]);
+    let toasts = rt.state.toasts.len();
+    click(&mut rt, "new-run-launch");
+    assert_eq!(rt.state.dialog, None);
+    assert_eq!(rt.state.toasts.len(), toasts + 1);
+}
+
+#[test]
+fn run_in_the_task_pane_opens_the_sheet_on_that_task_as_n_does() {
+    let (mut mouse, mut keys) = (at(View::Tasks), at(View::Tasks));
+    let listed = rows(&mouse, "task-rows", "task-");
+    click(&mut mouse, &listed[2]);
+    type_keys(&mut keys, "jj");
+    let id = listed[2].trim_start_matches("task-").to_owned();
+    click(&mut mouse, "task-run");
+    type_keys(&mut keys, "n");
+    for rt in [&mut mouse, &mut keys] {
+        rt.settle_all();
+        rt.frame(DT);
+        assert_eq!(rt.state.dialog, Some(Dialog::NewRun));
+        assert_eq!(rt.state.new_run.targets(), std::slice::from_ref(&id));
+        assert!(says(rt, "1 task selected"));
+        assert!(previews(rt).starts_with(&format!("tb run {id} --harness")));
+        assert!(barred(rt, &pick(&id)), "the list is on that task");
+    }
+    assert_eq!(state(&mouse), state(&keys));
+
+    // Esc closes it, and the single keys are the workspace's again.
+    mouse.key(key(Key::Escape));
+    mouse.frame(DT);
+    mouse.settle_all();
+    mouse.frame(DT);
+    assert_eq!(mouse.state.dialog, None);
+    assert_eq!(
+        focused(&mouse),
+        None,
+        "nothing is left holding the keyboard"
+    );
+    type_keys(&mut mouse, "j");
+    assert!(barred(&mouse, &listed[3]));
+    type_keys(&mut mouse, "1");
+    assert_eq!(mouse.state.view, View::Runs);
+    // From here the sheet remembers the task it was last opened on.
+    type_keys(&mut mouse, "n");
+    assert_eq!(mouse.state.new_run.targets(), [id]);
+}
+
+#[test]
+fn the_sheet_fits_the_window_without_scrolling_its_body() {
+    for size in [WINDOW, (960.0, 640.0)] {
+        for custom in [false, true] {
+            let mut app = App::demo();
+            app.view = View::Runs;
+            let mut rt = runtime(app, size, true);
+            rt.frame(0.0);
+            type_keys(&mut rt, "n");
+            rt.update(|s, _| s.new_run.mods = if custom { 2 } else { 0 });
+            rt.settle_all();
+            rt.frame(DT);
+            let edge = |key: &str| {
+                let e = found(&rt, key).remove(0);
+                (e.rect[1], e.rect[1] + e.rect[3])
+            };
+            let (top, bottom) = edge("new-run-dialog");
+            assert!(top >= 0.0 && bottom <= size.1, "{size:?}: {top}..{bottom}");
+            // The command and the footer are both on screen, whole.
+            let (_, cmd) = edge("new-run-command");
+            let (launch, _) = edge("new-run-launch");
+            assert!(
+                cmd < launch,
+                "{size:?} custom={custom}: {cmd} over {launch}"
+            );
+            let (_, fields) = edge("new-run-fields");
+            assert!(
+                fields <= launch,
+                "{size:?} custom={custom}: the body is cut"
+            );
+        }
+    }
+}
