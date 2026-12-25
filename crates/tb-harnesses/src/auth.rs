@@ -130,7 +130,7 @@ impl Provider {
     /// 1Password item used when [`key_env`](Self::key_env) is unset.
     const fn opa_fallback(self) -> Option<&'static str> {
         match self {
-            Self::OpenRouter => Some("op://Agents/OpenRouter API Key - experiments/credential"),
+            Self::OpenRouter => Some("op://Agents/OpenRouter API Key - tetrabench/credential"),
             Self::Anthropic => Some("op://Agents/Anthropic API Key/credential"),
             Self::OpenAi => Some("op://Agents/OpenAI API Key/credential"),
             Self::LiteLlm | Self::Llama => None,
@@ -769,7 +769,7 @@ mod tests {
             assert_eq!(resolved.base_url, "https://openrouter.ai/api/v1");
             assert_eq!(
                 resolved.api_key.unwrap().expose(),
-                "op://Agents/OpenRouter API Key - experiments/credential"
+                "op://Agents/OpenRouter API Key - tetrabench/credential"
             );
         }
         for model in ["anthropic/claude-x", "openai/gpt-x"] {
