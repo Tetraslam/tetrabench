@@ -29,7 +29,7 @@ const RAIL_W: f32 = 52.0;
 /// The air rune-ui's desktop shell keeps over a full-bleed pane.
 const SHELL_TOP: f32 = 8.0;
 const BANNER_H: f32 = 34.0;
-const HINTS_H: f32 = 34.0;
+const HINTS_H: f32 = 28.0;
 const START_TBD: &str = "systemctl --user start tbd";
 const FIRST_RUN: &str = "tb run @systems-hard --oracle";
 /// How often a running demo trial opens a step or fills one in.
@@ -1218,37 +1218,15 @@ fn rail(s: &App, p: Paint) -> El {
                 .child(ui::run_dot(p, s.offline(), 6.0)),
         );
     }
-    list.child(el().grow(1.0))
-        .child(
-            item(
-                "nav-commands".to_owned(),
-                &icons::SEARCH,
-                "Commands  Ctrl K".to_owned(),
-                false,
-            )
-            .on_press(|s: &mut App, tx: &mut Tx| {
-                s.palette.open();
-                tx.instant();
-            }),
+    list.child(el().grow(1.0)).child(
+        item(
+            "theme-toggle".to_owned(),
+            theme_icon(s),
+            format!("{}  T", theme_action(s)),
+            false,
         )
-        .child(
-            item(
-                "nav-keys".to_owned(),
-                &icons::KEYBOARD,
-                "Keys  ?".to_owned(),
-                false,
-            )
-            .on_press(|s: &mut App| s.dialog = Some(Dialog::Shortcuts)),
-        )
-        .child(
-            item(
-                "theme-toggle".to_owned(),
-                theme_icon(s),
-                format!("{}  T", theme_action(s)),
-                false,
-            )
-            .on_press(toggle_dark),
-        )
+        .on_press(toggle_dark),
+    )
 }
 
 fn theme_icon(s: &App) -> &'static rune::Icon {
@@ -1273,7 +1251,13 @@ fn nav(s: &App, p: Paint) -> Vec<El> {
     let mut items: Vec<El> = View::ALL
         .into_iter()
         .map(|v| {
-            NavItem::new(format!("nav-{}", v.key()), v.icon(), v.title())
+            let title = match (s.nav_form(), v) {
+                (NavForm::Top, View::Runs) => "Runs",
+                (NavForm::Top, View::Pareto) => "Pareto",
+                (NavForm::Top, View::Tasks) => "Tasks",
+                _ => v.title(),
+            };
+            NavItem::new(format!("nav-{}", v.key()), v.icon(), title)
                 .selected(s.view == v)
                 .shell(shell)
                 .trailing(
@@ -1295,11 +1279,11 @@ fn nav(s: &App, p: Paint) -> Vec<El> {
         .collect();
     if !live.is_empty() {
         let stale = s.offline();
-        items.push(nav_group(
-            p,
-            "group-live",
-            if stale { "Was running" } else { "Running" },
-        ));
+        if stale {
+            items.push(nav_group(p, "group-live", "Was running"));
+        } else if s.nav_form() != NavForm::Top {
+            items.push(ui::hrule(p).key("group-live").mt(10.0).mb(6.0));
+        }
         for (i, r) in live {
             let st = r.stats();
             items.push(
@@ -1339,102 +1323,94 @@ fn nav(s: &App, p: Paint) -> Vec<El> {
 }
 
 fn foot(s: &App, p: Paint) -> El {
-    let shell = s.theme.shell();
-    col()
-        .key("sidebar-foot")
+    interact::hover_row(row().key("theme-toggle"), p, 0.0)
+        .press(p.k.c.pressed)
+        .role("button")
+        .label(theme_action(s))
+        .help(s.theme.label())
+        .on_press(toggle_dark)
         .w_full()
+        .h(28.0)
+        .px(p.m.sidebar_px + 4.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(theme_icon(s), 12.0).color(p.muted()).a11y_hidden())
         .child(
-            NavItem::new("nav-commands", &icons::SEARCH, "Commands")
-                .utility(true)
-                .shell(shell)
-                .trailing(ui::keys(p, "commands-keys", &["Ctrl", "K"]))
-                .on_press_tx(|s: &mut App, tx: &mut Tx| {
-                    s.palette.open();
-                    tx.instant();
-                })
-                .build(p),
+            text(theme_action(s))
+                .font(p.row_title())
+                .color(p.muted())
+                .grow(1.0),
         )
-        .child(
-            NavItem::new("nav-keys", &icons::KEYBOARD, "Keys")
-                .utility(true)
-                .shell(shell)
-                .trailing(ui::keys(p, "keys-keys", &["?"]))
-                .on_press(|s: &mut App| s.dialog = Some(Dialog::Shortcuts))
-                .build(p),
-        )
-        .child(
-            interact::hover_row(row().key("theme-toggle"), p, 0.0)
-                .press(p.k.c.pressed)
-                .role("button")
-                .label(theme_action(s))
-                .help(format!("{}  T", theme_action(s)))
-                .on_press(toggle_dark)
-                .w_full()
-                .h(26.0)
-                .px(p.m.sidebar_px + 4.0)
-                .gap(8.0)
-                .center_y()
-                .child(icon(theme_icon(s), 12.0).color(p.faint()).a11y_hidden())
-                .child(
-                    text(s.theme.label())
-                        .font(ui::fig(p, 10.5))
-                        .color(p.muted())
-                        .truncate()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                ),
-        )
+        .child(text("t").font(ui::fig(p, 11.0)).color(p.faint()))
 }
 
 /// The keys that matter where you are, along the bottom edge.
 fn hints(s: &App, p: Paint) -> El {
-    let hint = |side: &str, i: usize, (caps, what): Hint, on: bool| {
-        let h = row()
-            .key(format!("{side}-{i}"))
+    let hint = |key: &str, what: &str| {
+        row()
             .gap(5.0)
             .center_y()
-            .child(ui::keys(p, "caps", caps))
-            .child(text(what).font(p.meta()).color(p.muted()).nowrap());
-        if on {
-            h
-        } else {
-            h.disabled(true)
-                .layer_opacity(rune_ui::button::DISABLED_ALPHA)
-        }
+            .child(
+                text(key.to_owned())
+                    .font(ui::fig_strong(p, 11.5))
+                    .color(p.muted())
+                    .nowrap(),
+            )
+            .child(
+                text(what.to_owned())
+                    .font(p.meta())
+                    .color(p.muted())
+                    .nowrap(),
+            )
     };
-    let left = hint_list(s);
-    let global: [Hint; 3] = [
-        (&["g"], "go to"),
-        (&["Ctrl", "K"], "commands"),
-        (&["?"], "keys"),
-    ];
+    let action = |id: &'static str, key: &str, what: &'static str| {
+        ui::tactile(hint(key, what), p)
+            .key(id)
+            .role("button")
+            .label(what)
+            .h_full()
+            .px(4.0)
+    };
     row()
         .key("hints")
         .w_full()
         .h(HINTS_H)
-        .px(12.0)
-        .gap(12.0)
+        .px(ui::PAD)
+        .gap(16.0)
         .center_y()
         .border_sides([p.hair.max(0.5), 0.0, 0.0, 0.0], p.spec.border)
         .children(
-            left.into_iter()
-                .enumerate()
-                .map(|(i, h)| hint("l", i, h, hint_works(s, h))),
-        )
-        .child(el().grow(1.0))
-        .children(
-            global
+            hint_list(s)
                 .into_iter()
                 .enumerate()
-                .map(|(i, h)| hint("r", i, h, true)),
+                .map(|(i, (caps, what))| {
+                    let keys = match caps {
+                        ["⇧", key] => format!("⇧{key}"),
+                        ["Tab" | "Esc"] => caps[0].to_owned(),
+                        _ => caps.join("/").to_ascii_lowercase(),
+                    };
+                    hint(&keys, what).key(format!("l-{i}"))
+                }),
+        )
+        .child(el().grow(1.0))
+        .child(
+            action("nav-commands", "Ctrl+K", "commands").on_press(|s: &mut App, tx: &mut Tx| {
+                s.palette.open();
+                tx.instant();
+            }),
+        )
+        .child(
+            action("nav-keys", "?", "keys")
+                .on_press(|s: &mut App| s.dialog = Some(Dialog::Shortcuts)),
         )
 }
 
 /// The workspace's keys, or an empty one's.
 pub fn hint_list(s: &App) -> Vec<Hint> {
     if !s.vacant() {
-        return views::hints(s);
+        let mut hints = views::hints(s);
+        hints.truncate(3);
+        return hints;
     }
     let mut out: Vec<Hint> = Vec::new();
     if s.suggested().is_some() {
@@ -1444,13 +1420,4 @@ pub fn hint_list(s: &App) -> Vec<Hint> {
         }
     }
     out
-}
-
-/// Whether a hinted key would do anything: those that change something need the daemon.
-pub fn hint_works(s: &App, (_, what): Hint) -> bool {
-    !(s.offline()
-        && matches!(
-            what,
-            "new run" | "run task" | "cancel" | "check" | "draft task"
-        ))
 }

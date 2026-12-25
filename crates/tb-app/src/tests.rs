@@ -422,6 +422,10 @@ fn esc_in_a_focused_field_gives_the_keyboard_back() {
     rt.frame(0.2);
     let focused = |rt: &Runtime<App>| rt.elements().into_iter().any(|e| e.focused);
     assert!(focused(&rt), "the search field took focus");
+    rt.key(ch('i'));
+    rt.frame(0.25);
+    assert_eq!(rt.state.traj.search.query(), "i");
+    assert!(!rt.state.traj.details);
     rt.key(key(Key::Escape));
     rt.frame(0.3);
     rt.frame(0.4);
@@ -462,7 +466,7 @@ fn the_shortcuts_sheet_lists_every_workspace_key() {
     }
     for must in [
         "J", "K", "H", "L", "\u{21b5}", "Esc", "/", "Ctrl K", "D", "R", "N", "X", "T", "[", "]",
-        "?", "Ctrl B",
+        "?", "Ctrl B", "I",
     ] {
         assert!(listed.iter().any(|l| l == must), "{must} is on the sheet");
     }
@@ -534,6 +538,8 @@ fn every_key_on_the_sheet_does_something_where_the_sheet_says() {
                     .all(|c| in_new_run(c, caps[0] == "Ctrl")),
                 // The field has its own keys, which `views::trajectory` tests in place.
                 ("Typing a search", _) => continue,
+                ("Diff Lab", caps) => sheet_key(caps, &on(View::Diff)),
+                ("Pareto", caps) => sheet_key(caps, &on(View::Pareto)),
                 (_, ["Ctrl", c]) => Rig::new().press(ctrl(c.to_ascii_lowercase().parse().unwrap())),
                 ("Go to", [g, v]) => {
                     let mut r = Rig::new();
@@ -566,9 +572,9 @@ fn hinted(s: &App) -> Vec<&'static str> {
 #[test]
 fn the_hint_bar_follows_the_pane_and_the_state() {
     let mut s = App::demo();
-    assert!(hinted(&s).starts_with(&["run", "matrix"]));
+    assert_eq!(hinted(&s), ["matrix", "compare", "new run"]);
     s.runs.pane = Pane::Matrix;
-    assert!(hinted(&s).starts_with(&["cell", "inspect"]));
+    assert_eq!(hinted(&s), ["inspect", "compare", "new run"]);
     s.data = data::Dataset::default();
     s.conn = Conn::Online {
         version: "2.0.0".into(),
@@ -604,13 +610,8 @@ fn offline_nothing_can_be_changed() {
     assert_eq!(r.app.data.runs[0].status, RunStatus::Running);
     r.keys("n");
     assert_eq!(r.app.dialog, None);
-    // The keys are still shown, and shown not to work.
-    let dead: Vec<&str> = app::hint_list(&r.app)
-        .into_iter()
-        .filter(|h| !app::hint_works(&r.app, *h))
-        .map(|(_, what)| what)
-        .collect();
-    assert_eq!(dead, ["new run", "cancel"]);
+    // Only actions available against the snapshot are offered.
+    assert_eq!(hinted(&r.app), ["matrix", "compare"]);
     // Nor does the button answer, though the snapshot can still be read.
     let mut rt = runtime(r.app, WINDOW, true);
     rt.frame(0.0);
@@ -933,6 +934,10 @@ fn every_scene_named_in_the_brief_exists_and_draws() {
     for name in [
         "runs",
         "trajectory",
+        "trajectory-details",
+        "live",
+        "live-paused",
+        "new-run",
         "pareto",
         "diff",
         "tasks",
@@ -1007,22 +1012,19 @@ fn engines_say_what_is_missing_instead_of_zero() {
 
 #[test]
 fn engine_counts_agree_with_the_rows() {
-    for (scene, header, card) in [
-        ("engines", "1 engine down", "4/5 ready"),
-        ("engines-online", "2 engines down", "4/6 ready"),
-        ("engines-sparse", "3 engines down", "3/6 ready"),
-        ("engines-down", "5 engines down", "0/6 ready"),
+    for (scene, header, expected_ready, expected_total) in [
+        ("engines", "1 engine down", 4, 5),
+        ("engines-online", "2 engines down", 4, 6),
+        ("engines-sparse", "3 engines down", 3, 6),
+        ("engines-down", "5 engines down", 0, 6),
     ] {
         let copy = engines_copy(scene, WINDOW);
         let cells = |what: &str| copy.iter().filter(|t| *t == what).count();
         let says = |what: String| copy.iter().any(|t| t.ends_with(&what));
         let (ready, degraded, down) = (cells("ready"), cells("degraded"), cells("down"));
         let all = ready + degraded + down;
-        assert!(
-            says(header.into()) && says(card.into()),
-            "{scene}: {copy:?}"
-        );
-        assert!(says(format!("{ready}/{all} ready")), "{scene}: {copy:?}");
+        assert!(says(header.into()), "{scene}: {copy:?}");
+        assert_eq!((ready, all), (expected_ready, expected_total), "{scene}");
         assert!(header.starts_with(&down.to_string()), "{scene}");
         assert_eq!(
             degraded > 0,

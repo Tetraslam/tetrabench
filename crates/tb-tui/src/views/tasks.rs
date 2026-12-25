@@ -1,114 +1,132 @@
-use crate::app::{Line, State};
+use crate::{
+    app::{Line, State},
+    charts::{clip_text, verdict},
+};
+use std::collections::HashMap;
+
+fn engines(s: &State, width: usize) -> Line {
+    let p = s.palette();
+    let engines = &s.data.engines;
+    if engines.is_empty() {
+        return vec![("engine status unavailable".into(), p.muted)];
+    }
+    let mut line = vec![("engines".into(), p.muted)];
+    for e in engines {
+        let (mark, color) = if e.available {
+            ("●", p.pass)
+        } else {
+            ("○", p.muted)
+        };
+        line.push((format!("   {mark} "), color));
+        line.push((e.kind.clone(), if e.available { p.ink } else { p.muted }));
+        if e.active > 0 {
+            line.push((format!(" {} active", e.active), p.muted));
+        }
+    }
+    if line
+        .iter()
+        .map(|(text, _)| text.chars().count())
+        .sum::<usize>()
+        > width
+    {
+        let ready = engines.iter().filter(|e| e.available).count();
+        return vec![(format!("{ready}/{} engines ready", engines.len()), p.muted)];
+    }
+    line
+}
 
 pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     let p = s.palette();
-    let data = &s.data;
-    let mut lines = vec![vec![(
-        " ENGINES    active    warm pool (busy / idle / capacity)".into(),
-        p.muted,
-    )]];
-    if data.engines.is_empty() {
-        lines.push(vec![(" engine telemetry unavailable".into(), p.muted)]);
-    }
-    for e in &data.engines {
-        let (mark, c) = if e.available {
-            ("●", p.pass)
-        } else {
-            ("○", p.warn)
-        };
-        let pool = e
-            .pool
-            .as_ref()
-            .map(|x| format!("{} / {} / {}", x.busy, x.idle, x.capacity))
-            .unwrap_or_default();
-        lines.push(vec![
-            (
-                format!(" {mark} {:<10} {:>4}    {pool}", e.kind, e.active),
-                c,
-            ),
-            (e.error.clone().unwrap_or_default(), p.warn),
-        ]);
-    }
-    lines.push(vec![(
-        format!(
-            " OPENCODE.DB   top sessions   {} ranked",
-            data.sessions.len()
-        ),
-        p.accent,
-    )]);
-    if data.sessions.is_empty() {
-        lines.push(vec![(" no mined sessions".into(), p.muted)]);
-    }
-    for m in &data.sessions {
-        lines.push(vec![
-            (
-                format!(
-                    " {:>6.2}  {:>3} retries  {:>4} calls  ",
-                    m.score, m.retries, m.tool_calls
-                ),
-                p.muted,
-            ),
-            (m.title.clone(), p.ink),
-        ]);
-    }
-    lines.push(vec![(
-        format!(" DISCOVERED TASKS   {}", data.tasks.len()),
-        p.accent,
-    )]);
-    if data.tasks.is_empty() {
-        lines.push(vec![(" no tasks discovered".into(), p.muted)]);
-    }
-    let cols = (width / 35).clamp(1, 4);
-    let w = width / cols;
-    let rows = data.tasks.len().div_ceil(cols);
-    let cursor = lines.len() + s.row % rows.max(1);
-    for row in 0..rows {
-        lines.push(
-            (row..data.tasks.len())
-                .step_by(rows)
-                .map(|i| {
-                    let (mark, c) = if i == s.row {
-                        ("▌", p.accent)
-                    } else {
-                        (" ", p.ink)
-                    };
-                    (
-                        format!(
-                            "{mark}{:prec$.prec$}",
-                            data.tasks[i],
-                            prec = w.saturating_sub(1)
-                        ),
-                        c,
-                    )
-                })
-                .collect(),
-        );
-    }
-    if let Some(task) = data.tasks.get(s.row)
-        && let Some(run) = data.runs.get(s.run)
-    {
-        let mut attempts = 0;
-        let mut passed = 0;
-        for t in s.trials().iter().filter(|t| t.task_id == *task) {
-            if let Some(pass) = crate::charts::verdict(t) {
-                attempts += 1;
-                passed += usize::from(pass);
+    let tasks = &s.data.tasks;
+    let suite = |i: usize| {
+        s.data
+            .suites
+            .get(&tasks[i])
+            .map_or("ungrouped", String::as_str)
+    };
+    let mut lines = Vec::new();
+    if tasks.is_empty() {
+        lines.push(vec![("no tasks discovered".into(), p.muted)]);
+    } else {
+        let mut scores = HashMap::new();
+        for trial in s.trials() {
+            if let Some(pass) = verdict(trial) {
+                let (passed, total) = scores.entry(&trial.task_id).or_insert((0usize, 0usize));
+                *passed += usize::from(pass);
+                *total += 1;
             }
         }
-        let suite = data.suites.get(task).map_or("", String::as_str);
-        let coverage = if attempts == 0 {
-            "no scored trials".to_string()
-        } else {
-            format!("{passed}/{attempts} passed")
-        };
-        lines.push(vec![
-            (format!(" {suite}  {task}  "), p.accent),
-            (format!("{}   {coverage}", run.name), p.muted),
-        ]);
+        let show_scores = width >= 36 && s.run < s.data.runs.len();
+        let col = width.min(64).saturating_sub(16);
+        if height >= 6 {
+            let count = format!(
+                "{} task{}",
+                tasks.len(),
+                if tasks.len() == 1 { "" } else { "s" }
+            );
+            let available = width.min(64).saturating_sub(count.len());
+            let mut header = vec![(count, p.ink)];
+            if show_scores {
+                let name = clip_text(&s.data.runs[s.run].name, available.saturating_sub(2));
+                header.push((format!("{name:>available$}"), p.muted));
+            }
+            lines.extend([header, vec![]]);
+        }
+
+        // Budget backwards in task indices, reserving a heading even for a partial suite.
+        let room = (height - lines.len()).saturating_sub(if height >= 6 { 2 } else { 0 });
+        let spaced = tasks.len() < room
+            && tasks.len()
+                + 1
+                + 2 * (1..tasks.len())
+                    .filter(|&i| suite(i - 1) != suite(i))
+                    .count()
+                <= room;
+        let selected = s.row.min(tasks.len() - 1);
+        let mut start = selected;
+        let mut used = 2;
+        while start > 0 {
+            used += 1 + usize::from(suite(start - 1) != suite(start));
+            if used > room {
+                break;
+            }
+            start -= 1;
+        }
+        let end = lines.len() + room;
+        for (i, task) in tasks.iter().enumerate().skip(start) {
+            if lines.len() >= end {
+                break;
+            }
+            if room >= 2 && (i == start || suite(i) != suite(i - 1)) {
+                if lines.len() + 1 == end {
+                    break;
+                }
+                if spaced && i > start {
+                    lines.push(vec![]);
+                }
+                lines.push(vec![(clip_text(suite(i), width), p.muted)]);
+            }
+            let (mark, color) = if i == selected {
+                ("› ", p.accent)
+            } else {
+                ("  ", p.ink)
+            };
+            let name = clip_text(
+                task,
+                (if show_scores { col } else { width }).saturating_sub(2),
+            );
+            let mut line = vec![(format!("{mark}{name}"), color)];
+            if show_scores && let Some((passed, total)) = scores.get(task) {
+                let score = format!("{passed}/{total} passed");
+                let pad = col + 16 - name.chars().count() - 2;
+                line.push((format!("{score:>pad$}"), p.muted));
+            }
+            lines.push(line);
+        }
     }
-    let start = cursor
-        .saturating_add(1)
-        .saturating_sub(height)
-        .min(lines.len().saturating_sub(height));
-    lines.into_iter().skip(start).take(height).collect()
+    if lines.len() + 2 <= height {
+        lines.extend([vec![], engines(s, width)]);
+    }
+    lines.truncate(height);
+    lines
 }

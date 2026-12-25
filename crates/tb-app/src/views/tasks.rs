@@ -18,32 +18,15 @@ use crate::theme::verdict;
 use crate::ui::{self, PAD, ROW_H};
 
 /// Panes narrower than this put the detail under the list instead of beside it.
-const TASKS_SPLIT_W: f32 = 1000.0;
-const MINER_SPLIT_W: f32 = 1180.0;
-const TASKS_LIST_W: f32 = 656.0;
-const MINER_LIST_W: f32 = 796.0;
-const SUITE_H: f32 = 34.0;
-const HEAD_H: f32 = 28.0;
-
-const COL_DIFFICULTY: f32 = 62.0;
-const COL_ENGINE: f32 = 26.0;
+const SPLIT_W: f32 = 860.0;
+const SUITE_H: f32 = 42.0;
+const TASK_H: f32 = 32.0;
+const SESSION_H: f32 = 38.0;
+const HEAD_H: f32 = 38.0;
 const COL_CHECK: f32 = 54.0;
 const COL_MUTANTS: f32 = 72.0;
-
-const COL_SCORE: f32 = 80.0;
-const COL_DOMAIN: f32 = 58.0;
-const COL_COUNT: f32 = 54.0;
-const COL_SUBAGENTS: f32 = 78.0;
-const COL_DURATION: f32 = 58.0;
-const COL_AGE: f32 = 38.0;
-
-/// The engines a task can name, and the mark each has in the list.
-const ENGINE_MARKS: [(&str, &str); 4] = [
-    ("local-ns", "ns"),
-    ("docker", "dk"),
-    ("modal", "md"),
-    ("ssh", "ssh"),
-];
+const COL_SCORE: f32 = 60.0;
+const COL_DOMAIN: f32 = 70.0;
 
 const TASK_ROWS: &str = "task-rows";
 const SESSION_ROWS: &str = "session-rows";
@@ -227,13 +210,6 @@ fn slug(title: &str) -> String {
     } else {
         out.to_owned()
     }
-}
-
-fn started_unix(m: &MineSession) -> Option<i64> {
-    let at = m.summary.started_at.as_deref()?;
-    chrono::DateTime::parse_from_rfc3339(at)
-        .ok()
-        .map(|t| t.timestamp())
 }
 
 // ---- actions ----
@@ -441,49 +417,33 @@ pub fn hints(s: &App) -> Vec<Hint> {
         return vec![(&["Tab"], "miner")];
     }
     if s.tasks.miner {
-        let act: Hint = if selected_session(s).is_some_and(|m| m.drafted.is_some()) {
-            (&["s"], "copy path")
-        } else {
-            (&["↵"], "draft task")
-        };
+        let mut out: Vec<Hint> = Vec::new();
+        if selected_session(s).is_some_and(|m| m.drafted.is_some()) {
+            out.push((&["s"], "copy path"));
+        } else if !s.offline() {
+            out.push((&["↵"], "draft task"));
+        }
+        out.push((&["/"], "filter"));
+        out.push((&["Tab"], "tasks"));
+        return out;
+    }
+    if s.offline() {
         return vec![
-            (&["j", "k"], "session"),
-            act,
+            (&["s"], "copy command"),
             (&["/"], "filter"),
-            (&["Tab"], "tasks"),
+            (&["Tab"], "miner"),
         ];
     }
-    let mut out: Vec<Hint> = vec![
-        (&["j", "k"], "task"),
+    vec![
         (&["n"], "run task"),
         (&["o"], "check"),
         (&["s"], "copy command"),
-        (&["↵"], "last failure"),
-        (&["/"], "filter"),
-        (&["Tab"], "miner"),
-    ];
-    // The narrowest window has no room for all seven beside the global three.
-    if s.pane_w() < 800.0 {
-        out.retain(|(_, what)| *what != "last failure");
-    }
-    out
+    ]
 }
 
 // ---- view ----
 
 pub fn view(s: &App, p: Paint) -> El {
-    let context = if s.tasks.miner {
-        "reads ~/.local/share/opencode/opencode.db, read-only".to_owned()
-    } else if s.data.tasks.is_empty() {
-        String::new()
-    } else {
-        let sound = s.data.tasks.iter().filter(|t| t.sound()).count();
-        format!(
-            "{} tasks in {} suites, {sound} sound",
-            s.data.tasks.len(),
-            s.data.suites().len()
-        )
-    };
     let body = match (
         s.tasks.miner,
         s.data.tasks.is_empty(),
@@ -492,20 +452,8 @@ pub fn view(s: &App, p: Paint) -> El {
         (false, true, _) | (true, _, true) if !fetched(s) => not_fetched(s, p),
         (false, true, _) => no_tasks(p),
         (true, _, true) => no_sessions(p),
-        (false, ..) => split(
-            s,
-            p,
-            (TASKS_LIST_W, TASKS_SPLIT_W),
-            task_list(s, p),
-            task_detail(s, p),
-        ),
-        (true, ..) => split(
-            s,
-            p,
-            (MINER_LIST_W, MINER_SPLIT_W),
-            session_list(s, p),
-            session_detail(s, p),
-        ),
+        (false, ..) => split(s, p, task_list(s, p), task_detail(s, p)),
+        (true, ..) => split(s, p, session_list(s, p), session_detail(s, p)),
     };
     col()
         .key("tasks-pane")
@@ -514,14 +462,6 @@ pub fn view(s: &App, p: Paint) -> El {
         .min_w(0.0)
         .min_h(0.0)
         .instant_changes()
-        .child(ui::header(
-            p,
-            "tasks-header",
-            "Tasks & Mine",
-            &context,
-            vec![],
-        ))
-        .child(ui::hrule(p))
         .child(toolbar(s, p))
         .child(ui::hrule(p))
         .child(
@@ -542,8 +482,8 @@ fn toolbar(s: &App, p: Paint) -> El {
     let bar = TabBar::new(
         "studio-tabs",
         vec![
-            TabItem::new("tasks", "Suites & Tasks").count(s.data.tasks.len()),
-            TabItem::new("mine", "OpenCode DB Miner").count(s.data.sessions.len()),
+            TabItem::new("tasks", "Tasks"),
+            TabItem::new("mine", "OpenCode miner"),
         ],
         active,
     )
@@ -551,12 +491,9 @@ fn toolbar(s: &App, p: Paint) -> El {
     .build(p);
     let mut r = row()
         .key("studio-toolbar")
-        .w_full()
-        .h(40.0)
-        .pl(PAD - tabs::STRIP_PAD - tabs::lead_inset(p))
-        .pr(PAD)
-        .gap(12.0)
+        .grow(1.0)
         .center_y()
+        .pl(8.0 - tabs::STRIP_PAD - tabs::lead_inset(p))
         .child(bar.grow(1.0));
     if !s.tasks.miner && !s.data.tasks.is_empty() {
         r = r.child(
@@ -576,12 +513,13 @@ fn toolbar(s: &App, p: Paint) -> El {
             .build(p),
         );
     }
-    r
+    ui::header_with(p, "tasks-header", "Tasks & Mine", r, vec![])
 }
 
 /// List and detail side by side, or one over the other when the pane is narrow.
-fn split(s: &App, p: Paint, (list_w, split_w): (f32, f32), list: El, detail: El) -> El {
-    if s.pane_w() < split_w {
+fn split(s: &App, p: Paint, list: El, detail: El) -> El {
+    let list_w = (s.pane_w() * 0.48).clamp(468.0, 640.0);
+    if s.pane_w() < SPLIT_W {
         return col()
             .w_full()
             .h_full()
@@ -719,12 +657,12 @@ fn no_match(p: Paint, what: &str, query: &str) -> El {
 }
 
 /// What every list row shares: its height, its insets and how it is lit.
-fn list_row(p: Paint, key: String, on: bool) -> El {
+fn list_row(p: Paint, key: String, on: bool, height: f32) -> El {
     let r = row()
         .key(key)
         .role("row")
         .w_full()
-        .h(ROW_H)
+        .h(height)
         .px(PAD)
         .center_y()
         .press(p.k.c.pressed);
@@ -755,13 +693,7 @@ fn task_list(s: &App, p: Paint) -> El {
         .h(HEAD_H)
         .px(PAD)
         .center_y()
-        .child(flex(ui::eyebrow(p, "task")))
-        .child(row().w(COL_DIFFICULTY).child(ui::eyebrow(p, "level")))
-        .child(
-            row()
-                .w(COL_ENGINE * ENGINE_MARKS.len() as f32)
-                .child(ui::eyebrow(p, "engines")),
-        );
+        .child(flex(ui::eyebrow(p, "task")));
     for (label, w) in [
         ("oracle", COL_CHECK),
         ("noop", COL_CHECK),
@@ -787,10 +719,10 @@ fn task_list(s: &App, p: Paint) -> El {
                     .growth(GrowthSpec::default())
                     .virtual_rows(
                         list.len(),
-                        ROW_H,
+                        TASK_H,
                         move |_: &App, i| keys.get(i).map(Item::key).unwrap_or_default().into(),
                         move |s: &App, i| match rows.get(i) {
-                            Some(Item::Suite(name)) => suite_row(s, p, name),
+                            Some(Item::Suite(name)) => suite_row(p, name),
                             Some(Item::Task(id)) => match s.data.task(id) {
                                 Some(t) => task_row(s, p, t),
                                 None => el(),
@@ -801,11 +733,11 @@ fn task_list(s: &App, p: Paint) -> El {
                     .virtual_row_heights(move |_: &App, i| {
                         Some(match heights.get(i) {
                             Some(Item::Suite(_)) => SUITE_H,
-                            _ => ROW_H,
+                            _ => TASK_H,
                         })
                     }),
             );
-        ui::scroller(p, viewport.scroll_edge_fade(ROW_H))
+        ui::scroller(p, viewport.scroll_edge_fade(TASK_H))
     };
     col()
         .key("task-list")
@@ -817,10 +749,7 @@ fn task_list(s: &App, p: Paint) -> El {
         .child(body)
 }
 
-fn suite_row(s: &App, p: Paint, name: &str) -> El {
-    let of = || s.data.tasks.iter().filter(|t| t.suite == name);
-    let (n, sound) = (of().count(), of().filter(|t| t.sound()).count());
-    let ink = if sound == n { p.muted() } else { p.text() };
+fn suite_row(p: Paint, name: &str) -> El {
     row()
         .key(format!("suite-{name}"))
         .w_full()
@@ -831,22 +760,13 @@ fn suite_row(s: &App, p: Paint, name: &str) -> El {
         .items_end()
         .child(ui::eyebrow(p, name).color(p.muted()))
         .child(row().grow(1.0).min_w(0.0).pb(6.5).child(ui::hrule(p)))
-        .child(
-            text(format!(
-                "{n} {}, {sound} sound",
-                if n == 1 { "task" } else { "tasks" }
-            ))
-            .font(ui::fig(p, 11.0))
-            .color(ink)
-            .nowrap(),
-        )
 }
 
 fn task_row(s: &App, p: Paint, t: &TaskInfo) -> El {
     let on = selected_task(s).is_some_and(|x| x.id == t.id);
     let (ink, muted, faint) = row_inks(p, on);
     let id = t.id.clone();
-    let mut r = list_row(p, format!("task-{}", t.id), on)
+    let r = list_row(p, format!("task-{}", t.id), on, TASK_H)
         .label(t.id.clone())
         .on_press(move |s: &mut App| s.tasks.task = Some(id.clone()))
         .child(flex(
@@ -858,23 +778,7 @@ fn task_row(s: &App, p: Paint, t: &TaskInfo) -> El {
                 })
                 .color(ink)
                 .truncate(),
-        ))
-        .child(
-            row().w(COL_DIFFICULTY).child(
-                text(t.difficulty.clone())
-                    .font(ui::sans(p, 12.0, 400.0))
-                    .color(muted)
-                    .truncate(),
-            ),
-        );
-    for (engine, mark) in ENGINE_MARKS {
-        let has = t.engines.iter().any(|e| e == engine);
-        r = r.child(row().w(COL_ENGINE).child(figure(
-            p,
-            if has { mark } else { "·" },
-            if has { muted } else { faint },
-        )));
-    }
+        ));
     r.children(soundness(p, t, muted, faint))
 }
 
@@ -925,11 +829,11 @@ fn page(key: String) -> El {
         .scroll_edge_fade(24.0)
 }
 
-const PAGE_TOP: f32 = 14.0;
-const PAGE_GAP: f32 = 12.0;
+const PAGE_TOP: f32 = 24.0;
+const PAGE_GAP: f32 = 18.0;
 /// A section's ruled head and the air under it.
 const SECTION_HEAD_H: f32 = 34.0;
-const RESULT_H: f32 = 21.0;
+const RESULT_H: f32 = ROW_H;
 
 fn page_body() -> El {
     col()
@@ -1018,52 +922,36 @@ fn task_detail(s: &App, p: Paint) -> El {
     } else {
         t.engines.join(" ")
     };
-    let head = col()
-        .key("head")
+    let head = row()
+        .key("title-row")
         .w_full()
-        .gap(6.0)
+        .gap(12.0)
+        .center_y()
         .child(
-            row()
-                .key("title-row")
-                .w_full()
-                .gap(12.0)
-                .center_y()
-                .child(
-                    text(t.id.clone())
-                        .role("heading")
-                        .level(2)
-                        .font(ui::title(p, 18.0))
-                        .color(p.text())
-                        .truncate()
-                        .selectable(true)
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                )
-                .child(ui::keys(p, "run-task-cap", &["n"]))
-                .child(
-                    Button::new("Run")
-                        .key("task-run")
-                        .size(ButtonSize::Small)
-                        .disabled(s.offline())
-                        .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_new_run(tx))
-                        .build(p),
-                ),
+            text(t.id.clone())
+                .role("heading")
+                .level(2)
+                .font(ui::title(p, 18.0))
+                .color(p.text())
+                .truncate()
+                .selectable(true)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
         )
         .child(
-            text(t.description.clone())
-                .font(ui::sans(p, 13.0, 400.0))
-                .color(p.muted())
-                .wrap()
-                .w_full(),
-        )
-        .child(ui::tags(p, &t.tags));
+            Button::new("Run")
+                .key("task-run")
+                .size(ButtonSize::Small)
+                .disabled(s.offline())
+                .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_new_run(tx))
+                .build(p),
+        );
     let facts = row()
         .key("facts")
         .w_full()
         .flex_wrap()
-        .gap(26.0)
-        .child(fact(p, "suite", t.suite.clone()))
+        .gap(16.0)
         .child(fact(p, "level", t.difficulty.clone()))
         .child(fact(p, "timeout", minutes(t.timeout_secs)))
         .child(fact(p, "engines", engines))
@@ -1096,7 +984,15 @@ fn task_detail(s: &App, p: Paint) -> El {
         "instruction",
         "instruction",
         None,
-        prose(p, "instruction-copy", &t.instruction),
+        prose(
+            p,
+            "instruction-copy",
+            if t.instruction.trim().is_empty() {
+                &t.description
+            } else {
+                &t.instruction
+            },
+        ),
     ));
     if !t.gates.is_empty() {
         let gates: Vec<String> = t.gates.iter().map(|g| gate_rule(s, t, g)).collect();
@@ -1104,7 +1000,7 @@ fn task_detail(s: &App, p: Paint) -> El {
             p,
             "gates",
             "verifier gates",
-            Some(figure(p, t.gates.len().to_string(), p.muted())),
+            None,
             ui::dotted(p, &gates, p.text()),
         ));
     }
@@ -1122,7 +1018,7 @@ fn task_detail(s: &App, p: Paint) -> El {
         at += PAGE_GAP + SECTION_HEAD_H + 18.0 + 17.0 * lines;
         feet.push(at + 2.0);
     }
-    let body = page_body()
+    let mut body = page_body()
         .child(ui::measured(body, |s| &mut s.tasks.above_h))
         .child(ui::section(
             p,
@@ -1145,11 +1041,14 @@ fn task_detail(s: &App, p: Paint) -> El {
             Some(ui::keys(p, "check-cap", &["o"])),
             command(p, "check-code", check_parts(t)),
         ));
+    if !t.tags.is_empty() {
+        body = body.child(ui::tags(p, &t.tags));
+    }
     let room = s.tasks.detail_h;
     let mut page = page(format!("task-detail-{}", t.id)).child(body);
     if room > 0.0 {
         page = page.h(ui::whole_rows(&feet, 0.0..above, room));
-        if room > above {
+        if room > above && feet.last().is_some_and(|end| room <= *end) {
             page = page.scroll_edge_fade(0.0);
         }
     }
@@ -1319,12 +1218,7 @@ fn session_list(s: &App, p: Paint) -> El {
         .center_y()
         .child(row().w(COL_SCORE).child(ui::eyebrow(p, "score")))
         .child(flex(ui::eyebrow(p, "session")))
-        .child(row().w(COL_DOMAIN).child(ui::eyebrow(p, "domain")))
-        .child(right(COL_COUNT, ui::eyebrow(p, "retries")))
-        .child(right(COL_COUNT, ui::eyebrow(p, "tools")))
-        .child(right(COL_SUBAGENTS, ui::eyebrow(p, "subagents")))
-        .child(right(COL_DURATION, ui::eyebrow(p, "length")))
-        .child(right(COL_AGE, ui::eyebrow(p, "age")));
+        .child(right(COL_DOMAIN, ui::eyebrow(p, "domain")));
     if ids.is_empty() {
         return col()
             .key("session-list")
@@ -1346,7 +1240,7 @@ fn session_list(s: &App, p: Paint) -> El {
             p,
             col()
                 .key(SESSION_ROWS)
-                .scroll_edge_fade(ROW_H)
+                .scroll_edge_fade(SESSION_H)
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
@@ -1359,7 +1253,7 @@ fn session_list(s: &App, p: Paint) -> El {
                         .growth(GrowthSpec::default())
                         .virtual_rows(
                             ids.len(),
-                            ROW_H,
+                            SESSION_H,
                             move |_: &App, i| {
                                 keys.get(i)
                                     .map(|id| format!("session-{id}"))
@@ -1380,21 +1274,13 @@ fn session_row(s: &App, p: Paint, m: &MineSession) -> El {
     let on = selected_session(s).is_some_and(|x| x.summary.session_id == sum.session_id);
     let (ink, muted, _) = row_inks(p, on);
     let id = sum.session_id.clone();
-    let mut r = list_row(p, format!("session-{id}"), on)
+    let mut r = list_row(p, format!("session-{id}"), on, SESSION_H)
         .label(sum.title.clone())
         .on_press(move |s: &mut App| s.tasks.session = Some(id.clone()))
         .child(
             row()
                 .w(COL_SCORE)
-                .gap(9.0)
-                .center_y()
-                .child(
-                    text(format!("{:.2}", sum.score))
-                        .font(ui::fig_strong(p, 12.0))
-                        .color(ink)
-                        .nowrap(),
-                )
-                .child(ui::meter(p, sum.score, 30.0, 3.0, muted)),
+                .child(figure(p, format!("{:.2}", sum.score), muted)),
         )
         .child(flex(
             text(sum.title.clone())
@@ -1407,32 +1293,13 @@ fn session_row(s: &App, p: Paint, m: &MineSession) -> El {
     if m.drafted.is_some() {
         r = r.child(row().pr(18.0).child(ui::word(p, "drafted", muted)));
     }
-    let age = started_unix(m).map_or_else(|| "–".to_owned(), |at| ui::age(s.data.now_unix, at));
-    r.child(
-        row().w(COL_DOMAIN).child(
-            text(m.domain.clone())
-                .font(ui::sans(p, 12.0, 400.0))
-                .color(muted)
-                .truncate(),
-        ),
-    )
-    .child(right(
-        COL_COUNT,
-        figure(p, ui::thousands(sum.retries), muted),
+    r.child(right(
+        COL_DOMAIN,
+        text(m.domain.clone())
+            .font(ui::sans(p, 12.5, 400.0))
+            .color(muted)
+            .truncate(),
     ))
-    .child(right(
-        COL_COUNT,
-        figure(p, ui::thousands(sum.tool_calls), muted),
-    ))
-    .child(right(
-        COL_SUBAGENTS,
-        figure(p, m.subagents.to_string(), muted),
-    ))
-    .child(right(
-        COL_DURATION,
-        figure(p, ui::dur_coarse(sum.duration_ms), muted),
-    ))
-    .child(right(COL_AGE, figure(p, age, muted)))
 }
 
 fn session_detail(s: &App, p: Paint) -> El {
@@ -1441,58 +1308,35 @@ fn session_detail(s: &App, p: Paint) -> El {
     };
     let sum = &m.summary;
     let id = sum.session_id.clone();
-    let head = col()
-        .key("head")
-        .w_full()
-        .gap(6.0)
-        .child(
-            text(sum.title.clone())
-                .role("heading")
-                .level(2)
-                .font(ui::title(p, 18.0))
-                .color(p.text())
-                .wrap()
-                .w_full()
-                .selectable(true),
-        )
-        .child(
-            text(format!(
-                "~/.local/share/opencode/opencode.db · {}\n{}",
-                sum.session_id,
-                sum.directory.display()
-            ))
-            .font(ui::fig(p, 11.5))
-            .color(p.muted())
+    let mut head = row().key("head").w_full().gap(12.0).center_y().child(
+        text(sum.title.clone())
+            .role("heading")
+            .level(2)
+            .font(ui::title(p, 18.0))
+            .color(p.text())
             .wrap()
-            .w_full()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
             .selectable(true),
-        );
-    let why = ui::stat_strip(
-        p,
-        "why-stats",
-        vec![
-            ui::stat(p, "score", "score", &format!("{:.2}", sum.score), "", ""),
-            ui::stat(p, "retries", "retries", &ui::thousands(sum.retries), "", ""),
-            ui::stat(
-                p,
-                "tools",
-                "tool calls",
-                &ui::thousands(sum.tool_calls),
-                "",
-                "",
-            ),
-            ui::stat(p, "subs", "subagents", &m.subagents.to_string(), "", ""),
-        ],
     );
-    let why = col()
+    if m.drafted.is_none() {
+        head = head.child(draft_action(s, p, m));
+    }
+    let facts = row()
+        .key("facts")
         .w_full()
-        .gap(8.0)
-        .child(why)
-        .child(ui::tags(p, &sum.tags));
-    let mut body = page_body()
-        .child(head)
-        .child(draft_action(s, p, m))
-        .child(ui::section(p, "why", "why it ranks", None, why));
+        .flex_wrap()
+        .gap(22.0)
+        .child(fact(p, "retries", ui::thousands(sum.retries)))
+        .child(fact(p, "subagents", m.subagents.to_string()))
+        .child(fact(p, "tool calls", ui::thousands(sum.tool_calls)))
+        .child(fact(p, "duration", ui::dur_coarse(sum.duration_ms)));
+    let mut body = page_body().child(head);
+    if m.drafted.is_some() {
+        body = body.child(draft_action(s, p, m));
+    }
+    body = body.child(facts);
     if m.draft.trim().is_empty() {
         let line = if matches!(s.conn, Conn::Online { .. }) {
             "Waiting for tbd to distil this session."
@@ -1514,7 +1358,7 @@ fn session_detail(s: &App, p: Paint) -> El {
             p,
             "errors",
             "error signatures",
-            Some(figure(p, m.errors.len().to_string(), p.muted())),
+            None,
             signatures(p, &m.errors),
         ));
     }
@@ -1523,14 +1367,19 @@ fn session_detail(s: &App, p: Paint) -> El {
         for d in &m.diffs {
             files = files.child(changed_file(p, d));
         }
-        body = body.child(ui::section(
-            p,
-            "files",
-            "files changed",
-            Some(figure(p, m.diffs.len().to_string(), p.muted())),
-            files,
-        ));
+        body = body.child(ui::section(p, "files", "files changed", None, files));
     }
+    if !sum.tags.is_empty() {
+        body = body.child(ui::tags(p, &sum.tags));
+    }
+    body = body.child(
+        text(format!("{} · {}", sum.directory.display(), id))
+            .font(ui::fig(p, 12.0))
+            .color(p.muted())
+            .wrap()
+            .w_full()
+            .selectable(true),
+    );
     // Mounted afresh for each session, so its first layout is the moment to fetch the rest.
     ui::scroller(
         p,
@@ -1549,7 +1398,7 @@ fn signatures(p: Paint, errors: &[String]) -> El {
         block = block.child(
             text(e.clone())
                 .font(f)
-                .color(verdict(p).fail)
+                .color(p.text())
                 .wrap()
                 .w_full()
                 .selectable(true),
@@ -1592,19 +1441,14 @@ fn changed_file(p: Paint, line: &str) -> El {
 /// The one thing to do with a session, or where it went once done.
 fn draft_action(s: &App, p: Paint, m: &MineSession) -> El {
     let Some(path) = &m.drafted else {
-        return row()
-            .key("draft-action")
-            .gap(10.0)
-            .center_y()
-            .child(ui::primary(
-                p,
-                Button::new("Draft task")
-                    .key("draft-task")
-                    .size(ButtonSize::Small)
-                    .disabled(s.offline())
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| draft_selected(s, tx)),
-            ))
-            .child(ui::keys(p, "draft-cap", &["↵"]));
+        return ui::primary(
+            p,
+            Button::new("Draft task")
+                .key("draft-task")
+                .size(ButtonSize::Small)
+                .disabled(s.offline())
+                .on_press_tx(|s: &mut App, tx: &mut Tx| draft_selected(s, tx)),
+        );
     };
     col()
         .key("drafted")
@@ -1620,18 +1464,13 @@ fn draft_action(s: &App, p: Paint, m: &MineSession) -> El {
                 .selectable(true),
         )
         .child(
-            row()
-                .pt(4.0)
-                .gap(10.0)
-                .center_y()
-                .child(
-                    Button::new("Copy path")
-                        .key("copy-draft")
-                        .size(ButtonSize::Small)
-                        .on_press_tx(|s: &mut App, tx: &mut Tx| copy_draft_path(s, tx))
-                        .build(p),
-                )
-                .child(ui::keys(p, "copy-cap", &["s"])),
+            row().pt(4.0).child(
+                Button::new("Copy path")
+                    .key("copy-draft")
+                    .size(ButtonSize::Small)
+                    .on_press_tx(|s: &mut App, tx: &mut Tx| copy_draft_path(s, tx))
+                    .build(p),
+            ),
         )
 }
 

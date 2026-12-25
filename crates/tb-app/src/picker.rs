@@ -14,15 +14,15 @@ pub const MODELS: [&str; 4] = [
     "claude-opus-5",
     "glm-5.3-flash",
 ];
-/// At most this many model chips, so they stay on two lines.
+/// Limit the number of model shortcuts above the settings.
 const MODEL_CHIPS: usize = 6;
 pub const MODS: [&str; 3] = ["none", "dotagents", "custom"];
 pub const DOTAGENTS: &str = "~/Programming/dotagents";
 /// The suite a first run opens on.
 const FIRST_SUITE: &str = "systems-hard";
 
-pub const NO_TARGET: &str = "Pick a suite or a task, or type a selector.";
-pub const NO_MOD: &str = "Give the custom mod a path.";
+pub const NO_TARGET: &str = "Pick a task or suite, or enter a selector.";
+pub const NO_MOD: &str = "Enter a mod path.";
 
 pub struct NewRun {
     /// Narrows the task list. Text that reads as a selector is also a target, as typed.

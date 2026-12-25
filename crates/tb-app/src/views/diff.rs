@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use rune::{Color, El, ScrollSpec, Shape, Tx, canvas, col, el, row, text};
+use rune::{Color, El, ScrollSpec, Tx, col, el, row, text};
 use rune_ui::{EmptyState, Paint, icons, interact, ornament};
 use tb_core::{GateResult, PairedBootstrap, RunDiff, TaskDiff, TaskFlip, TaskOutcome, TrialStatus};
 
@@ -25,20 +25,19 @@ const UNCHANGED: &str = "group:unchanged";
 const MINUS: &str = "\u{2212}";
 
 const COL_TASK: f32 = 224.0;
-/// Below this pane width the table drops its suite column and notes are set short.
+/// Below this pane width run and attempt details are abbreviated.
 const ROOMY_AT: f32 = 900.0;
 /// Below this pane width the two sides of an inspection stack.
 const SIDE_BY_SIDE_AT: f32 = 640.0;
-const COL_SUITE: f32 = 108.0;
-const COL_SLOPE: f32 = 92.0;
-const COL_PASS: f32 = 34.0;
-const COL_COST: f32 = 62.0;
-const COL_WALL: f32 = 74.0;
+const FLIP_H: f32 = 40.0;
+const COL_PASS: f32 = 54.0;
+const COL_COST: f32 = 82.0;
+const COL_WALL: f32 = 86.0;
 const COL_GAP: f32 = 12.0;
 /// Few enough that an open comparison leaves the other flips in sight.
 const DIFF_LINES: usize = 8;
-const GROUP_H: f32 = 32.0;
-const HEAD_H: f32 = 26.0;
+const GROUP_H: f32 = 38.0;
+const HEAD_H: f32 = 32.0;
 
 /// Which row's evidence is on show.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -130,8 +129,8 @@ pub struct State {
     /// The task under the cursor; the first listed when unset or gone.
     cursor: Option<String>,
     open: Open,
-    /// Whether the unchanged tasks are listed; unset, only when nothing flipped.
-    unchanged: Option<bool>,
+    /// Whether the unchanged tasks are listed.
+    unchanged: bool,
     /// Heights as last laid out: the table with its head and foot, and the open comparison.
     table_h: f32,
     panel_h: f32,
@@ -145,17 +144,12 @@ impl State {
         self.picked = true;
         self.cursor = None;
         self.open = Open::Auto;
-        self.unchanged = None;
+        self.unchanged = false;
         self.cache.replace(None);
     }
 
-    fn unchanged_open(&self, lab: &Lab) -> bool {
-        self.unchanged
-            .unwrap_or_else(|| lab.groups[0].is_empty() && lab.groups[1].is_empty())
-    }
-
     fn stops<'a>(&self, lab: &'a Lab) -> Vec<&'a str> {
-        lab.stops(self.unchanged_open(lab))
+        lab.stops(self.unchanged)
     }
 
     fn cursor<'a>(&self, lab: &'a Lab) -> Option<&'a str> {
@@ -284,8 +278,8 @@ fn toggle(s: &mut App, task: &str, tx: &mut Tx) {
 /// Lists the unchanged tasks, or folds them back into their summary row.
 fn toggle_unchanged(s: &mut App, tx: &mut Tx) {
     let Some(lab) = lab(s) else { return };
-    let open = !s.diff.unchanged_open(&lab);
-    s.diff.unchanged = Some(open);
+    let open = !s.diff.unchanged;
+    s.diff.unchanged = open;
     s.diff.cursor = Some(UNCHANGED.to_owned());
     tx.instant();
     // Bring the first of them up over the pinned row, so opening it is seen to do something.
@@ -371,7 +365,6 @@ pub fn hints(s: &App) -> Vec<Hint> {
     }
     let on_summary = lab(s).is_some_and(|l| s.diff.cursor(&l) == Some(UNCHANGED));
     vec![
-        (&["j", "k"], "move"),
         (
             &["\u{21b5}"],
             if on_summary {
@@ -381,33 +374,19 @@ pub fn hints(s: &App) -> Vec<Hint> {
             },
         ),
         (&["a", "b"], "pick runs"),
-        (&["s"], "swap"),
         (&["o"], "open trace"),
     ]
 }
 
 pub fn view(s: &App, p: Paint) -> El {
-    let page = col()
-        .key("diff")
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .child(ui::header(
-            p,
-            "diff-header",
-            "Diff Lab",
-            "B against A",
-            vec![],
-        ))
-        .child(ui::hrule(p));
+    let page = col().key("diff").w_full().h_full().min_w(0.0).min_h(0.0);
     let two = s.data.runs.len() > 1;
     let (Some((a, b)), Some(lab), true) = (pair(s), lab(s), two) else {
         return page.child(centred(needs_two(p)));
     };
-    let page = page.child(pair_bar(s, p, a, b)).child(ui::hrule(p));
+    let pair = pair_bar(s, p, a, b);
     if lab.diff.tasks.is_empty() {
-        return page.child(centred(
+        return page.child(pair).child(centred(
             EmptyState::new("diff-disjoint", &icons::LAYOUT_RIGHT, "No shared tasks")
                 .description(format!(
                     "{} scored {} tasks and {} scored {}, with none in common. Press a or b to pick another run.",
@@ -419,10 +398,20 @@ pub fn view(s: &App, p: Paint) -> El {
                 .build(p),
         ));
     }
-    page.child(finding(p, a, b, &lab.diff))
-        .child(deltas(s, p, a, b, &lab.diff))
-        .child(ui::hrule(p))
-        .child(table(s, p, a, b, &lab))
+    page.child(
+        col()
+            .key("diff-header")
+            .w_full()
+            .px(PAD)
+            .py(12.0)
+            .gap(6.0)
+            .child(finding(p, a, b, &lab.diff))
+            .child(deltas(s, p, a, b, &lab.diff)),
+    )
+    .child(ui::hrule(p))
+    .child(pair)
+    .child(ui::hrule(p))
+    .child(table(s, p, a, b, &lab))
 }
 
 fn centred(inner: El) -> El {
@@ -439,26 +428,22 @@ fn needs_two(p: Paint) -> El {
 // ---- the pair ----------------------------------------------------------------------------
 
 fn pair_bar(s: &App, p: Paint, a: &Run, b: &Run) -> El {
-    let mid = ui::tactile(col(), p)
+    let mid = ui::tactile(row(), p)
         .key("swap")
         .role("button")
         .label("Swap A and B")
-        .w(if roomy(s) { 64.0 } else { 46.0 })
+        .w(64.0)
         .h_full()
         .center()
-        .gap(3.0)
         .on_press(swap)
-        .child(ui::keys(p, "swap-key", &["s"]))
         .child(ui::word(p, "swap", p.muted()));
     row()
         .key("pair")
         .w_full()
-        .h(66.0)
+        .h(44.0)
         .items_stretch()
         .child(slot(s, p, a, false))
-        .child(ui::vrule(p))
         .child(mid)
-        .child(ui::vrule(p))
         .child(slot(s, p, b, true))
 }
 
@@ -469,57 +454,17 @@ fn slot(s: &App, p: Paint, run: &Run, candidate: bool) -> El {
         ("slot-a", "baseline", "a")
     };
     let st = run.stats();
-    let mut top = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(ui::keys(p, "cap", &[cap]))
-        .child(ui::eyebrow(p, label))
-        .child(ui::word(p, &run.id, p.muted()))
-        .child(ui::word(
-            p,
-            &format!("{} ago", ui::age(s.data.now_unix, run.started_unix)),
-            p.muted(),
-        ));
-    if run.live() {
-        let stale = s.offline();
-        top = top.child(ui::run_dot(p, stale, 6.0)).child(ui::word(
-            p,
-            &format!("{}/{} scored", st.scored, st.trials),
-            if stale { p.muted() } else { verdict(p).live },
-        ));
-    }
-    let facts = format!("{} \u{b7} {}", run.model, run.harness);
-    let name = row()
-        .w_full()
-        .gap(10.0)
-        .items_baseline()
-        .child(
-            text(run.name.clone())
-                .font(ui::sans(p, 14.0, 600.0))
-                .color(p.text())
-                .nowrap(),
-        )
-        .child(
-            text(facts)
-                .font(ui::fig(p, 11.5))
-                .color(p.muted())
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        );
     let rate = if st.scored == 0 {
-        "\u{2013}".to_owned()
+        "–".to_owned()
     } else {
         format!("{:.1}%", st.pass_at_1 * 100.0)
     };
-    ui::tactile(row(), p)
+    let mut slot = ui::tactile(row(), p)
         .key(key)
         .role("button")
         .label(format!(
-            "{label}: {} {}. Pick the next run",
-            run.id, run.name
+            "{label}: {} {}, {} · {}, {}/{} passed. Pick the next run",
+            run.id, run.name, run.model, run.harness, st.passed, st.scored
         ))
         .grow(1.0)
         .w(0.0)
@@ -529,30 +474,39 @@ fn slot(s: &App, p: Paint, run: &Run, candidate: bool) -> El {
         .gap(10.0)
         .center_y()
         .on_press(move |s: &mut App| cycle(s, candidate, 1))
+        .child(ui::keys(p, "cap", &[cap]));
+    if run.live() {
+        slot = slot.child(ui::run_dot(p, s.offline(), 6.0));
+    }
+    let mut name = row()
+        .grow(1.0)
+        .w(0.0)
+        .min_w(0.0)
+        .gap(10.0)
+        .center_y()
         .child(
-            col()
-                .grow(1.0)
+            text(run.name.clone())
+                .font(p.strong())
+                .color(p.text())
+                .truncate()
                 .shrink()
-                .min_w(0.0)
-                .gap(4.0)
-                .child(top)
-                .child(name),
-        )
-        .child(
-            col()
-                .items_end()
-                .child(
-                    text(rate)
-                        .font(ui::fig_strong(p, 18.0))
-                        .color(p.text())
-                        .nowrap(),
-                )
-                .child(ui::word(
-                    p,
-                    &format!("{}/{}", st.passed, st.scored),
-                    p.muted(),
-                )),
-        )
+                .min_w(0.0),
+        );
+    if roomy(s) {
+        name = name.child(ui::word(
+            p,
+            &format!("{} ago", ui::age(s.data.now_unix, run.started_unix)),
+            p.muted(),
+        ));
+    }
+    slot.child(
+        ui::word(p, &run.id, p.muted())
+            .truncate()
+            .shrink()
+            .min_w(0.0),
+    )
+    .child(name)
+    .child(text(rate).font(ui::fig(p, 14.0)).color(p.text()).nowrap())
 }
 
 // ---- the finding -------------------------------------------------------------------------
@@ -581,7 +535,7 @@ fn finding_copy(d: &RunDiff) -> (String, &'static str) {
         (r, 0) => format!("B regressed on {}", plural(r, "task", "tasks")),
         (0, i) => format!("B improved on {}", plural(i, "task", "tasks")),
         (r, i) => format!(
-            "B regressed on {} and improved on {i}",
+            "B regressed on {}, improved on {i}",
             plural(r, "task", "tasks")
         ),
     };
@@ -611,11 +565,9 @@ fn finding(p: Paint, a: &Run, b: &Run, d: &RunDiff) -> El {
         .key("finding")
         .role("status")
         .w_full()
-        .px(PAD)
-        .pt(14.0)
         .gap(12.0)
         .items_baseline()
-        .child(text(head).font(ui::title(p, 18.0)).color(p.text()).nowrap())
+        .child(text(head).font(ui::title(p, 21.0)).color(p.text()).nowrap())
         .child(
             text(note)
                 .font(ui::sans(p, 13.0, 400.0))
@@ -689,121 +641,42 @@ fn deltas(s: &App, p: Paint, a: &Run, b: &Run, d: &RunDiff) -> El {
         Some(false) => v.fail,
         None => p.text(),
     };
-    let from_to = |a: String, b: String| format!("{a} \u{2192} {b}");
-    let rate = ui::stat_ink(
-        p,
-        "d-rate",
-        "\u{394} pass rate",
-        &signed(boot.delta * 100.0, 1),
-        "pts",
-        &from_to(
-            format!("{:.1}%", mean(d, |t| t.a.pass_rate()) * 100.0),
-            format!("{:.1}%", mean(d, |t| t.b.pass_rate()) * 100.0),
-        ),
-        ink,
-    )
-    .min_w(96.0);
-    let (ci_label, ci_w, rail) = if roomy(s) {
-        ("paired bootstrap 95% CI", 180.0, 104.0)
-    } else {
-        ("bootstrap 95% CI", 148.0, 72.0)
-    };
-    let ci = col()
-        .key("d-ci")
-        .grow(1.2)
-        .min_w(ci_w)
-        .gap(3.0)
-        .child(ui::eyebrow(p, ci_label))
-        .child(
-            row()
-                .h(32.0)
-                .center_y()
-                .child(
-                    text(format!(
-                        "[{}, {}]",
-                        signed(boot.ci95.low * 100.0, 0),
-                        signed(boot.ci95.high * 100.0, 0)
-                    ))
-                    .font(ui::fig_strong(p, 16.0))
-                    .color(ink)
-                    .nowrap(),
-                )
-                .gap(5.0)
-                .child(ui::word(p, "pts", p.muted())),
-        )
-        .child(zero_interval(p, boot, rail, ink));
-    let note = if s.pane_w() >= 1000.0 {
-        format!(
-            "n = {} task pairs, {} resamples",
-            boot.n_pairs,
-            ui::thousands(boot.n_resamples as u64)
-        )
-    } else {
-        format!("{} pairs", boot.n_pairs)
-    };
-    let p_value = ui::stat(p, "d-p", "p-value", &p_copy(boot.p_value), "", &note).grow(1.7);
     let (cost_a, cost_b) = costs(a, b, d);
-    let cost = ui::stat(
-        p,
-        "d-cost",
-        "\u{394} cost / task",
-        &signed_usd(cost_b - cost_a),
-        "",
-        &from_to(ui::usd(cost_a), ui::usd(cost_b)),
-    )
-    .min_w(94.0);
-    let wall = ui::stat(
-        p,
-        "d-wall",
-        "\u{394} wall / attempt",
-        &signed_dur(d.wall_delta_ms),
-        "",
-        &from_to(
-            ui::dur(mean(d, |t| t.a.mean_wall_ms).round() as u64),
-            ui::dur(mean(d, |t| t.b.mean_wall_ms).round() as u64),
-        ),
-    )
-    .min_w(100.0);
-    col()
-        .w_full()
-        .px(PAD)
-        .pt(12.0)
-        .pb(14.0)
-        .child(ui::stat_strip(
-            p,
-            "deltas",
-            vec![rate, ci, p_value, cost, wall],
-        ))
-}
-
-/// The interval against zero, on a scale just wide enough to hold it, its ends labelled in
-/// points as the figure over it is.
-fn zero_interval(p: Paint, b: &PairedBootstrap, w: f32, ink: Color) -> El {
-    const H: f32 = 12.0;
-    let reach = b.ci95.low.abs().max(b.ci95.high.abs());
-    let scale = [0.05, 0.1, 0.25, 0.5]
-        .into_iter()
-        .find(|s| reach <= *s)
-        .unwrap_or(1.0);
-    let x = |v: f64| ((v / scale).clamp(-1.0, 1.0) as f32 + 1.0) / 2.0 * w;
-    let (lo, hi) = (x(b.ci95.low), x(b.ci95.high));
-    let shape = Shape::new()
-        .rect([0.0, H / 2.0 - 0.5, w, 1.0], p.spec.border)
-        .rect([w / 2.0 - 0.5, 0.0, 1.0, H], p.spec.border_strong)
-        .rect(
-            [lo, H / 2.0 - 1.0, (hi - lo).max(1.0), 2.0],
-            ink.alpha(0.55),
-        )
-        .rect([x(b.delta) - 1.0, 1.0, 2.0, H - 2.0], ink);
-    let end = |copy: String| text(copy).font(ui::fig(p, 10.5)).color(p.muted()).nowrap();
-    let points = scale * 100.0;
-    row()
-        .h(16.0)
-        .gap(6.0)
-        .center_y()
-        .child(end(format!("{MINUS}{points:.0}")))
-        .child(canvas(shape.view_box(w, H)).size(w, H).a11y_hidden())
-        .child(end(format!("+{points:.0}")))
+    let rate = format!("pass rate {} pts", signed(boot.delta * 100.0, 1));
+    let ci = format!(
+        "paired 95% CI [{}, {}]",
+        signed(boot.ci95.low * 100.0, 1),
+        signed(boot.ci95.high * 100.0, 1)
+    );
+    let prob = p_copy(boot.p_value);
+    let probability = if prob.starts_with('<') {
+        format!("p {prob}")
+    } else {
+        format!("p = {prob}")
+    };
+    let cost = format!("{} / task", signed_usd(cost_b - cost_a));
+    let wall = format!("{} / attempt", signed_dur(d.wall_delta_ms));
+    let line = || row().gap(if roomy(s) { 22.0 } else { 12.0 }).center_y();
+    let metric = |key: &str, copy: String, color| {
+        text(copy)
+            .key(key.to_owned())
+            .font(ui::fig(p, 12.5))
+            .color(color)
+            .nowrap()
+    };
+    let stats = line()
+        .child(metric("d-rate", rate, ink))
+        .child(metric("d-ci", ci, p.muted()))
+        .child(metric("d-p", probability, p.muted()));
+    let resources = line()
+        .child(metric("d-cost", cost, p.muted()))
+        .child(metric("d-wall", wall, p.muted()));
+    let strip = if s.pane_w() < 800.0 {
+        col().gap(4.0)
+    } else {
+        line()
+    };
+    strip.key("deltas").child(stats).child(resources)
 }
 
 // ---- the flip table ----------------------------------------------------------------------
@@ -822,14 +695,9 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
         .gap(COL_GAP)
         .center_y()
         .child(row().w(COL_TASK).child(ui::eyebrow(p, "task")))
-        .child(evidence(
-            s,
-            ui::eyebrow(p, "failed gate"),
-            ui::eyebrow(p, "suite"),
-        ))
-        .child(row().w(COL_SLOPE).child(ui::eyebrow(p, "pass rate")))
-        .child(figure_cell(COL_PASS, ui::eyebrow(p, "A")))
-        .child(figure_cell(COL_PASS, ui::eyebrow(p, "B")))
+        .child(evidence(ui::eyebrow(p, "failed gate")))
+        .child(figure_cell(COL_PASS, ui::eyebrow(p, "A pass")))
+        .child(figure_cell(COL_PASS, ui::eyebrow(p, "B pass")))
         .child(figure_cell(COL_COST, ui::eyebrow(p, "\u{394} cost")))
         .child(figure_cell(COL_WALL, ui::eyebrow(p, "\u{394} wall")));
 
@@ -846,26 +714,24 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
     // Folded, the unchanged tasks' row stands under the list rather than in it, so however far
     // the flips run the group is in sight.
     let mut folded = None;
-    let titles = [
-        ("REGRESSIONS", "pass \u{2192} fail"),
-        ("IMPROVEMENTS", "fail \u{2192} pass"),
-        ("UNCHANGED", ""),
-    ];
-    for (g, (name, what)) in titles.into_iter().enumerate() {
+    for (g, name) in ["Regressions", "Improvements", "Unchanged"]
+        .into_iter()
+        .enumerate()
+    {
+        if lab.groups[g].is_empty() {
+            continue;
+        }
         let what = if g == 2 {
             format!("{} fail, {} pass", d.unchanged_fail, d.unchanged_pass)
         } else {
-            what.to_owned()
+            String::new()
         };
         let head = group_head(p, name, &what, lab.groups[g].len());
-        if g < 2 || lab.groups[g].is_empty() {
+        if g < 2 {
             list = list.child(head);
             at += GROUP_H;
-            if lab.groups[g].is_empty() {
-                feet.push(at);
-            }
         } else {
-            let open = s.diff.unchanged_open(lab);
+            let open = s.diff.unchanged;
             let head = unchanged_head(p, head, open, cursor == Some(UNCHANGED));
             if !open {
                 folded = Some(head);
@@ -880,8 +746,8 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
             let mut item = col()
                 .key(format!("item-{}", t.task_id))
                 .w_full()
-                .child(flip_row(s, p, a, b, t, here, open));
-            at += ui::ROW_H;
+                .child(flip_row(p, a, b, t, here, open));
+            at += FLIP_H;
             feet.push(at);
             if open {
                 item = item.child(ui::measured(inspection(s, p, a, b, &t.task_id), |s| {
@@ -904,9 +770,9 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
         list = list.child(group_head(p, name, "not compared", ids.len()));
         at += GROUP_H;
         for id in ids {
-            at += ui::ROW_H;
+            at += FLIP_H;
             feet.push(at);
-            list = list.child(lone_row(s, p, run, id, name == "ONLY IN B"));
+            list = list.child(lone_row(p, run, id, name == "ONLY IN B"));
         }
     }
     let foot = if folded.is_some() { GROUP_H } else { 0.0 };
@@ -917,7 +783,7 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
         gap = room - shown;
         list = list.h(shown);
         if flowing.contains(&room) {
-            list = list.scroll_edge_fade(ui::ROW_H);
+            list = list.scroll_edge_fade(FLIP_H);
         }
     }
     let table = col()
@@ -951,7 +817,7 @@ fn unchanged_head(p: Paint, head: El, open: bool, here: bool) -> El {
     base.press(p.k.c.pressed)
         .on_press(toggle_unchanged)
         .child(head.w(0.0).grow(1.0))
-        .child(row().h(32.0).pt(6.0).pr(PAD).center_y().child(ui::word(
+        .child(row().h(GROUP_H).pt(6.0).pr(PAD).center_y().child(ui::word(
             p,
             if open { "fold" } else { "show" },
             p.muted(),
@@ -960,22 +826,22 @@ fn unchanged_head(p: Paint, head: El, open: bool, here: bool) -> El {
 
 fn group_head(p: Paint, name: &str, what: &str, n: usize) -> El {
     let mut r = row()
-        .key(format!("group-{name}"))
+        .key(format!("group-{}", name.to_ascii_uppercase()))
         .role("heading")
         .level(2)
         .w_full()
-        .h(32.0)
+        .h(GROUP_H)
         .pt(6.0)
         .px(PAD)
         .gap(10.0)
         .center_y()
-        .child(ui::eyebrow(p, name).color(if n == 0 { p.faint() } else { p.text() }))
         .child(
-            text(n.to_string())
-                .font(ui::fig_strong(p, 12.0))
-                .color(if n == 0 { p.faint() } else { p.text() })
+            text(name.to_owned())
+                .font(ui::sans(p, 14.0, 600.0))
+                .color(p.text())
                 .nowrap(),
-        );
+        )
+        .child(ui::word(p, &n.to_string(), p.muted()));
     if !what.is_empty() {
         r = r.child(ui::word(p, what, p.muted()));
     }
@@ -1011,36 +877,7 @@ fn passes(p: Paint, o: &TaskOutcome, quiet: Color) -> El {
         .nowrap()
 }
 
-/// Where the pass rate went: a tick at A, a dot at B, on a 0 to 1 rail.
-fn slope(p: Paint, t: &TaskDiff) -> El {
-    const H: f32 = 12.0;
-    let v = verdict(p);
-    let (a, b) = (t.a.pass_rate() as f32, t.b.pass_rate() as f32);
-    let ink = if b < a {
-        v.fail
-    } else if b > a {
-        v.pass
-    } else {
-        p.faint()
-    };
-    let x = |r: f32| 3.0 + r * (COL_SLOPE - 6.0);
-    let mid = H / 2.0;
-    let mut shape = Shape::new().rect([3.0, mid - 0.5, COL_SLOPE - 6.0, 1.0], p.spec.border);
-    if a != b {
-        shape = shape
-            .rect(
-                [x(a.min(b)), mid - 1.0, x(a.max(b)) - x(a.min(b)), 2.0],
-                ink,
-            )
-            .rect([x(a) - 1.0, mid - 4.0, 2.0, 8.0], ink);
-    }
-    shape = shape.rounded_rect([x(b) - 3.0, mid - 3.0, 6.0, 6.0], 3.0, ink);
-    canvas(shape.view_box(COL_SLOPE, H))
-        .size(COL_SLOPE, H)
-        .a11y_hidden()
-}
-
-fn flip_row(s: &App, p: Paint, a: &Run, b: &Run, t: &TaskDiff, here: bool, open: bool) -> El {
+fn flip_row(p: Paint, a: &Run, b: &Run, t: &TaskDiff, here: bool, open: bool) -> El {
     let quiet = t.flip == TaskFlip::UnchangedPass;
     let (on_ink, on_muted) = ornament::selected_inks(p);
     let muted = if here { on_muted } else { p.muted() };
@@ -1056,7 +893,7 @@ fn flip_row(s: &App, p: Paint, a: &Run, b: &Run, t: &TaskDiff, here: bool, open:
     let base = row()
         .key(format!("row-{}", t.task_id))
         .w_full()
-        .h(ui::ROW_H)
+        .h(FLIP_H)
         .px(PAD)
         .gap(COL_GAP)
         .center_y();
@@ -1096,11 +933,8 @@ fn flip_row(s: &App, p: Paint, a: &Run, b: &Run, t: &TaskDiff, here: bool, open:
             ),
         )
         .child(evidence(
-            s,
-            text(gate).font(ui::fig(p, 11.5)).color(muted).truncate(),
-            suite(s, &t.task_id).font(ui::fig(p, 11.5)).color(muted),
+            text(gate).font(ui::fig(p, 12.5)).color(muted).truncate(),
         ))
-        .child(slope(p, t))
         .child(figure_cell(COL_PASS, passes(p, &t.a, muted)))
         .child(figure_cell(COL_PASS, passes(p, &t.b, muted)))
         .child(figure_cell(
@@ -1113,27 +947,12 @@ fn flip_row(s: &App, p: Paint, a: &Run, b: &Run, t: &TaskDiff, here: bool, open:
         ))
 }
 
-/// What failed, then the suite where the pane has room for both.
-fn evidence(s: &App, gate: El, suite: El) -> El {
-    let cell = row()
-        .grow(1.0)
-        .w(0.0)
-        .min_w(0.0)
-        .gap(COL_GAP)
-        .center_y()
-        .child(row().grow(1.0).w(0.0).min_w(0.0).child(gate));
-    if !roomy(s) {
-        return cell;
-    }
-    cell.child(row().w(COL_SUITE).child(suite))
-}
-
-fn suite(s: &App, task: &str) -> El {
-    text(s.data.suite_of(task).to_owned()).truncate()
+fn evidence(gate: El) -> El {
+    row().grow(1.0).w(0.0).min_w(0.0).child(gate)
 }
 
 /// A task only one run scored: listed, but no part of any figure above.
-fn lone_row(s: &App, p: Paint, run: &Run, task: &str, candidate: bool) -> El {
+fn lone_row(p: Paint, run: &Run, task: &str, candidate: bool) -> El {
     let cell = run.cell(task);
     let outcome = TaskOutcome {
         trials: u64::from(cell.scored),
@@ -1150,7 +969,7 @@ fn lone_row(s: &App, p: Paint, run: &Run, task: &str, candidate: bool) -> El {
     row()
         .key(format!("lone-{task}"))
         .w_full()
-        .h(ui::ROW_H)
+        .h(FLIP_H)
         .px(PAD)
         .gap(COL_GAP)
         .center_y()
@@ -1163,14 +982,11 @@ fn lone_row(s: &App, p: Paint, run: &Run, task: &str, candidate: bool) -> El {
             ),
         )
         .child(evidence(
-            s,
             text(failed_gates(run, task))
-                .font(ui::fig(p, 11.5))
+                .font(ui::fig(p, 12.5))
                 .color(p.muted())
                 .truncate(),
-            suite(s, task).font(ui::fig(p, 11.5)).color(p.muted()),
         ))
-        .child(row().w(COL_SLOPE))
         .child(figure_cell(COL_PASS, left))
         .child(figure_cell(COL_PASS, right))
         .child(row().w(COL_COST))
@@ -1334,6 +1150,7 @@ fn side(s: &App, p: Paint, run: &Run, task: &str, pairs: &Gates, candidate: bool
                     if candidate { &["o"] } else { &["Shift", "o"] },
                 )),
         );
+    let compact = s.pane_h() < 720.0;
     let gates = t.gates();
     let mut list = col().key("gates").w_full();
     if gates.is_empty() {
@@ -1355,7 +1172,7 @@ fn side(s: &App, p: Paint, run: &Run, task: &str, pairs: &Gates, candidate: bool
             .filter_map(|n| Some((n, ui::gate_reading(find(n)?))))
             .map(|(n, reading)| format!("{n} {reading}").trim_end().to_owned())
             .collect();
-        if !held.is_empty() {
+        if !held.is_empty() && (!compact || pairs.failed.is_empty()) {
             list = list.child(
                 row()
                     .key("held")
@@ -1377,16 +1194,39 @@ fn side(s: &App, p: Paint, run: &Run, task: &str, pairs: &Gates, candidate: bool
     let changes = if t.diff.is_empty() {
         changes.child(ui::word(p, "workspace unchanged", p.muted()))
     } else {
+        // Start at the hunk rather than spending the preview on git headers.
+        let (file, patch) = t
+            .diff
+            .split_once("\n@@ ")
+            .and_then(|(header, _)| {
+                let path = header.lines().last()?.strip_prefix("+++ ")?;
+                Some((
+                    path.strip_prefix("b/").unwrap_or(path),
+                    &t.diff[header.len() + 1..],
+                ))
+            })
+            .unwrap_or(("workspace diff", &t.diff));
+        let (patch, lines) = if compact && patch.starts_with("@@ ") {
+            // Keep the next flip in view, even with several lines of context.
+            let start = patch
+                .match_indices('\n')
+                .map(|(i, _)| i + 1)
+                .find(|&i| patch[i..].starts_with(['+', '-']))
+                .unwrap_or(0);
+            (&patch[start..], 3)
+        } else {
+            (patch, DIFF_LINES)
+        };
         changes
             .child(
                 row()
                     .gap(8.0)
                     .center_y()
-                    .child(ui::eyebrow(p, "workspace diff"))
+                    .child(ui::word(p, file, p.muted()).truncate().shrink().min_w(0.0))
                     .child(ui::word(p, &format!("+{plus}"), v.pass))
                     .child(ui::word(p, &format!("{MINUS}{minus}"), v.fail)),
             )
-            .child(ui::diff(p, "patch", &t.diff, Some(DIFF_LINES)))
+            .child(ui::diff(p, "patch", patch, Some(lines)))
     };
     (body.child(head).child(list), changes)
 }
@@ -1527,7 +1367,7 @@ mod tests {
     fn noise_is_called_noise() {
         let s = App::demo();
         let (head, note) = finding_copy(&lab(&s).unwrap().diff);
-        assert_eq!(head, "B regressed on 2 tasks and improved on 1");
+        assert_eq!(head, "B regressed on 2 tasks, improved on 1");
         assert_eq!(note, "The overall change is within noise.");
         assert_eq!(signed(-0.0196, 2), "\u{2212}0.02");
         assert_eq!(signed(-0.001, 2), "0.00");
@@ -1561,10 +1401,10 @@ mod tests {
         on_key(&mut s, Press::Up, &mut tx);
         on_key(&mut s, Press::Enter, &mut tx);
         assert_eq!(s.diff.stops(&lab).len(), folded);
-        // A run against itself flips nothing, so its tasks are all there is to list.
+        // Even when nothing flips, the summary starts folded.
         let b = s.diff.b;
         s.diff.set(b, b);
         let same = super::lab(&s).unwrap();
-        assert!(s.diff.unchanged_open(&same));
+        assert_eq!(s.diff.stops(&same), [UNCHANGED]);
     }
 }

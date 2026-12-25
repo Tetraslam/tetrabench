@@ -1,4 +1,4 @@
-//! Runs & Matrix: the run rail, the selected run in five figures, and the model x task
+//! Runs & Matrix: the run rail, the selected run in three figures, and the model x task
 //! heat-grid. Every cell is one run's attempts at one task; Enter on it opens the trace.
 
 use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
@@ -28,20 +28,18 @@ pub struct State {
     pub pane: Pane,
 }
 
-const RAIL_W: f32 = 328.0;
-const RAIL_ROW: f32 = 32.0;
+const RAIL_W: f32 = 268.0;
+const RAIL_ROW: f32 = 38.0;
 /// Room for a 31-character task id in 12 pt mono, and a gutter.
 const TASK_W: f32 = 232.0;
-const CELL_H: f32 = 25.0;
-const CELL_GAP: f32 = 2.0;
-const HEAD_H: f32 = 58.0;
-const FOOT_H: f32 = 30.0;
-const SUITE_H: f32 = 24.0;
+const CELL_H: f32 = 28.0;
+const CELL_GAP: f32 = 3.0;
+const HEAD_H: f32 = 62.0;
+const FOOT_H: f32 = 34.0;
+const SUITE_H: f32 = 21.0;
 const MARGIN_W: f32 = 66.0;
 const METER_W: f32 = 24.0;
 const COL_PASS: f32 = 38.0;
-const COL_COST: f32 = 52.0;
-const COL_AGE: f32 = 32.0;
 
 /// Under this pane width the rail gives its room to the matrix.
 const NARROW: f32 = 980.0;
@@ -50,16 +48,19 @@ fn narrow(s: &App) -> bool {
     s.pane_w() < NARROW
 }
 
+fn main_w(s: &App) -> f32 {
+    s.pane_w() - if narrow(s) { 0.0 } else { RAIL_W + 1.0 }
+}
+
 /// The task column gives way only when the cells would be too narrow to hold their figures.
 fn task_w(s: &App) -> f32 {
-    if s.pane_w() < 800.0 { 176.0 } else { TASK_W }
+    if main_w(s) < 800.0 { 176.0 } else { TASK_W }
 }
 
 /// Width of one run's column in the matrix.
 fn cell_w(s: &App) -> f32 {
     let n = s.data.runs.len().max(1) as f32;
-    let rail = if narrow(s) { 0.0 } else { RAIL_W + 1.0 };
-    let room = s.pane_w() - rail - 2.0 * ui::PAD - task_w(s) - MARGIN_W - CELL_GAP;
+    let room = main_w(s) - 2.0 * ui::PAD - task_w(s) - MARGIN_W - CELL_GAP;
     (room / n - CELL_GAP).max(0.0)
 }
 
@@ -69,6 +70,30 @@ pub fn namesake(s: &App, run: &Run) -> bool {
         .runs
         .iter()
         .any(|r| r.id != run.id && r.name == run.name)
+}
+
+/// Use the same suffix in both panes, extending it when two ids share a tail.
+fn suffix<'a>(s: &App, run: &'a Run) -> &'a str {
+    run.id
+        .char_indices()
+        .rev()
+        .skip(3)
+        .map(|(i, _)| &run.id[i..])
+        .find(|tail| {
+            !s.data
+                .runs
+                .iter()
+                .any(|r| r.id != run.id && r.id.ends_with(tail))
+        })
+        .unwrap_or(&run.id)
+}
+
+fn suffix_mark(s: &App, p: Paint, run: &Run, compact: bool) -> El {
+    let sep = if compact { "·" } else { " · " };
+    text(format!("{sep}{}", suffix(s, run)))
+        .font(ui::fig(p, 11.0))
+        .color(p.muted())
+        .nowrap()
 }
 
 /// The end of a run's id beside its name, where the name is shared.
@@ -99,18 +124,6 @@ fn status_mark(p: Paint, run: &Run, stale: bool) -> El {
 fn rail(s: &App, p: Paint) -> El {
     let n = s.data.runs.len();
     let live = s.data.runs.iter().filter(|r| r.live()).count();
-    let label = |copy: &str, w: f32| row().w(w).justify_end().child(ui::eyebrow(p, copy));
-    let head = row()
-        .key("rail-head")
-        .w_full()
-        .h(26.0)
-        .pl(ui::PAD + 16.0)
-        .pr(14.0)
-        .center_y()
-        .child(row().grow(1.0).min_w(0.0).child(ui::eyebrow(p, "run")))
-        .child(label("pass", COL_PASS))
-        .child(label("cost", COL_COST))
-        .child(label("age", COL_AGE));
     let context = if live > 0 {
         let was = if s.offline() { "was " } else { "" };
         format!("{n} · {live} {was}running")
@@ -124,7 +137,7 @@ fn rail(s: &App, p: Paint) -> El {
         .min_h(0.0)
         .child(ui::header(p, "rail-title", "Runs", &context, vec![]))
         .child(ui::hrule(p))
-        .child(head)
+        .child(el().h(8.0))
         .child(ui::scroller(
             p,
             col()
@@ -149,21 +162,29 @@ fn rail(s: &App, p: Paint) -> El {
         ))
 }
 
+fn run_help(s: &App, run: &Run) -> String {
+    format!(
+        "{} · {} · {} ago",
+        run.name,
+        run.id,
+        ui::age(s.data.now_unix, run.started_unix)
+    )
+}
+
 fn rail_row(s: &App, p: Paint, i: usize) -> El {
     let run = &s.data.runs[i];
     let on = s.runs.run == i;
     let st = run.stats();
     let (on_ink, on_muted) = ornament::selected_inks(p);
     let ink = if on { on_ink } else { p.text() };
-    let quiet = if on { on_muted } else { p.muted() };
     let id = run.id.clone();
     let mut r = row()
         .key(format!("run-{}", run.id))
         .w_full()
         .h(RAIL_ROW)
         .pl(ui::PAD - 4.0)
-        .pr(14.0)
-        .gap(4.0)
+        .pr(ui::PAD)
+        .gap(8.0)
         .center_y();
     r = if on {
         ornament::selected(r, p, 0.0)
@@ -173,6 +194,7 @@ fn rail_row(s: &App, p: Paint, i: usize) -> El {
     r.press(p.k.c.pressed)
         .role("row")
         .label(format!("{} {}", run.id, run.name))
+        .help(run_help(s, run))
         .on_press(move |s: &mut App| {
             if let Some(i) = s.data.run_index(&id) {
                 s.select_run(i);
@@ -185,7 +207,6 @@ fn rail_row(s: &App, p: Paint, i: usize) -> El {
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
-                .gap(7.0)
                 .items_baseline()
                 .child(
                     text(run.name.clone())
@@ -195,7 +216,7 @@ fn rail_row(s: &App, p: Paint, i: usize) -> El {
                         .shrink()
                         .min_w(0.0),
                 )
-                .children(id_mark(s, p, run)),
+                .children(namesake(s, run).then(|| suffix_mark(s, p, run, false))),
         )
         .child(
             row().w(COL_PASS).justify_end().child(
@@ -205,24 +226,8 @@ fn rail_row(s: &App, p: Paint, i: usize) -> El {
                     ui::pct(st.pass_at_1)
                 })
                 .font(ui::fig_strong(p, 12.0))
-                .color(ink)
+                .color(if on { on_muted } else { p.muted() })
                 .nowrap(),
-            ),
-        )
-        .child(
-            row().w(COL_COST).justify_end().child(
-                text(ui::usd(st.cost_usd))
-                    .font(ui::fig(p, 11.5))
-                    .color(if on { on_muted } else { p.muted() })
-                    .nowrap(),
-            ),
-        )
-        .child(
-            row().w(COL_AGE).justify_end().child(
-                text(ui::age(s.data.now_unix, run.started_unix))
-                    .font(ui::fig(p, 11.5))
-                    .color(quiet)
-                    .nowrap(),
             ),
         )
 }
@@ -232,24 +237,18 @@ fn main(s: &App, p: Paint) -> El {
         return el();
     };
     let st = run.stats();
-    // Most telling first: what does not fit is dropped from the end.
     let mut facts = vec![
-        run.id.clone(),
-        run.model.clone(),
-        run.harness.clone(),
-        format!("k={}", run.k),
+        format!("{} total", ui::usd(st.cost_usd)),
+        format!("{} ago", ui::age(s.data.now_unix, run.started_unix)),
     ];
-    if run.mod_name != "none" && !run.mod_name.is_empty() {
-        facts.push(format!("mod {}", run.mod_name));
+    if namesake(s, run) {
+        facts.push(suffix(s, run).to_owned());
     }
-    facts.push(run.engine.clone());
-    facts.push(run.git_sha.clone());
-    facts.retain(|f| !f.is_empty());
     let mut actions = Vec::new();
     if narrow(s) && s.data.runs.len() > 1 {
         actions.push(switcher(s, p));
     }
-    if run.live() {
+    if run.live() && main_w(s) >= 800.0 {
         actions.push(
             row()
                 .gap(7.0)
@@ -262,6 +261,8 @@ fn main(s: &App, p: Paint) -> El {
                         .nowrap(),
                 ),
         );
+    }
+    if run.live() {
         actions.push(
             ConfirmButton::new("cancel-run", "Cancel run", s.cancel, |s: &mut App| {
                 &mut s.cancel
@@ -295,46 +296,19 @@ fn main(s: &App, p: Paint) -> El {
                 "pass@1",
                 &dash(format!("{:.2}", st.pass_at_1)),
                 "",
-                &format!("{}/{} attempts", st.passed, st.scored),
-            ),
-            ui::stat(
-                p,
-                "s-powk",
-                &format!("pass^{}", run.k),
-                &dash(format!("{:.2}", st.pass_pow_k)),
-                "",
-                &format!("pass@{} {:.2}", run.k, st.pass_at_k),
-            ),
-            col()
-                .key("s-wilson")
-                .grow(1.0)
-                .min_w(0.0)
-                .gap(3.0)
-                .child(ui::eyebrow(p, "wilson 95% ci"))
-                .child(
-                    text(dash(format!(
-                        "{:.2}\u{2013}{:.2}",
-                        st.wilson[0], st.wilson[1]
-                    )))
-                    .font(ui::fig_strong(p, 22.0))
-                    .color(p.text())
-                    .nowrap(),
-                )
-                .child(row().h(16.0).center_y().child(ui::interval(
-                    p,
-                    st.wilson[0],
-                    st.wilson[1],
-                    st.pass_at_1,
-                    120.0,
-                    if none { p.faint() } else { p.text() },
-                ))),
+                &dash(format!(
+                    "Wilson 95% CI {:.2}–{:.2} · pass^{} {:.2}",
+                    st.wilson[0], st.wilson[1], run.k, st.pass_pow_k
+                )),
+            )
+            .min_w(264.0),
             ui::stat(
                 p,
                 "s-cost",
-                "$ / task",
+                "cost/task",
                 &dash(ui::usd(st.cost_per_task)),
                 "",
-                &format!("{} total", ui::usd(st.cost_usd)),
+                "",
             ),
             ui::stat(
                 p,
@@ -342,7 +316,7 @@ fn main(s: &App, p: Paint) -> El {
                 "median wall",
                 &dash(ui::dur(st.median_wall_ms)),
                 "",
-                &format!("{}/{} tasks pass", st.tasks_passed, st.tasks),
+                "",
             ),
         ],
     );
@@ -373,8 +347,7 @@ fn main(s: &App, p: Paint) -> El {
         .child(matrix(s, p))
 }
 
-/// Height of the five figures over the matrix.
-const STRIP_H: f32 = 92.0;
+const STRIP_H: f32 = 88.0;
 
 /// Steps through the runs by hand where there is no room for the rail that lists them.
 fn switcher(s: &App, p: Paint) -> El {
@@ -457,8 +430,7 @@ fn matrix(s: &App, p: Paint) -> El {
     let runs = &s.data.runs;
     let in_matrix = s.runs.pane == Pane::Matrix || narrow(s);
 
-    // Column heads: the model, and under it the run's age and harness, which tell two runs of
-    // one model apart. The selected run's is underlined.
+    // The selected model is underlined.
     let width = cell_w(s);
     let mut head = row()
         .key("matrix-head")
@@ -475,6 +447,9 @@ fn matrix(s: &App, p: Paint) -> El {
         );
     for (ci, run) in runs.iter().enumerate() {
         let on = ci == s.runs.run;
+        let repeated = runs
+            .iter()
+            .any(|r| r.id != run.id && r.model == run.model && r.harness == run.harness);
         let names = name_lines(&run.model, width).into_iter().map(|line| {
             text(line)
                 .font(ui::sans(p, 11.5, if on { 600.0 } else { 450.0 }).lh(14.0))
@@ -482,18 +457,13 @@ fn matrix(s: &App, p: Paint) -> El {
                 .truncate()
                 .max_w_full()
         });
-        let age = ui::age(s.data.now_unix, run.started_unix);
-        let mut under = format!("{age} · {}", harness_short(&run.harness));
-        if under.chars().count() as f32 * 6.0 > width {
-            under = age;
-        }
         head = head.child(
             ui::tactile(col(), p)
                 .key(format!("mhead-{}", run.id))
                 .grow(1.0)
                 .flex_basis(0.0)
                 .min_w(0.0)
-                .pb(5.0)
+                .pb(6.0)
                 .gap(1.0)
                 .items_center()
                 .border_sides(
@@ -501,10 +471,24 @@ fn matrix(s: &App, p: Paint) -> El {
                     if on { p.accent() } else { p.spec.border },
                 )
                 .role("button")
-                .label(format!("Select {}", run.name))
+                .label(format!("Select {} {}", run.name, run.id))
+                .help(run_help(s, run))
                 .on_press(move |s: &mut App| s.select_run(ci))
                 .children(names)
-                .child(text(under).font(ui::fig(p, 10.0)).color(p.muted()).nowrap()),
+                .child(
+                    row()
+                        .max_w_full()
+                        .items_baseline()
+                        .child(
+                            text(harness_short(&run.harness).to_owned())
+                                .font(ui::fig(p, 11.0))
+                                .color(p.muted())
+                                .truncate()
+                                .shrink()
+                                .min_w(0.0),
+                        )
+                        .children(repeated.then(|| suffix_mark(s, p, run, width < 84.0))),
+                ),
         );
     }
     head = head.child(
@@ -537,7 +521,6 @@ fn matrix(s: &App, p: Paint) -> El {
         let this = s.data.suite_of(task);
         if this != suite {
             suite = this;
-            let n = tasks.iter().filter(|t| s.data.suite_of(t) == this).count();
             let above = if ti == 0 { 2.0 } else { 6.0 };
             foot_at += above + SUITE_H + CELL_GAP;
             rows = rows.child(
@@ -549,12 +532,7 @@ fn matrix(s: &App, p: Paint) -> El {
                     .gap(10.0)
                     .center_y()
                     .child(ui::eyebrow(p, this))
-                    .child(row().grow(1.0).child(ui::hrule(p)))
-                    .child(ui::word(
-                        p,
-                        &format!("{n} {}", if n == 1 { "task" } else { "tasks" }),
-                        p.muted(),
-                    )),
+                    .child(row().grow(1.0).child(ui::hrule(p))),
             );
         }
         foot_at += CELL_H;
@@ -834,14 +812,13 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
 
 pub fn hints(s: &App) -> Vec<Hint> {
     let mut out: Vec<Hint> = if s.runs.pane == Pane::Matrix || narrow(s) {
-        vec![(&["h", "j", "k", "l"], "cell"), (&["\u{21b5}"], "inspect")]
+        vec![(&["\u{21b5}"], "inspect")]
     } else {
-        vec![(&["j", "k"], "run"), (&["l"], "matrix")]
+        vec![(&["↵"], "matrix")]
     };
     out.push((&["D"], "compare"));
-    out.push((&["N"], "new run"));
-    if s.data.runs.get(s.runs.run).is_some_and(Run::live) {
-        out.push((&["X"], "cancel"));
+    if !s.offline() {
+        out.push((&["N"], "new run"));
     }
     out
 }
@@ -849,6 +826,17 @@ pub fn hints(s: &App) -> Vec<Hint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn suffix_only_extends_for_a_shared_tail() {
+        let mut s = App::demo();
+        s.data.runs[0].id = "r-0411".into();
+        s.data.runs[1].id = "r-1418".into();
+        s.data.runs.truncate(2);
+        assert_eq!(suffix(&s, &s.data.runs[0]), "0411");
+        s.data.runs[1].id = "r-b0411".into();
+        assert_eq!(suffix(&s, &s.data.runs[1]), "b0411");
+    }
 
     #[test]
     fn runs_that_share_a_name_are_told_apart_by_id() {

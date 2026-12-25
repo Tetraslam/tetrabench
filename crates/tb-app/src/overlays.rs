@@ -18,12 +18,12 @@ pub const FILTER_INPUT: &str = "new-run-filter-input";
 pub const MOD_INPUT: &str = "new-run-mod-input";
 /// The scrolling list of tasks in the new-run sheet.
 pub const PICK_ROWS: &str = "new-run-tasks";
-const PICK_H: f32 = 26.0;
+const PICK_H: f32 = 32.0;
 /// The sheet is two columns wide: what to run, and how.
-const SHEET_W: f32 = 880.0;
+const SHEET_W: f32 = 1000.0;
 /// Under this window width the two columns stand one over the other.
 const SHEET_SPLIT_W: f32 = 900.0;
-const CHIP_H: f32 = 22.0;
+const CHIP_H: f32 = 26.0;
 
 /// A task's row in the new-run sheet's list.
 pub fn pick_key(task: &str) -> String {
@@ -33,7 +33,7 @@ pub fn pick_key(task: &str) -> String {
 pub fn mount(s: &App, p: Paint, layer: &mut Vec<El>) {
     let Some(dialog) = s.dialog else { return };
     let panel = match dialog {
-        Dialog::Shortcuts => shortcuts(p),
+        Dialog::Shortcuts => shortcuts(p, s.win.get().1 < 740.0),
         Dialog::NewRun => new_run(s, p),
     };
     ModalSheet::new("dialog", panel)
@@ -85,6 +85,16 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
                 (&["S"], "Copy shell command"),
             ],
         ),
+        (
+            "Diff Lab",
+            &[
+                (&["A"], "Cycle baseline"),
+                (&["B"], "Cycle candidate"),
+                (&["S"], "Swap runs"),
+                (&["O"], "Candidate trace"),
+                (&["Shift", "O"], "Baseline trace"),
+            ],
+        ),
     ],
     &[
         (
@@ -94,7 +104,7 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
                 (&["K"], "Up"),
                 (&["H"], "Left: run or pane"),
                 (&["L"], "Right: run or pane"),
-                (&["\u{21b5}"], "Open what is selected"),
+                (&["\u{21b5}"], "Open selection"),
                 (&["Esc"], "Back or close"),
                 (&["Tab"], "Next tab"),
                 (&["/"], "Search or filter"),
@@ -104,7 +114,7 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
             "Window",
             &[
                 (&["Ctrl", "K"], "Commands"),
-                (&["Ctrl", "B"], "Hide the sidebar"),
+                (&["Ctrl", "B"], "Toggle sidebar"),
                 (&["T"], "Dark or light"),
                 (&["["], "Previous direction"),
                 (&["]"], "Next direction"),
@@ -114,10 +124,13 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
         (
             "In the new-run sheet",
             &[
-                (&["\u{2191}", "\u{2193}"], "Move through tasks"),
-                (&["Space"], "Tick a task"),
+                (&["\u{2191}", "\u{2193}"], "Move between tasks"),
+                (&["Space"], "Toggle task"),
+                (&["\u{21b5}"], "Toggle task or add selector"),
+                (&["Ctrl", "\u{21b5}"], "Launch run"),
             ],
         ),
+        ("Pareto", &[(&["S"], "Log or linear cost")]),
     ],
     &[
         (
@@ -133,6 +146,7 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
             "Trajectory",
             &[
                 (&["F"], "Follow a live trial"),
+                (&["I"], "Toggle details"),
                 (&["[", "]"], "Prev, next rollout"),
                 (&[",", "."], "Prev, next attempt"),
                 (&["<", ">"], "Newer, older run"),
@@ -160,12 +174,13 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
     ],
 ];
 
-fn shortcuts(p: Paint) -> El {
+fn shortcuts(p: Paint, compact: bool) -> El {
+    let group_gap = if compact { 8.0 } else { 16.0 };
     let mut body = row()
         .key("shortcut-columns")
         .w_full()
         .px(p.m.row_px)
-        .gap(32.0)
+        .gap(24.0)
         .items_start();
     for (i, groups) in SHORTCUTS.iter().enumerate() {
         let mut column = col()
@@ -177,8 +192,8 @@ fn shortcuts(p: Paint) -> El {
             column = column.child(
                 row()
                     .w_full()
-                    .pt(if g == 0 { 0.0 } else { 16.0 })
-                    .pb(6.0)
+                    .pt(if g == 0 { 0.0 } else { group_gap })
+                    .pb(if compact { 2.0 } else { 6.0 })
                     .child(
                         ornament::section_label(p, &format!("label-{g}"), title, 3)
                             .grow(1.0)
@@ -191,7 +206,7 @@ fn shortcuts(p: Paint) -> El {
                     row()
                         .key(format!("key-{g}-{j}"))
                         .w_full()
-                        .h(26.0)
+                        .h(if compact { 20.0 } else { 26.0 })
                         .gap(8.0)
                         .center_y()
                         .child(
@@ -213,6 +228,7 @@ fn shortcuts(p: Paint) -> El {
         .close_button(|s: &mut App| s.dialog = None)
         .body(body)
         .build(p)
+        .max_w(SHEET_W)
 }
 
 /// The arrows, Space and Enter in the new-run sheet's task list. `typing` is the filter field
@@ -243,11 +259,13 @@ fn pick_rows(s: &App) -> usize {
     let (w, h) = s.win.get();
     if w < SHEET_SPLIT_W || h < 600.0 {
         4
-    } else if !s.new_run.oracle() && MODS[s.new_run.mods] == "custom" {
-        // The custom mod's field makes the settings two rows taller.
-        9
     } else {
-        7
+        let custom = !s.new_run.oracle() && MODS[s.new_run.mods] == "custom";
+        if h < 720.0 {
+            6
+        } else {
+            7 + usize::from(custom)
+        }
     }
 }
 
@@ -297,7 +315,7 @@ fn chips(key: &str, chips: Vec<El>) -> El {
         .key(key.to_owned())
         .w_full()
         .flex_wrap()
-        .gap(6.0)
+        .gap(8.0)
         .children(chips)
 }
 
@@ -360,7 +378,7 @@ fn filter_field(s: &App, p: Paint) -> El {
         .key(FILTER_INPUT)
         .single_line()
         .label("Filter tasks, or type a selector")
-        .placeholder("Filter tasks, or type @suite, tag: or ./path", p.faint())
+        .placeholder("Filter tasks or add @suite, tag:name, ./path", p.muted())
         .color(p.text())
         .grow(1.0)
         .min_w(0.0)
@@ -370,7 +388,7 @@ fn filter_field(s: &App, p: Paint) -> El {
         row()
             .key("new-run-filter")
             .w_full()
-            .h(32.0)
+            .h(34.0)
             .px(10.0)
             .gap(8.0)
             .center_y(),
@@ -501,7 +519,7 @@ fn pick_list(s: &App, p: Paint) -> El {
 fn choice(p: Paint, key: &str, label: &str, control: El) -> El {
     col()
         .key(key.to_owned())
-        .gap(5.0)
+        .gap(8.0)
         .child(ui::eyebrow(p, label))
         .child(control)
 }
@@ -545,7 +563,7 @@ fn task_picker(s: &App, p: Paint) -> El {
         );
     col()
         .key("new-run-tasks-pane")
-        .gap(8.0)
+        .gap(14.0)
         .child(head)
         .child(suite_chips(s, p))
         .child(filter_field(s, p))
@@ -556,7 +574,10 @@ fn task_picker(s: &App, p: Paint) -> El {
 /// How to run it: the model, the harness, the engine, the attempts and the mods.
 fn run_settings(s: &App, p: Paint) -> El {
     let n = &s.new_run;
-    let mut pane = col().key("new-run-settings").gap(12.0);
+    let roomy = s.win.get().1 >= 720.0;
+    let mut pane = col()
+        .key("new-run-settings")
+        .gap(if roomy { 22.0 } else { 14.0 });
     if !n.oracle() {
         let current = n.model.text.trim();
         let models = NewRun::model_choices(&s.data)
@@ -574,7 +595,7 @@ fn run_settings(s: &App, p: Paint) -> El {
             col()
                 .key("new-run-model-pane")
                 .w_full()
-                .gap(7.0)
+                .gap(12.0)
                 .child(
                     TextField::new("new-run-model", &n.model, |s: &mut App| {
                         &mut s.new_run.model
@@ -593,7 +614,7 @@ fn run_settings(s: &App, p: Paint) -> El {
             "Harness",
             Segmented::new("harness", &HARNESSES, Some(n.harness))
                 .label("Harness")
-                .compact(true)
+                .compact(!roomy)
                 .on_pick(|s: &mut App, i, _tx| s.new_run.harness = i)
                 .build(p),
         ))
@@ -609,7 +630,7 @@ fn run_settings(s: &App, p: Paint) -> El {
                     "Engine",
                     Segmented::new("engine", &ENGINES, Some(n.engine))
                         .label("Engine")
-                        .compact(true)
+                        .compact(!roomy)
                         .on_pick(|s: &mut App, i, _tx| s.new_run.engine = i)
                         .build(p),
                 ))
@@ -617,18 +638,18 @@ fn run_settings(s: &App, p: Paint) -> El {
                     p,
                     "new-run-k",
                     "Attempts",
-                    Segmented::new("attempts", &ATTEMPTS.map(|k| format!("k={k}")), Some(n.k))
+                    Segmented::new("attempts", &ATTEMPTS.map(|k| k.to_string()), Some(n.k))
                         .label("Attempts per task")
-                        .compact(true)
+                        .compact(false)
                         .on_pick(|s: &mut App, i, _tx| s.new_run.k = i)
                         .build(p),
                 )),
         );
     if !n.oracle() {
-        let mut mods = col().key("new-run-mod-pane").w_full().gap(7.0).child(
+        let mut mods = col().key("new-run-mod-pane").w_full().gap(10.0).child(
             Segmented::new("mod", &MODS, Some(n.mods))
                 .label("Mod stack")
-                .compact(true)
+                .compact(!roomy)
                 .segment_help(1, crate::picker::DOTAGENTS)
                 .segment_help(2, "A path, or a stack with ablations")
                 .on_pick(|s: &mut App, i, tx| {
@@ -658,7 +679,7 @@ fn run_settings(s: &App, p: Paint) -> El {
 /// The command the sheet stands for. It breaks between arguments, never inside one, and a flag
 /// keeps its value.
 fn command(p: Paint, n: &NewRun) -> El {
-    let f = ui::fig(p, 12.0);
+    let f = ui::fig(p, 11.5);
     let parts = n.command_parts().into_iter().enumerate().map(|(i, part)| {
         // A space's width after each, so a line never starts with one.
         row()
@@ -717,14 +738,14 @@ fn new_run(s: &App, p: Paint) -> El {
         col()
             .key("new-run-panes")
             .w_full()
-            .gap(16.0)
+            .gap(24.0)
             .child(tasks.w_full())
             .child(settings.w_full())
     } else {
         row()
             .key("new-run-panes")
             .w_full()
-            .gap(28.0)
+            .gap(40.0)
             .items_start()
             .child(tasks.grow(1.12).flex_basis(0.0).min_w(0.0))
             .child(settings.grow(1.0).flex_basis(0.0).min_w(0.0))
@@ -733,13 +754,13 @@ fn new_run(s: &App, p: Paint) -> El {
         .key("new-run-fields")
         .w_full()
         .px(p.m.row_px)
-        .gap(14.0)
+        .gap(20.0)
         .child(panes)
         .child(command(p, n));
     let lead = row().key("new-run-keys").gap(14.0).center_y().children(
         [
             (&["\u{2191}", "\u{2193}"][..], "move"),
-            (&["Space"][..], "tick"),
+            (&["Space"][..], "toggle"),
             (&["Ctrl", "\u{21b5}"][..], "launch"),
         ]
         .into_iter()

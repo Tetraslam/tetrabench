@@ -437,22 +437,6 @@ pub fn meter(p: Paint, frac: f64, width: f32, height: f32, ink: Color) -> El {
         .a11y_hidden()
 }
 
-/// A Wilson interval on a 0..1 scale: a hairline for the range, a tick at the estimate.
-pub fn interval(p: Paint, lo: f64, hi: f64, at: f64, width: f32, ink: Color) -> El {
-    let h = 10.0;
-    let x = |v: f64| (v.clamp(0.0, 1.0) as f32 * (width - 1.0)).round();
-    let shape = Shape::new()
-        .rect([0.0, h / 2.0 - 0.5, width, 1.0], p.spec.border)
-        .rect(
-            [x(lo), h / 2.0 - 1.0, (x(hi) - x(lo)).max(1.0), 2.0],
-            ink.alpha(0.55),
-        )
-        .rect([x(at) - 1.0, 0.0, 2.0, h], ink);
-    canvas(shape.view_box(width, h))
-        .size(width, h)
-        .a11y_hidden()
-}
-
 /// A pane's first row: its title, a line of context, and whatever acts on it.
 pub fn header(p: Paint, key: &str, heading: &str, context: &str, trailing: Vec<El>) -> El {
     let context = text(context.to_owned())

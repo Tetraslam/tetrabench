@@ -98,6 +98,10 @@ fn spec() -> AppSpec<App> {
         scenes: &[
             ("runs", |s| scene_view(s, View::Runs)),
             ("trajectory", |s| scene_view(s, View::Trajectory)),
+            ("trajectory-details", |s| {
+                scene_view(s, View::Trajectory);
+                views::on_key(s, app::Press::Char('i'), &mut Tx::default());
+            }),
             ("pareto", |s| scene_view(s, View::Pareto)),
             ("diff", |s| scene_view(s, View::Diff)),
             ("tasks", |s| scene_view(s, View::Tasks)),

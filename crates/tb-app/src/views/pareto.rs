@@ -16,9 +16,11 @@ use crate::ui;
 /// Advance of one CommitMono cell, in ems.
 const CELL: f32 = 0.6;
 const FIG: f32 = 11.0;
-const NOTE: f32 = 10.5;
+const NOTE: f32 = 11.5;
 const LINE: f32 = 15.0;
-const COL_GAP: f32 = 28.0;
+const COL_GAP: f32 = 36.0;
+/// Section header and gap in `ui::section`.
+const HEAD: f32 = 34.0;
 /// Below this column width the small multiples stack.
 const COL_MIN: f32 = 300.0;
 /// Most runs a small multiple lists at once; the rest are counted in its caption.
@@ -189,7 +191,7 @@ pub fn view(s: &App, p: Paint) -> El {
     let tasks = s.data.matrix_tasks().len();
     let runs = s.data.runs.len();
     let context = format!(
-        "{runs} {} · {tasks} {} · accuracy is pass@1 over scored attempts",
+        "{runs} {} · {tasks} {}",
         if runs == 1 { "run" } else { "runs" },
         if tasks == 1 { "task" } else { "tasks" },
     );
@@ -226,66 +228,67 @@ pub fn view(s: &App, p: Paint) -> El {
     let w = (pane_w - 2.0 * ui::PAD).max(320.0);
     let avail = pane_h - ui::BAR_H - 1.0;
     let stacked = (w - 2.0 * COL_GAP) / 3.0 < COL_MIN;
-    let hero_h = (avail * 0.55).max(320.0);
-    let small_h = if stacked {
-        270.0
-    } else {
-        (avail - hero_h - 30.0).max(270.0)
-    };
+    let inset = 16.0;
+    let gap = 28.0;
+    let hero_h = (avail * 0.55).max(332.0);
+    let small_h = (avail - hero_h - gap - 2.0 * inset).max(270.0);
     let small_w = if stacked {
         w
     } else {
         ((w - 2.0 * COL_GAP) / 3.0).floor()
     };
 
-    // Section heads take 34 pt and captions 21; what is left is plot.
-    let plot = [small_w, small_h - 34.0 - 21.0];
+    let plot = [small_w, small_h - HEAD];
     let shown = &rest[window(rest.len(), at, ROWS_MAX)];
     let hi = at.and_then(|a| rest.get(a)).map(|i| i.index);
-    let left_out = |oracle_note: &str| {
-        let mut parts = Vec::new();
-        if shown.len() < rest.len() {
-            parts.push(format!("{} of {} runs", shown.len(), rest.len()));
-        }
-        if !oracle.is_empty() && !oracle_note.is_empty() {
-            parts.push(oracle_note.to_owned());
-        }
-        parts.join(" · ")
+    let reliability_key = if shown.len() < rest.len() {
+        format!("{} of {} runs · @ any · ^ all", shown.len(), rest.len())
+    } else {
+        "pass@k any · pass^k all".to_owned()
     };
+    let suite_key = (shown.len() > 1).then(|| {
+        let live = verdict(p).live;
+        row()
+            .center_y()
+            .gap(6.0)
+            .child(ui::dot(live, 6.0))
+            .child(ui::word(p, "selected", live))
+            .child(ui::dot(p.muted(), 4.0))
+            .child(ui::word(p, "other runs", p.muted()))
+    });
     // Off the axis, so the runs' rows stand level with the same runs' in Reliability.
-    let reference = oracle
-        .iter()
-        .find(|o| o.stats.scored > 0)
-        .map(|o| format!("oracle median {}", ui::dur(o.stats.median_wall_ms)))
-        .unwrap_or_default();
+    let reference = oracle.iter().find(|o| o.stats.scored > 0).map(|o| {
+        ui::word(
+            p,
+            &format!("oracle median {}", ui::dur(o.stats.median_wall_ms)),
+            p.muted(),
+        )
+    });
     let multiples = [
-        multiple(
+        ui::section(
             p,
             "reliability",
             "Reliability",
-            "pass@k over pass^k, task mean, 0 to 1; gap = flakiness",
-            left_out("oracle not shown"),
-            reliability(p, shown, hi, [plot[0].min(560.0), plot[1]]),
+            Some(ui::word(p, &reliability_key, p.muted())),
+            reliability(p, shown, hi, plot),
         ),
-        multiple(
+        ui::section(
             p,
             "suites",
-            "Pass rate by suite",
-            "passes / scored attempts; runs ordered as in Reliability",
-            left_out("oracle not shown"),
+            "By suite",
+            suite_key,
             suites(&s.data, p, shown, hi, plot),
         ),
-        multiple(
+        ui::section(
             p,
             "latency",
-            "Wall time per attempt",
-            "min to max, quartile bar, median dot; log scale",
-            left_out(&reference),
+            "Wall time",
+            reference,
             latency(p, shown, hi, plot),
         ),
     ];
     let mut small = if stacked {
-        col().gap(16.0)
+        col().gap(gap)
     } else {
         row().gap(COL_GAP).items_start()
     };
@@ -308,27 +311,13 @@ pub fn view(s: &App, p: Paint) -> El {
                     .key("figures")
                     .w_full()
                     .px(ui::PAD)
-                    .pt(6.0)
-                    .pb(10.0)
-                    .gap(12.0)
+                    .pt(inset)
+                    .pb(inset)
+                    .gap(gap)
                     .child(hero(s, p, &rest, &oracle, at, [w, hero_h]))
                     .child(small.key("multiples").w_full()),
             ),
     ))
-}
-
-fn multiple(p: Paint, key: &str, title: &str, caption: &str, left_out: String, plot: El) -> El {
-    let body = col()
-        .w_full()
-        .gap(6.0)
-        .child(note(p, caption.to_owned()).truncate())
-        .child(plot);
-    let trailing = (!left_out.is_empty()).then(|| ui::word(p, &left_out, p.muted()));
-    ui::section(p, key, title, trailing, body)
-}
-
-fn note(p: Paint, copy: String) -> El {
-    text(copy).font(ui::fig(p, NOTE)).color(p.muted())
 }
 
 fn mono_w(copy: &str, size: f32) -> f32 {
@@ -609,8 +598,8 @@ fn hero(
 ) -> El {
     let v = verdict(p);
     let hair = p.hair.max(0.5);
-    let plot_h = h - 34.0 - 21.0;
-    let (left, right, top, base) = (33.0, w - 1.0, 20.0, plot_h - 41.0);
+    let plot_h = h - HEAD;
+    let (left, right, top, base) = (42.0, w - 14.0, 36.0, plot_h - 52.0);
     let y = |a: f64| base - a.clamp(0.0, 1.0) as f32 * (base - top);
 
     let drawn: Vec<(usize, &Item)> = rest
@@ -685,6 +674,7 @@ fn hero(
             ));
         }
     }
+    let mut tick_edge = 0.0;
     for t in &ticks {
         let tx = axis.at(*t);
         shape = shape
@@ -697,14 +687,15 @@ fn hero(
                 p.spec.border_strong,
             );
         let copy = tick_usd(*t);
+        let half = mono_w(&copy, FIG) / 2.0;
+        let x = tx.min(w - half);
         let clash = hi.is_some_and(|i| {
-            let reach =
-                (mono_w(&copy, FIG) + mono_w(&ui::usd(i.stats.cost_per_task), FIG)) / 2.0 + 8.0;
-            (xy(i)[0] - tx).abs() < reach
+            let reach = half + mono_w(&ui::usd(i.stats.cost_per_task), FIG) / 2.0 + 8.0;
+            (xy(i)[0] - x).abs() < reach
         });
-        if !clash {
-            let x = tx.min(w - mono_w(&copy, FIG) / 2.0);
+        if !clash && x - half >= tick_edge {
             marks.push(at_mid(p, copy, x, base + 11.0, FIG, p.muted()));
+            tick_edge = x + half + 10.0;
         }
     }
     // Range frame: each axis is drawn only as far as the data reaches.
@@ -737,13 +728,12 @@ fn hero(
     let mut solid: Vec<Rect> = vec![[left + 10.0, top - 17.0, 60.0, 16.0]];
     marks.push(at_left(
         p,
-        "accuracy",
+        "pass@1",
         left + 10.0,
         top - 17.0,
         FIG,
         p.muted(),
     ));
-    let mut ceiling_note = "no oracle run to set a ceiling".to_owned();
     if let Some(o) = oracle
         .iter()
         .filter(|o| o.stats.scored > 0)
@@ -762,10 +752,6 @@ fn hero(
         let copy_w = mono_w(&copy, FIG);
         solid.push([right - copy_w - 4.0, oy - 17.0, copy_w + 4.0, 16.0]);
         marks.push(at_right(p, copy, right, oy - 17.0, FIG, p.muted()));
-        ceiling_note = format!(
-            "oracle ({}) is the ceiling, off the frontier",
-            ui::usd(o.stats.cost_per_task)
-        );
     }
 
     if let Some(i) = hi {
@@ -864,10 +850,8 @@ fn hero(
         &whiskers,
         &soft,
     );
-    let mut unlabelled = 0;
     for (((n, i), spot), (point, size)) in order.iter().zip(spots).zip(&boxes) {
         let Some([bx, by]) = spot else {
-            unlabelled += 1;
             continue;
         };
         let (name, figs) = if chosen(i) {
@@ -914,30 +898,7 @@ fn hero(
                 .radius(10.0),
         );
     }
-    marks.push(at_right(
-        p,
-        "$ / task, all k attempts",
-        right,
-        base + 26.0,
-        NOTE,
-        p.muted(),
-    ));
-
-    let mut caption = "whiskers Wilson 95%; ".to_owned();
-    if !live_line.is_empty() {
-        caption.push_str("dashed: frontier if running runs hold; ");
-    }
-    caption.push_str(&ceiling_note);
-    if !axis.lo.eq(&0.0) && costs.contains(&0.0) {
-        caption.push_str("; $0 runs sit at the left edge");
-    }
-    let waiting = rest.len() - drawn.len();
-    if waiting > 0 {
-        caption.push_str(&format!("; {waiting} with nothing scored not drawn"));
-    }
-    if unlabelled > 0 {
-        caption.push_str(&format!("; labels hidden where crowded: {unlabelled}"));
-    }
+    marks.push(at_right(p, "$ / task", right, base + 32.0, NOTE, p.muted()));
 
     let plot = el()
         .key("scatter")
@@ -956,27 +917,26 @@ fn hero(
         )
         .children(pulses)
         .children(marks);
-    let body = col()
-        .w_full()
-        .gap(6.0)
-        .child(note(p, caption).w_full().wrap())
-        .child(plot);
-    let readout = hi.map(|i| {
+    let readout = hi.and_then(|i| {
         let [lo, up] = i.stats.wilson;
-        format!(
-            "{}  {}/{} passed  [{lo:.2}, {up:.2}]  median {}",
+        let full = format!(
+            "{}  {}/{} passed  95% CI [{lo:.2}, {up:.2}]  median {}",
             i.run.harness,
             i.stats.passed,
             i.stats.scored,
             ui::dur(i.stats.median_wall_ms),
-        )
+        );
+        let short = format!("{}/{} passed", i.stats.passed, i.stats.scored);
+        [full, short]
+            .into_iter()
+            .find(|r| mono_w(r, 11.5) + 270.0 <= w)
     });
     let trailing = row()
         .gap(20.0)
         .center_y()
         .children(readout.map(|r| ui::word(p, &r, v.live)))
         .child(scale_words(p, s.pareto.linear));
-    ui::section(p, "hero", "Accuracy vs cost", Some(trailing), body)
+    ui::section(p, "hero", "Accuracy vs cost", Some(trailing), plot)
 }
 
 /// A press highlights the run; pressing the highlighted run opens it.
@@ -1083,19 +1043,20 @@ fn frame(key: &str, [w, h]: [f32; 2], shape: Shape, marks: Vec<El>) -> El {
         .children(marks)
 }
 
-/// One strip per run: pass@k over pass^k, the gap between them washed and measured.
+/// One strip per run: pass@k over pass^k, with the gap shaded.
 fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El {
     let v = verdict(p);
     let hair = p.hair.max(0.5);
     let names = name_w(items, w);
-    let (x0, x1, base) = (names + 4.0, w - 122.0, h - 18.0);
-    let pitch = base / items.len().max(1) as f32;
     let most = items
         .iter()
         .map(|i| i.run.k.max(1))
         .max()
         .unwrap_or(1)
         .max(2);
+    let readout = mono_w(&format!("pass@{most} 0.00"), NOTE);
+    let (x0, x1, base) = (names + 4.0, w - readout - 10.0, h - 18.0);
+    let pitch = base / items.len().max(1) as f32;
     let x = |k: usize| x0 + (x1 - x0) * k as f32 / (most - 1) as f32;
     let mut shape = Shape::new();
     let mut marks = Vec::new();
@@ -1120,11 +1081,11 @@ fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) ->
             shape = disc(shape, [x(0), y(at)], 2.0, ink);
             marks.push(at_left(
                 p,
-                format!("{at:.2} at k = 1"),
+                format!("pass@1 {at:.2}"),
                 x0 + 8.0,
                 mid - 8.0,
                 NOTE,
-                p.muted(),
+                if chosen { v.live } else { p.text() },
             ));
             continue;
         }
@@ -1136,38 +1097,36 @@ fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) ->
             .stroke(all.clone(), 1.25, ink);
         // Two figures a line apart at least, centred on the ends they name.
         let (ya, yb) = (y(at), y(pow));
-        let (centre, half) = ((ya + yb) / 2.0, ((yb - ya) / 2.0).max(6.5));
-        let end = x(c.len() - 1) + 6.0;
-        let figs = if chosen { p.text() } else { p.muted() };
+        let half = ((yb - ya) / 2.0).max(8.5).min(pitch / 2.0 - 9.0);
+        let centre = ((ya + yb) / 2.0).clamp(top + half + 3.5, foot - half - 3.5);
+        let end = x(c.len() - 1) + 10.0;
+        let figs = if chosen { v.live } else { p.text() };
         let k = c.len();
-        marks.push(at_left(
-            p,
-            format!("@{k} {at:.2}"),
-            end,
-            centre - half - 8.0,
-            NOTE,
-            figs,
-        ));
-        marks.push(at_left(
-            p,
-            format!("^{k} {pow:.2}"),
-            end,
-            centre + half - 8.0,
-            NOTE,
-            figs,
-        ));
-        marks.push(at_right(
-            p,
-            format!("gap {:.2}", at - pow),
-            w,
-            mid - 8.0,
-            NOTE,
-            ink,
-        ));
+        for (op, value, y) in [('@', at, centre - half), ('^', pow, centre + half)] {
+            let label = format!("pass{op}{k}");
+            let value_x = end + mono_w(&label, NOTE) + NOTE * CELL;
+            marks.push(at_left(p, label, end, y - 8.5, NOTE, ink));
+            marks.push(at_left(
+                p,
+                format!("{value:.2}"),
+                value_x,
+                y - 8.5,
+                NOTE,
+                figs,
+            ));
+        }
     }
-    // Every k under its own point of the ribbons; the letter stands outside the plot.
+    // Keep both endpoints when the intermediate ticks would run together.
     marks.push(at_right(p, "k", x0 - 10.0, base + 2.0, NOTE, p.muted()));
-    for k in 0..most as usize {
+    let last = most as usize - 1;
+    let spacing = mono_w(&most.to_string(), NOTE) + 10.0;
+    let intervals = ((x1 - x0) / spacing).floor().max(1.0) as usize;
+    let stride = last.div_ceil(intervals);
+    for k in (0..last)
+        .step_by(stride)
+        .filter(|&k| k == 0 || x1 - x(k) >= spacing)
+        .chain([last])
+    {
         shape = shape.line(
             [x(k), base - 5.0],
             [x(k), base - 1.0],
@@ -1207,7 +1166,9 @@ fn suites(d: &Dataset, p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32
         names.push("other");
     }
     let longest = names.iter().map(|n| mono_w(n, NOTE)).fold(0.0, f32::max);
-    let (x0, x1, base) = ((longest + 20.0).min(w * 0.42), w - 82.0, h - 18.0);
+    let min_band = 10.0 + 6.0 * items.len().max(2) as f32;
+    let h = h.max(min_band * names.len() as f32 + 18.0);
+    let (x0, x1, base) = ((longest + 20.0).min(w * 0.42), w - 88.0, h - 18.0);
     let x = |a: f64| x0 + a as f32 * (x1 - x0);
     let band = base / names.len().max(1) as f32;
     let pitch = ((band - 10.0) / items.len().max(1) as f32).min(9.0);
@@ -1258,7 +1219,15 @@ fn suites(d: &Dataset, p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32
             );
             shape = disc(shape, [x(a), y], if chosen { 3.0 } else { 2.0 }, ink);
             if chosen {
-                figure = (format!("{a:.2} {c:>2}/{n}"), v.live);
+                let full = format!("{a:.2} {c:>2}/{n}");
+                figure = (
+                    if mono_w(&full, NOTE) + 10.0 <= w - x1 {
+                        full
+                    } else {
+                        format!("{a:.2}")
+                    },
+                    v.live,
+                );
             }
         }
         marks.push(at_right(p, figure.0, w, mid - 8.0, NOTE, figure.1));
@@ -1371,7 +1340,7 @@ fn latency(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El 
             3.5,
             if chosen { ink } else { p.text() },
         );
-        let figs = if chosen { v.live } else { p.muted() };
+        let figs = if chosen { v.live } else { p.text() };
         marks.push(at_right(p, ui::dur(median), w, y - 8.0, NOTE, figs));
     }
     frame("latency-plot", [w, h], shape, marks)

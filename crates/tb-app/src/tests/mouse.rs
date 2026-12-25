@@ -346,6 +346,28 @@ fn the_theme_control_toggles_as_t_does_in_the_sidebar_and_the_rail() {
 // ---- trajectory ----
 
 #[test]
+fn trajectory_details_are_optional_and_preserve_the_selected_step() {
+    for size in [WINDOW, (960.0, 640.0)] {
+        let mut app = App::demo();
+        app.view = View::Trajectory;
+        let mut rt = runtime(app, size, true);
+        rt.frame(0.0);
+        type_keys(&mut rt, "jj");
+        let trial = rt.state.traj.trial;
+        assert!(shown(&rt, "rollouts") || shown(&rt, "rollout-switcher"));
+        assert!(!says(&rt, "cache read"));
+        type_keys(&mut rt, "i");
+        assert!(says(&rt, "cache read"));
+        assert!(!shown(&rt, "rollouts"));
+        click(&mut rt, "details-toggle");
+        assert!(!says(&rt, "cache read"));
+        assert_eq!(rt.state.traj.trial, trial);
+        assert_eq!(rt.state.traj.step, 2);
+        assert!(barred(&rt, "step-2"));
+    }
+}
+
+#[test]
 fn every_trajectory_tab_opens_as_tab_does() {
     let (mut mouse, mut keys) = (at(View::Trajectory), at(View::Trajectory));
     for (id, tab) in [
@@ -487,7 +509,11 @@ fn a_rollout_row_opens_its_rollout_as_the_brackets_do() {
         // The header names what was opened, and its steps are the ones drawn.
         let t = &mouse.state.data.runs[run].trials[i];
         assert!(says(&mouse, &t.rec.task_id));
-        assert!(says(&mouse, &format!("attempt {} of", t.rec.attempt)));
+        let attempt = inside(&mouse, "attempts", &format!("attempt-{i}"));
+        let label = format!("a{}", t.rec.attempt);
+        assert!(mouse.elements().iter().any(|e| {
+            e.path.starts_with(&attempt) && e.text.as_deref() == Some(label.as_str())
+        }));
         assert_eq!(mouse.state.traj.step, 0);
     }
     // The tab in hand is kept, as when flipping attempts.
@@ -558,6 +584,21 @@ fn the_rail_hides_and_the_header_switcher_steps_and_brings_it_back() {
     assert_eq!(mouse.state.traj.trial, Some((run, first)));
     click(&mut mouse, "rollout-switcher/rollouts-show");
     assert!(!mouse.state.traj.rail_hidden && shown(&mouse, "rollouts"));
+}
+
+#[test]
+fn a_paused_snapshot_offers_jump_to_live_only_after_reconnecting() {
+    let mut app = App::demo();
+    app.view = View::Trajectory;
+    let (run, attempt) = live_trial(&app);
+    app.traj.open(run, attempt, false);
+    app.conn = offline();
+    let mut rt = open(app);
+    assert!(shown(&rt, "activity"));
+    assert!(!shown(&rt, "jump-live"));
+    rt.update(|s, _| s.conn = online());
+    rt.frame(DT);
+    assert!(shown(&rt, "jump-live"));
 }
 
 #[test]
@@ -1073,7 +1114,7 @@ fn dead_ground_ignores_the_pointer() {
     for (view, targets) in [
         (
             View::Runs,
-            &["run-head", "summary", "matrix-foot", "rail-head", "brand"][..],
+            &["run-head", "summary", "matrix-foot", "rail-title", "brand"][..],
         ),
         (View::Trajectory, &["traj-head/verdict"]),
         (View::Pareto, &["pareto-head"]),

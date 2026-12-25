@@ -4,15 +4,14 @@ use std::borrow::Cow;
 
 use opentui::prelude::Color;
 use serde_json::Value;
-use tb_core::{AtifStep, StepKind};
+use tb_core::{AtifStep, StepKind, TrialRecord, TrialStatus};
 
 use super::matrix::{
-    Row, beside, char_cols, cols, count, duration, find_ci, first_line, fit, live, money,
-    printable, pulse, rule, status_color, wall_ms, window,
+    Row, char_cols, cols, count, duration, find_ci, first_line, fit, live, money, printable,
+    status_color, wall_ms, window,
 };
 use crate::app::{Line, State};
 
-const SPLIT_MIN_WIDTH: usize = 100;
 /// Bound on wrapped lines per frame, so a huge tool output cannot stall it.
 const MAX_DETAIL_LINES: usize = 4000;
 
@@ -44,67 +43,185 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
         lines.truncate(height);
         return lines;
     };
-    let mut title = Row::new(width, p.ink);
-    let mut facts = vec![duration(wall_ms(trial)), money(trial.cost_usd)];
-    if !trial.cost_source.is_empty() {
-        facts.push(trial.cost_source.clone());
+    let elapsed = elapsed(trial);
+    let mut lines = vec![header(s, trial, &elapsed, width)];
+    let running = live(trial);
+    let room = height.saturating_sub(1 + usize::from(running));
+    if s.picker {
+        lines.extend(picker(s, trial, width, (room / 3).min(6)));
     }
-    facts.push(format!("{} in", count(trial.tokens_in)));
-    facts.push(format!("{} out", count(trial.tokens_out)));
-    if live(trial) {
-        title.put(pulse(s), p.accent).put(" ", p.ink);
-    }
-    title
-        .put(trial.status.as_str(), status_color(s, trial.status))
-        .put("  ", p.ink)
-        .put(&trial.task_id, p.ink)
-        .put("  ", p.ink)
-        .put(&trial.model, p.muted)
-        .put(&format!("  attempt {}", trial.attempt), p.muted);
-    let facts = facts.join("  ");
-    if title.used() + 2 + cols(&facts) <= width {
-        title.right(&facts, p.muted);
-    }
-    let mut lines = vec![title.done()];
-
     let terms = terms(s);
-    let rest = height.saturating_sub(3);
+    let rest = room.saturating_sub(lines.len());
     let (shown, total, body) = if s.patch {
         diff_body(s, &terms, width, rest)
     } else {
         timeline_body(s, &terms, width, rest)
     };
-    let mut tabs = Row::new(width, p.ink);
-    let (on, off) = (p.accent, p.muted);
-    let (added, removed) = diff_stat(&s.trace.diff);
-    tabs.put(
-        &format!("timeline {}", s.trace.steps.len()),
-        if s.patch { off } else { on },
-    )
-    .put("   ", p.ink)
-    .put("diff", if s.patch { on } else { off })
-    .put(&format!(" +{added}"), p.pass)
-    .put(&format!(" -{removed}"), p.fail);
+    let mut info = Row::new(width, p.ink);
+    if s.patch {
+        let (added, removed) = diff_stat(&s.trace.diff);
+        info.put("diff", p.ink)
+            .put(&format!(" +{added}"), p.pass)
+            .put(&format!(" -{removed}  "), p.fail);
+    }
     if !terms.is_empty() {
-        tabs.put("   /", p.muted)
-            .put(&s.query, p.warn)
-            .put(&format!("  {shown} of {total}"), p.muted);
+        info.put(&format!("{shown} of {total}"), p.muted);
     }
-    if !s.patch && live(trial) {
-        let (text, color) = if s.follow {
-            ("following", p.accent)
-        } else {
-            ("follow off", p.muted)
-        };
-        if tabs.used() + 2 + cols(text) <= width {
-            tabs.right(text, color);
-        }
-    }
-    lines.push(tabs.done());
-    lines.push(rule(width, p.muted));
+    lines.push(info.done());
     lines.extend(body);
+    if running {
+        lines.resize(height.saturating_sub(1), Vec::new());
+        lines.push(live_line(s, trial, &elapsed, width));
+    }
     lines.truncate(height);
     lines
+}
+
+fn elapsed(t: &TrialRecord) -> String {
+    let mut seconds = wall_ms(t).saturating_add(500) / 1000;
+    if live(t)
+        && t.ended_at.is_none()
+        && t.cost_source != "demo"
+        && let Some(start) = t
+            .started_at
+            .as_deref()
+            .and_then(|v| chrono::DateTime::parse_from_rfc3339(v).ok())
+    {
+        seconds = seconds.max((chrono::Utc::now() - start.to_utc()).num_seconds().max(0) as u64);
+    }
+    match seconds {
+        0..60 => format!("{seconds}s"),
+        60..3600 => format!("{}m {:02}s", seconds / 60, seconds % 60),
+        _ if (seconds / 60).is_multiple_of(60) => format!("{}h", seconds / 3600),
+        _ => format!("{}h {:02}m", seconds / 3600, seconds / 60 % 60),
+    }
+}
+
+fn status(t: &TrialRecord) -> &str {
+    match t.status {
+        TrialStatus::RunningAgent => "running",
+        TrialStatus::TimedOut => "timed out",
+        _ => t.status.as_str(),
+    }
+}
+
+fn model(t: &TrialRecord) -> &str {
+    t.model.rsplit('/').next().unwrap_or_default()
+}
+
+fn header(s: &State, t: &TrialRecord, elapsed: &str, width: usize) -> Line {
+    let p = s.palette();
+    let attempts = s
+        .trials()
+        .iter()
+        .filter(|r| {
+            r.task_id == t.task_id
+                && r.model == t.model
+                && r.harness == t.harness
+                && r.mod_digest == t.mod_digest
+                && r.mod_name == t.mod_name
+        })
+        .map(|r| r.attempt)
+        .max()
+        .unwrap_or(t.attempt);
+    let attempt = format!(" · a{}/{attempts} · ", t.attempt);
+    let tail = format!(" {elapsed} · {}", money(t.cost_usd));
+    let space = width.saturating_sub(cols(&attempt) + 3 + cols(status(t)) + cols(&tail));
+    let label = if cols(&t.model) + cols(&t.task_id) <= space {
+        &t.model
+    } else {
+        model(t)
+    };
+    let task_width = space.saturating_sub(cols(label)).max(space / 2);
+    let task = fit(&t.task_id, task_width);
+    Row::new(width, p.ink)
+        .put(&task, p.ink)
+        .put(&attempt, p.muted)
+        .put(&fit(label, space.saturating_sub(cols(&task))), p.ink)
+        .put(" · ", p.muted)
+        .put(status(t), status_color(s, t.status))
+        .put(&tail, p.muted)
+        .done()
+}
+
+fn live_line(s: &State, t: &TrialRecord, elapsed: &str, width: usize) -> Line {
+    let p = s.palette();
+    let mut row = Row::new(width, p.ink);
+    row.put("• ", p.accent).put(status(t), p.accent);
+    let tokens = count(t.tokens_in.saturating_add(t.tokens_out))
+        .replace(".0k", "k")
+        .replace(".0M", "M");
+    let mut stats = format!(" · {elapsed} · {tokens} tok · {}", money(t.cost_usd));
+    let paused = if s.follow { "" } else { " · paused · f live" };
+    if let Some(at) = s.last_step {
+        let age = match at.elapsed().as_secs() {
+            0 => " · just updated".to_string(),
+            secs => format!(" · updated {secs}s ago"),
+        };
+        if row.used() + 18 + cols(&stats) + cols(&age) + cols(paused) <= width {
+            stats.push_str(&age);
+        }
+    }
+    if let Some(step) = s.trace.steps.last()
+        && t.status == TrialStatus::RunningAgent
+    {
+        row.put(&format!(" step {}", step.step_id), p.ink);
+        let room = width.saturating_sub(row.used() + cols(&stats) + cols(paused) + 3);
+        if room >= 4 && !(s.follow && step.tool_calls.is_empty()) {
+            let action = if step.tool_calls.is_empty() {
+                match step.kind() {
+                    StepKind::Thinking => "thinking…".to_owned(),
+                    StepKind::Assistant if step_summary(step).is_empty() => "thinking…".to_owned(),
+                    _ => kind_label(step).to_owned(),
+                }
+            } else {
+                step_summary(step)
+            };
+            row.put(" · ", p.muted).put(&fit(&action, room), p.ink);
+        }
+    }
+    row.put(
+        &fit(&stats, width.saturating_sub(row.used() + cols(paused))),
+        p.muted,
+    )
+    .put(paused, p.accent)
+    .done()
+}
+
+fn picker(s: &State, trial: &TrialRecord, width: usize, height: usize) -> Vec<Line> {
+    let p = s.palette();
+    let all = s.rollouts();
+    let at = all
+        .iter()
+        .position(|t| t.trial_id == trial.trial_id)
+        .unwrap_or_default();
+    let mut rows = vec![
+        Row::new(width, p.ink)
+            .put(
+                &format!("rollouts  {}/{}   [ ] move   b close", at + 1, all.len()),
+                p.muted,
+            )
+            .done(),
+    ];
+    for i in window(at, all.len(), height.saturating_sub(1)) {
+        let t = all[i];
+        let mut row = Row::new(width, p.ink);
+        let col = (width.saturating_sub(23) / 3).min(32);
+        row.put(if i == at { "› " } else { "  " }, p.accent)
+            .put(
+                &fit(&t.task_id, col),
+                if i == at { p.accent } else { p.ink },
+            )
+            .to(col + 4)
+            .put(&fit(model(t), col), p.ink)
+            .to(col * 2 + 6)
+            .put(&fit(&t.harness, col), p.muted)
+            .to(col * 3 + 8)
+            .put(&format!("a{}  ", t.attempt), p.muted)
+            .put(status(t), status_color(s, t.status));
+        rows.push(row.done());
+    }
+    rows
 }
 
 fn terms(s: &State) -> Vec<String> {
@@ -119,7 +236,9 @@ fn matches_all(terms: &[String], has: impl Fn(&str) -> bool) -> bool {
 fn step_matches(step: &AtifStep, terms: &[String]) -> bool {
     matches_all(terms, |t| {
         let hit = |text: &str| find_ci(text, t).is_some();
-        hit(kind_label(step.kind()))
+        hit(kind_label(step))
+            || (step.kind() == StepKind::ToolCall && hit("tool"))
+            || (step.kind() == StepKind::Assistant && hit("agent"))
             || step.reasoning_content.as_deref().is_some_and(hit)
             || value_has(&step.message, &hit)
             || step
@@ -145,12 +264,20 @@ fn value_has(value: &Value, hit: &impl Fn(&str) -> bool) -> bool {
     }
 }
 
-fn kind_label(kind: StepKind) -> &'static str {
-    match kind {
+fn kind_label(step: &AtifStep) -> &'static str {
+    if let Some(name) = step.tool_name() {
+        return match name {
+            "edit" | "write" | "apply_patch" | "patch" | "str_replace_editor" | "multiedit" => {
+                "edit"
+            }
+            _ => "call",
+        };
+    }
+    match step.kind() {
         StepKind::Thinking => "think",
-        StepKind::ToolCall => "tool",
+        StepKind::ToolCall => "call",
         StepKind::ToolResult => "result",
-        StepKind::Assistant => "agent",
+        StepKind::Assistant => "say",
         StepKind::System => "system",
         StepKind::User => "user",
         StepKind::Error => "error",
@@ -197,8 +324,8 @@ fn args_summary(args: &Value) -> String {
         "cmd",
         "file_path",
         "filePath",
-        "path",
         "pattern",
+        "path",
         "query",
         "url",
         "description",
@@ -222,7 +349,7 @@ fn step_summary(step: &AtifStep) -> String {
             n => format!("(+{} calls) ", n - 1),
         };
         return format!(
-            "{} {more}{}",
+            "{}: {more}{}",
             call.function_name,
             args_summary(&call.arguments)
         );
@@ -269,73 +396,146 @@ fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
         s.row.min(last)
     };
 
-    let split = width >= SPLIT_MIN_WIDTH;
-    let list_width = if split {
-        (width * 2 / 5).clamp(44, 72)
-    } else {
-        width
-    };
-    let list_height = if split {
-        height
-    } else {
-        (height * 2 / 5).max(1)
-    };
-    let mut list = Vec::new();
-    for i in window(current, steps.len(), list_height) {
-        let (step, on) = (steps[i], i == current);
-        let kind = step.kind();
-        let time = step
-            .extra
-            .as_ref()
-            .and_then(|e| e.duration_ms)
-            .map(duration)
-            .unwrap_or_default();
-        let mut row = Row::new(list_width.saturating_sub(cols(&time) + 1), p.ink);
-        row.put(if on { "▌" } else { " " }, p.accent)
-            .put(&format!("{:>4} ", step.step_id), p.muted)
-            .put(&format!("{:<7}", kind_label(kind)), kind_color(s, kind))
-            .put_marked(
-                &step_summary(step),
-                if on { p.accent } else { p.ink },
-                p.warn,
-                terms,
-            );
-        let used = row.used();
-        let mut line = row.done();
-        if !time.is_empty() && list_width > cols(&time) {
-            line.push((" ".repeat(list_width - used - cols(&time)), p.muted));
-            line.push((time, p.muted));
-        }
-        list.push(line);
-    }
-
-    let side_width = if split { width - list_width - 3 } else { width };
-    let side_height = if split {
-        height
-    } else {
-        height.saturating_sub(list.len() + 1)
-    };
-    // Gates are guaranteed 2/5 of the pane and take any rows the step leaves over.
-    let wanted = if gates.is_empty() { 0 } else { gates.len() + 1 };
-    let reserved = wanted.min(side_height * 2 / 5);
-    let mut side = detail_pane(s, steps[current], terms, side_width, side_height - reserved);
-    let gate_height = wanted.min(side_height - side.len());
-    if wanted > gate_height {
+    let gate_height = (gates.len() + usize::from(!gates.is_empty())).min(height * 2 / 5);
+    if gates.len() >= gate_height && gate_height > 0 {
         gates = gate_lines(s, true);
     }
-    if gate_height > 1 {
-        side.resize(side_height - gate_height, Vec::new());
-        side.push(rule(side_width, p.muted));
-        side.extend(gate_pane(s, gates, side_width, gate_height - 1));
+    let room = height - gate_height;
+    let mut lines = detail_pane(s, steps[current], terms, width, room);
+    // Only wrap the selected step. Fill the remaining rows with nearby previews,
+    // alternating around the selection so the live tail stays in view.
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    let mut prev = steps[..current].iter().rev();
+    let mut next = steps[current + 1..].iter();
+    while lines.len() + before.len() + after.len() + 2 <= room {
+        let left = before.len() <= after.len() && prev.len() > 0 || next.len() == 0;
+        let Some(step) = (if left { prev.next() } else { next.next() }) else {
+            break;
+        };
+        let space = room - lines.len() - before.len() - after.len() - 1;
+        let mut block = preview(
+            s,
+            step,
+            terms,
+            width,
+            if !left && next.len() == 0 {
+                space
+            } else {
+                space.min(2)
+            },
+        );
+        if left {
+            before.push(Vec::new());
+            before.extend(block.into_iter().rev());
+        } else {
+            after.push(Vec::new());
+            after.append(&mut block);
+        }
     }
-    let lines = if split {
-        beside(list, side, list_width, height, p.muted)
+    before.reverse();
+    before.append(&mut lines);
+    before.append(&mut after);
+    if next.len() > 0 {
+        let note = format!(
+            "step {}/{} · {} below",
+            current + 1,
+            steps.len(),
+            next.len()
+        );
+        let line = Row::new(width, p.ink).right(&note, p.muted).done();
+        if gate_height > 0 || before.len() < room {
+            before.push(line);
+        } else if let Some(blank) = before.iter_mut().rev().find(|l| l.is_empty()) {
+            *blank = line;
+        }
+    }
+    if gate_height > 0 {
+        before.resize(room + 1, Vec::new());
+        before.extend(gate_pane(s, gates, width, gate_height - 1));
+    }
+    (steps.len(), total, before)
+}
+
+fn step_head(s: &State, step: &AtifStep, selected: bool, width: usize) -> Row {
+    let p = s.palette();
+    let mut row = Row::new(width, p.ink);
+    let label = if step.kind() == StepKind::Assistant && step_summary(step).is_empty() {
+        "working"
     } else {
-        list.push(rule(width, p.muted));
-        list.extend(side);
-        list
+        kind_label(step)
     };
-    (steps.len(), total, lines)
+    row.put(if selected { "›" } else { " " }, p.accent)
+        .put(&format!("{:>3}  ", step.step_id), p.muted)
+        .put(
+            &format!("{label:<9}"),
+            if selected {
+                p.accent
+            } else {
+                kind_color(s, step.kind())
+            },
+        );
+    row
+}
+
+fn preview(s: &State, step: &AtifStep, terms: &[String], width: usize, space: usize) -> Vec<Line> {
+    let p = s.palette();
+    let mut row = step_head(s, step, false, width);
+    let indent = row.used();
+    let mut summary = step_summary(step);
+    if summary.is_empty() {
+        summary = if step.kind() == StepKind::Assistant {
+            "thinking…"
+        } else {
+            "empty step"
+        }
+        .to_owned();
+    }
+    let color = match step.kind() {
+        StepKind::ToolResult => p.muted,
+        StepKind::Error => p.fail,
+        _ => p.ink,
+    };
+    if kind_label(step) == "edit"
+        && let Some(path) = summary.strip_prefix("edit: ")
+    {
+        summary = path.to_owned();
+    }
+    if step.kind() == StepKind::Assistant && space > 1 {
+        let mut lines = Vec::new();
+        let parts = wrap(&summary, width.saturating_sub(indent), space + 1);
+        for part in parts.iter().take(space) {
+            let mut part = part.clone();
+            if lines.len() + 1 == space && parts.len() > space {
+                part.push('…');
+            }
+            lines.push(
+                row.to(indent)
+                    .put_marked(&part, color, p.warn, terms)
+                    .done(),
+            );
+            row = Row::new(width, p.ink);
+        }
+        return lines;
+    }
+    row.put_marked(&summary, color, p.warn, terms);
+    let mut lines = vec![row.done()];
+    if space > 1
+        && !step.tool_calls.is_empty()
+        && let Some(result) = step.observation.iter().flat_map(|o| &o.results).next()
+    {
+        let text = value_text(&result.content);
+        let output = first_line(&text);
+        if !output.is_empty() && output.strip_prefix("Edited ") != Some(summary.as_str()) {
+            lines.push(
+                Row::new(width, p.ink)
+                    .to(indent)
+                    .put_marked(output, p.muted, p.warn, terms)
+                    .done(),
+            );
+        }
+    }
+    lines
 }
 
 fn detail_pane(
@@ -350,11 +550,11 @@ fn detail_pane(
         return Vec::new();
     }
     let kind = step.kind();
-    let mut head = Row::new(width, p.ink);
-    head.put(&format!("step {}  ", step.step_id), p.ink)
-        .put(kind_label(kind), kind_color(s, kind));
+    let mut row = step_head(s, step, true, width);
+    let indent = row.used();
+    let mut facts = Row::new(width, p.ink);
     if let Some(ms) = step.extra.as_ref().and_then(|e| e.duration_ms) {
-        head.put(&format!("  {}", duration(ms)), p.muted);
+        facts.put(&duration(ms), p.muted);
     }
     if let Some(m) = &step.metrics {
         for (n, unit) in [
@@ -363,22 +563,21 @@ fn detail_pane(
             (m.completion_tokens, "out"),
         ] {
             if let Some(n) = n {
-                head.put(&format!("  {} {unit}", count(n)), p.muted);
+                facts.put(&format!("  {} {unit}", count(n)), p.muted);
             }
         }
         if let Some(cost) = m.cost_usd {
-            head.put(&format!("  {}", money(cost)), p.muted);
+            facts.put(&format!("  {}", money(cost)), p.muted);
         }
     }
-    let mut lines = vec![head.done()];
+    let mut lines = Vec::new();
 
     let mut text = Wrapped {
         lines: Vec::new(),
-        width,
+        width: width.saturating_sub(indent).max(1),
     };
     if let Some(reasoning) = step.reasoning_content.as_deref().filter(|r| !r.is_empty()) {
-        text.section("reasoning", p.muted);
-        text.push(reasoning, p.muted);
+        text.push(reasoning, p.ink);
     }
     let message = value_text(&step.message);
     if !message.is_empty() {
@@ -414,7 +613,7 @@ fn detail_pane(
         }
         for r in results().filter(|r| r.source_call_id.as_ref() == Some(&call.tool_call_id)) {
             text.section("output", p.muted);
-            text.push(&value_text(&r.content), p.ink);
+            text.push(&value_text(&r.content), p.muted);
         }
     }
     for r in results().filter(|r| {
@@ -424,36 +623,47 @@ fn detail_pane(
             .any(|c| r.source_call_id.as_ref() == Some(&c.tool_call_id))
     }) {
         text.section("output", p.muted);
-        text.push(&value_text(&r.content), p.ink);
+        text.push(&value_text(&r.content), p.muted);
     }
     if text.lines.is_empty() {
-        text.push("empty step", p.muted);
+        text.push(
+            if kind == StepKind::Assistant {
+                "thinking…"
+            } else {
+                "empty step"
+            },
+            p.muted,
+        );
     }
 
     // Open at the first match so a hit deep in an output is visible.
     let capped = text.lines.len() >= MAX_DETAIL_LINES;
     let text = text.lines;
-    let room = height - 1;
+    let room = height;
     let hit = text
         .iter()
         .position(|(l, _)| terms.iter().any(|t| find_ci(l, t).is_some()))
         .unwrap_or(0);
     let overflow = text.len() > room;
-    let body = room.saturating_sub(usize::from(overflow));
+    let body = room.saturating_sub(usize::from(overflow)).max(1);
     let start = s
         .detail_scroll
         .get()
         .unwrap_or_else(|| hit.saturating_sub(2))
         .min(text.len().saturating_sub(body));
     s.detail_scroll.set(Some(start));
-    for (line, color) in text.iter().skip(start).take(body) {
-        lines.push(
-            Row::new(width, p.ink)
-                .put_marked(line, *color, p.warn, terms)
-                .done(),
-        );
+    for (i, (line, color)) in text.iter().skip(start).take(body).enumerate() {
+        row.to(indent).put_marked(line, *color, p.warn, terms);
+        if i == 0 && facts.used() > 0 && row.used() + facts.used() + 2 <= width {
+            row.to(width - facts.used());
+            for (text, color) in facts.done() {
+                row.put(&text, color);
+            }
+        }
+        lines.push(row.done());
+        row = Row::new(width, p.ink);
     }
-    if overflow && room > 0 {
+    if overflow && room > 1 {
         let below = text.len().saturating_sub(start + body);
         let plus = if capped { "+" } else { "" };
         let note = match (start, below) {
@@ -461,7 +671,7 @@ fn detail_pane(
             (a, 0) => format!("{a} lines above"),
             (a, b) => format!("{a} lines above, {b}{plus} below"),
         };
-        lines.push(Row::new(width, p.ink).put(&note, p.muted).done());
+        lines.push(Row::new(width, p.ink).to(indent).put(&note, p.muted).done());
     }
     lines
 }
@@ -809,7 +1019,7 @@ fn diff_body(s: &State, terms: &[String], width: usize, height: usize) -> Body {
         };
         out.push(
             Row::new(width, p.ink)
-                .put(if i == current { "▌" } else { " " }, p.accent)
+                .put(if i == current { "›" } else { " " }, p.accent)
                 .put(&format!("{} {} ", gutter(l.old), gutter(l.new)), p.muted)
                 .put_marked(l.text, color, p.warn, terms)
                 .done(),
@@ -823,6 +1033,34 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tb_core::ToolCall;
+
+    #[test]
+    fn live_status_uses_the_latest_call_even_when_paused() {
+        let mut s = State::default();
+        let t = TrialRecord {
+            status: TrialStatus::RunningAgent,
+            agent_ms: 61_000,
+            tokens_in: 80_000,
+            tokens_out: 4_000,
+            cost_usd: 0.004,
+            ..Default::default()
+        };
+        let mut step = AtifStep::new(9, StepKind::ToolCall, "");
+        step.tool_calls.push(ToolCall {
+            function_name: "shell".into(),
+            arguments: json!({"command": "pytest"}),
+            ..Default::default()
+        });
+        s.trace.steps.push(step);
+        let text = live_line(&s, &t, &elapsed(&t), 100)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<String>();
+        assert_eq!(
+            text,
+            "• running step 9 · shell: pytest · 1m 01s · 84k tok · $0.004 · paused · f live"
+        );
+    }
 
     #[test]
     fn diff_counts_and_numbers_follow_hunks() {

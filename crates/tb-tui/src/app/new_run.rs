@@ -1,5 +1,6 @@
 use super::{Command, Line, Matrix, State, Tasks};
-use crate::launch::{FIELDS, RunForm, command};
+use crate::charts::clip_text;
+use crate::launch::{FIELDS, RunForm};
 use opentui::prelude::KeyEvent;
 
 pub(super) struct NewRun {
@@ -51,48 +52,60 @@ impl NewRun {
     }
     pub fn render(&self, s: &State, w: usize, h: usize) -> Vec<Line> {
         let p = s.palette();
-        let mut lines = vec![];
+        let notice = if self.sending {
+            Some(("Submitting…", p.accent))
+        } else if s.demo {
+            Some(("Demo mode · launch disabled", p.muted))
+        } else if s.offline {
+            Some(("Offline · connect to tbd to launch runs", p.warn))
+        } else if s.data.tasks.is_empty() {
+            Some(("No tasks discovered · refresh before launching", p.warn))
+        } else {
+            self.message.as_deref().map(|text| (text, p.warn))
+        };
+        let indent = " ".repeat(w.saturating_sub(56) / 2);
+        let width = w - indent.len();
+        let fields = FIELDS.len() + 1;
+        let mut lines = vec![vec![]; h.saturating_sub(fields + 4) / 2];
+        if h >= fields + 2 {
+            lines.push(vec![(format!("{indent}  new run"), p.ink)]);
+            if h >= fields + 3 {
+                lines.push(vec![]);
+            }
+        }
+        let room = h.saturating_sub(lines.len() + usize::from(h > 1 && notice.is_some()));
         for (i, (label, value)) in std::iter::once(("Target", self.targets[self.selected].as_str()))
             .chain(FIELDS.map(|f| (f.label(), self.form.value(f))))
             .enumerate()
+            .skip((self.row + 1).saturating_sub(room))
+            .take(room)
         {
             let (mark, c) = if i == self.row {
-                ("▌", p.accent)
+                ("› ", p.accent)
             } else {
-                (" ", p.muted)
+                ("  ", p.muted)
             };
+            let editable = i == 0 || self.form.editable(FIELDS[i - 1]);
             lines.push(vec![
-                (format!(" {mark} {label:<12}"), c),
-                (value.to_string(), p.ink),
+                (format!("{indent}{mark}{label:<12}"), c),
+                (
+                    clip_text(value, width.saturating_sub(14)),
+                    if editable { p.ink } else { p.muted },
+                ),
             ]);
         }
-        let notice = if self.sending {
-            Some("Submitting…")
-        } else if s.demo {
-            Some("Demo mode · cannot launch runs")
-        } else if s.offline {
-            Some("Offline · connect to tbd to launch runs")
-        } else if s.data.tasks.is_empty() {
-            Some("No tasks discovered · refresh before launching")
-        } else {
-            self.message.as_deref()
-        };
-        if let Some(text) = notice {
-            lines.push(vec![(format!("   {text}"), p.warn)]);
-        }
-        lines.push(vec![]);
-        let preview = command(&self.spec(), &[]);
-        let chars: Vec<char> = preview.chars().collect();
-        for chunk in chars.chunks(w.saturating_sub(4).max(1)) {
+        if let Some((text, color)) = notice
+            && lines.len() < h
+        {
+            if lines.len() + 1 < h {
+                lines.push(vec![]);
+            }
             lines.push(vec![(
-                format!("   {}", chunk.iter().collect::<String>()),
-                p.accent,
+                format!("{indent}  {}", clip_text(text, width.saturating_sub(2))),
+                color,
             )]);
         }
         lines
-            .into_iter()
-            .skip((self.row + 1).saturating_sub(h))
-            .collect()
     }
 }
 

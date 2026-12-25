@@ -564,12 +564,17 @@ fn place(
                     {
                         continue;
                     }
-                    let crossed = path.iter().filter(|p| r.holds(**p, 0.0)).count().min(6);
+                    let clearance = r.widen(gap * 0.5);
+                    let crossed = path
+                        .iter()
+                        .filter(|p| clearance.holds(**p, 0.0))
+                        .count()
+                        .min(6);
                     let own = r.distance((px, py));
                     let astray = points.iter().any(|&p| p != (px, py) && r.distance(p) < own);
                     let score = f64::from(ring) * 2.0
                         + side as f64 * 0.5
-                        + crossed as f64
+                        + crossed as f64 * 3.0
                         + if astray { 8.0 } else { 0.0 };
                     if best.is_none_or(|(s, _)| score < s) {
                         best = Some((score, r));
@@ -594,29 +599,6 @@ fn dense(path: &[(f64, f64)], step: f64) -> Vec<(f64, f64)> {
         }));
     }
     out
-}
-
-/// Explains marks and names whatever the plot could not show.
-pub(crate) fn pareto_caption(trials: &[TrialRecord], ink: Ink) -> Line {
-    let cells = cells(trials);
-    let runners = contestants(&cells);
-    let mut line = vec![
-        ("●".into(), ink.accent),
-        (" convex frontier  ".into(), ink.muted),
-        ("○".into(), ink.ink),
-        (" undominated  ".into(), ink.muted),
-        ("•".into(), ink.muted),
-        (" dominated".into(), ink.muted),
-    ];
-    let missing: Vec<&str> = runners
-        .iter()
-        .filter(|c| c.cost.is_none())
-        .map(|c| c.label.as_str())
-        .collect();
-    if !missing.is_empty() {
-        line.push((format!("  no cost: {}", missing.join(", ")), ink.warn));
-    }
-    line
 }
 
 // ---------------------------------------------------------------------------
@@ -666,7 +648,7 @@ impl Canvas {
     /// The character cell containing a unit-square coordinate.
     pub fn cell(&self, (x, y): (f64, f64)) -> (usize, usize) {
         let at = |v: f64, n: usize| (v.clamp(0.0, 1.0) * (n - 1) as f64).round() as usize;
-        (at(x, self.cols), at(y, self.rows))
+        (at(x, self.cols * 2) / 2, at(y, self.rows * 4) / 4)
     }
 
     pub fn lines(&self) -> Vec<Line> {
@@ -732,19 +714,23 @@ pub(crate) fn pareto_braille(
             .collect::<Vec<_>>(),
         1.0,
         1.5,
-        1,
+        2,
         Rect {
             x: 0.0,
             y: 0.0,
             w: canvas.cols as f64,
             h: canvas.rows as f64,
         },
-        &dense(&path, 0.01)
+        &dense(&path, 0.5 / canvas.cols as f64)
             .into_iter()
             .map(|p| canvas.cell(p))
             .map(|(x, y)| (x as f64 + 0.5, y as f64 + 0.5))
             .collect::<Vec<_>>(),
     );
+    // Give each point a cell of clearance from the Braille frontier.
+    for &(x, y) in &marks {
+        canvas.write(x.saturating_sub(1), y, "   ", ink.muted);
+    }
     // Reverse order leaves frontier marks on top of coincident ones.
     for (((point, &(x, y)), name), rect) in s.points.iter().zip(&marks).zip(&names).zip(boxes).rev()
     {
@@ -768,8 +754,7 @@ pub(crate) fn pareto_braille(
         .into_iter()
         .zip(gutter)
         .map(|(plot, tick)| {
-            let axis = if tick.is_empty() { '│' } else { '┤' };
-            let mut line = vec![(format!("{tick:>4} {axis}"), ink.muted)];
+            let mut line = vec![(format!("{tick:>4}  "), ink.muted)];
             line.extend(plot);
             line
         })
@@ -815,7 +800,7 @@ pub(crate) fn clip_text(text: &str, max: usize) -> String {
 
 fn empty_reason(trials: &[TrialRecord]) -> &'static str {
     if trials.iter().any(|t| verdict(t).is_some()) {
-        "no cost recorded for this run, so there is no frontier to draw"
+        "no cost data"
     } else {
         "no scored trials yet"
     }
@@ -1108,7 +1093,6 @@ pub(crate) fn pareto_png(trials: &[TrialRecord], ink: Ink, width: usize, height:
     img.text(size * 0.5, 0.0, size, "pass rate", ink.muted);
     for (y, label) in s.y_ticks((plot.h / size / 3.0).clamp(2.0, 5.0)) {
         let y = at((0.0, y)).1;
-        img.stroke(&[(plot.x, y), (plot.x + plot.w, y)], hair, ink.muted, 0.22);
         let x = plot.x - size * 0.6 - text_width(size, &label);
         img.text(x, y - line / 2.0, size, &label, ink.muted);
     }
@@ -1121,7 +1105,6 @@ pub(crate) fn pareto_png(trials: &[TrialRecord], ink: Ink, width: usize, height:
         let x = at((x, 0.0)).0;
         let tw = text_width(size, &label);
         let start = x - tw / 2.0;
-        img.stroke(&[(x, base), (x, base + size * 0.3)], hair, ink.muted, 0.7);
         if start >= free && start + tw + size < title_x {
             img.text(start, base + size * 0.35, size, &label, ink.muted);
             free = start + tw + size;

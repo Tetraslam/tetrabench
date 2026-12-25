@@ -25,13 +25,14 @@ const SEARCH: &str = "traj-search";
 const SEARCH_INPUT: &str = "traj-search-input";
 /// The evidence rail, right of the trace.
 const RAIL_W: f32 = 272.0;
-/// The trace keeps at least this much room; under it the evidence rail gives its own up.
+/// Below this width the rollout picker folds into the header.
 const TRACE_MIN: f32 = 640.0;
 /// The rollouts rail, left of the trace.
-const ROLLOUTS_W: f32 = 280.0;
+const ROLLOUTS_W: f32 = 328.0;
 /// Below this window width the rollouts rail folds into a switcher in the header.
 const ROLLOUTS_MIN_WIN: f32 = 1050.0;
-const ROLLOUT_ROW: f32 = 30.0;
+const ROLLOUT_ROW: f32 = 48.0;
+const ATTEMPT_W: f32 = 28.0;
 const ROLLOUTS_SCROLL: &str = "rollouts-scroll";
 /// Height of the line that says what a live attempt is doing.
 const ACTIVITY_H: f32 = 34.0;
@@ -99,6 +100,8 @@ pub struct State {
     shown: bool,
     /// The rollouts rail is put away with `b`.
     pub rail_hidden: bool,
+    /// Details temporarily replaces the rollout list without changing its preference.
+    pub details: bool,
     /// A run picked in the rail whose rollouts have not arrived yet, by id.
     pub run: Option<String>,
 }
@@ -119,9 +122,13 @@ impl State {
     }
 }
 
-/// The rollouts rail has room and has not been put away.
+/// Even with a wide sidebar, reserve enough space for the trace.
+fn can_list(s: &App) -> bool {
+    s.win.get().0 >= ROLLOUTS_MIN_WIN && s.pane_w() >= ROLLOUTS_W + TRACE_MIN
+}
+
 fn rollouts_shown(s: &App) -> bool {
-    !s.traj.rail_hidden && s.win.get().0 >= ROLLOUTS_MIN_WIN && !s.data.runs.is_empty()
+    can_list(s) && !s.traj.rail_hidden && !s.traj.details && !s.data.runs.is_empty()
 }
 
 /// Width left for the trace and its evidence.
@@ -134,9 +141,24 @@ fn trace_w(s: &App) -> f32 {
     s.pane_w() - rail
 }
 
-/// No room for the evidence rail beside the trace.
+/// Keep search results compact where the trace is narrow.
 fn narrow(s: &App) -> bool {
-    trace_w(s) < TRACE_MIN + RAIL_W
+    trace_w(s) < 912.0 || s.traj.details
+}
+
+fn toggle_details(s: &mut App, tx: &mut Tx) {
+    s.traj.details = !s.traj.details;
+    reveal_rollout(s, tx);
+}
+
+fn reveal_rollout(s: &App, tx: &mut Tx) {
+    if rollouts_shown(s)
+        && let Some((r, i)) = s.traj.trial
+        && let Some(run) = s.data.runs.get(r)
+        && let Some(group) = rollout_groups(&run.trials).position(|g| g.contains(&i))
+    {
+        tx.scroll_into_view_in(ROLLOUTS_SCROLL, group_key(group));
+    }
 }
 
 /// The run the rollouts rail lists: one just picked, else the open attempt's.
@@ -145,8 +167,21 @@ fn rail_run(s: &App) -> Option<usize> {
     picked.or(s.traj.trial.map(|t| t.0))
 }
 
-fn rollout_key(i: usize) -> String {
-    format!("rollout-{i}")
+fn group_key(i: usize) -> String {
+    format!("rollout-group-{i}")
+}
+
+/// Each row keeps its task name beside up to three attempts, even halfway through
+/// a long series. Preserve the trial order used by the bracket keys.
+fn rollout_groups(trials: &[Trial]) -> impl Iterator<Item = std::ops::Range<usize>> {
+    trials
+        .chunk_by(|a, b| a.rec.task_id == b.rec.task_id)
+        .flat_map(|task| task.chunks(3))
+        .scan(0, |index, attempts| {
+            let start = *index;
+            *index += attempts.len();
+            Some(start..*index)
+        })
 }
 
 fn current(s: &App) -> Option<(&Run, &Trial)> {
@@ -308,10 +343,12 @@ fn switch_attempt(s: &mut App, by: isize, tx: &mut Tx) {
 
 fn open_attempt(s: &mut App, run: usize, trial: usize, tx: &mut Tx) {
     let tab = s.traj.tab;
+    let details = s.traj.details;
     let search = std::mem::take(&mut s.traj.search);
     let found = std::mem::take(&mut s.traj.find);
     s.open_trial(run, trial, tx);
     s.traj.tab = tab;
+    s.traj.details = details;
     s.traj.search = search;
     s.traj.find = found;
     if !s.traj.query().is_empty() {
@@ -333,7 +370,7 @@ fn first_rollout(run: &Run) -> Option<usize> {
 fn open_rollout(s: &mut App, run: usize, trial: usize, tx: &mut Tx) {
     s.select_run(run);
     open_attempt(s, run, trial, tx);
-    tx.scroll_into_view_in(ROLLOUTS_SCROLL, rollout_key(trial));
+    reveal_rollout(s, tx);
 }
 
 /// The rollout before or after the open one in its run, in the rail's order.
@@ -360,6 +397,7 @@ fn set_run(s: &mut App, run: usize, tx: &mut Tx) {
             s.select_run(run);
             s.send(Req::LoadRun(id.clone()));
             s.traj.trial = None;
+            s.traj.details = false;
             s.traj.run = Some(id);
             tx.instant();
         }
@@ -472,6 +510,9 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         let open = s.traj.search.is_active();
         if open {
             clear_search(s, tx);
+        } else if s.traj.details {
+            toggle_details(s, tx);
+            return true;
         }
         return open;
     }
@@ -489,7 +530,9 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
     // The rail's keys work whatever is open, and with nothing open.
     match press {
         Press::Char('b') => {
-            s.traj.rail_hidden = !s.traj.rail_hidden;
+            s.traj.rail_hidden = rollouts_shown(s);
+            s.traj.details = false;
+            reveal_rollout(s, tx);
             tx.instant();
             return true;
         }
@@ -511,6 +554,7 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
     let on_trace = s.traj.tab == Tab::Timeline;
     let at = selected(s);
     match press {
+        Press::Char('i') => toggle_details(s, tx),
         Press::Down if on_trace => select(s, at + 1, tx),
         Press::Up if on_trace => select(s, at.saturating_sub(1), tx),
         Press::Home if on_trace => select(s, 0, tx),
@@ -561,7 +605,6 @@ pub fn hints(s: &App) -> Vec<Hint> {
     }
     if s.traj.find.focus {
         return vec![
-            (&["j", "k"], "result"),
             (&["↵"], "open"),
             (&["a"], find::scope_hint(s)),
             (&["Tab"], "to the trace"),
@@ -573,7 +616,6 @@ pub fn hints(s: &App) -> Vec<Hint> {
     };
     let mut out: Vec<Hint> = Vec::new();
     if s.traj.tab == Tab::Timeline {
-        out.push((&["j", "k"], "step"));
         out.push((
             &["↵"],
             if s.traj.expanded {
@@ -582,40 +624,29 @@ pub fn hints(s: &App) -> Vec<Hint> {
                 "full output"
             },
         ));
-    } else {
-        out.push((&["j", "k"], "page"));
-    }
-    if !narrow(s) || s.traj.query().is_empty() {
-        out.push((&["Tab"], "tab"));
     }
     if s.traj.query().is_empty() {
-        out.push((&["/"], "search"));
+        if trial.live() {
+            out.push((&["f"], if s.traj.follow { "pause" } else { "follow" }));
+        } else {
+            out.push((&["/"], "search"));
+        }
+        out.push((
+            &["i"],
+            if s.traj.details {
+                "hide details"
+            } else {
+                "details"
+            },
+        ));
     } else {
         if !s.traj.matches.is_empty() {
             out.push((&["m"], "next match"));
-            if !narrow(s) {
-                out.push((&["⇧", "m"], "previous"));
-            }
         }
         if results {
             out.push((&["o"], "elsewhere"));
         }
-        out.push((&["a"], find::scope_hint(s)));
         out.push((&["Esc"], "clear"));
-    }
-    if trial.live() {
-        out.push((&["f"], if s.traj.follow { "pause" } else { "follow" }));
-    }
-    // The search keys take its room.
-    if s.traj.query().is_empty() {
-        out.push((&["[", "]"], "rollout"));
-        if !narrow(s) {
-            out.push((&[",", "."], "attempt"));
-            out.push((&["<", ">"], "run"));
-        }
-        if s.win.get().0 >= ROLLOUTS_MIN_WIN {
-            out.push((&["b"], "rollouts"));
-        }
     }
     out
 }
@@ -636,9 +667,9 @@ pub fn view(s: &App, p: Paint) -> El {
             if !first {
                 return;
             }
-            if let Some((_, t)) = s.traj.trial {
+            if s.traj.trial.is_some() {
                 tx.instant();
-                tx.scroll_into_view_in(ROLLOUTS_SCROLL, rollout_key(t));
+                reveal_rollout(s, tx);
             }
             // A trial opened on a step further down starts with that step in view.
             if s.traj.step > 0
@@ -710,10 +741,10 @@ pub fn view(s: &App, p: Paint) -> El {
         .min_h(0.0)
         .items_stretch()
         .child(main);
-    if !narrow(s) {
+    if s.traj.details {
         split = split
             .child(ui::vrule(p))
-            .child(rail(p, trial, s.data.now_unix));
+            .child(rail(p, run, trial, s.data.now_unix));
     }
     frame.child(
         pane.child(head(s, p, run, trial))
@@ -821,6 +852,17 @@ fn rollouts(s: &App, p: Paint) -> El {
         return base;
     };
     let n = run.trials.len();
+    // Share headings only when each column means the same attempt throughout.
+    let groups: Vec<_> = rollout_groups(&run.trials).collect();
+    let columns = groups.first().filter(|first| {
+        groups.iter().all(|group| {
+            run.trials[group.clone()]
+                .iter()
+                .map(|t| t.rec.attempt)
+                .eq(run.trials[(*first).clone()].iter().map(|t| t.rec.attempt))
+        })
+    });
+    let shared = columns.is_some();
     let live = run.trials.iter().filter(|t| t.live()).count();
     let mut tally = row().gap(8.0).center_y();
     if live > 0 {
@@ -832,10 +874,10 @@ fn rollouts(s: &App, p: Paint) -> El {
         .w_full()
         .h(30.0)
         .pl(ui::PAD - 4.0)
-        .pr(8.0)
+        .pr(10.0)
         .gap(8.0)
         .center_y()
-        .child(row().grow(1.0).min_w(0.0).child(ui::eyebrow(p, "rollouts")))
+        .child(ui::eyebrow(p, "rollouts"))
         .child(tally)
         .child(
             ui::tactile(
@@ -856,7 +898,22 @@ fn rollouts(s: &App, p: Paint) -> El {
                     .color(p.muted())
                     .a11y_hidden(),
             ),
-        );
+        )
+        .child(el().grow(1.0))
+        .children(columns.map(|group| {
+            row().children(
+                run.trials[group.clone()]
+                    .iter()
+                    .map(|t| {
+                        row().w(ATTEMPT_W).center().child(ui::word(
+                            p,
+                            &format!("a{}", t.rec.attempt),
+                            p.muted(),
+                        ))
+                    })
+                    .collect::<Vec<_>>(),
+            )
+        }));
     let list: El = if n == 0 {
         let copy = if s.traj.run.is_some() || run.live() {
             "loading rollouts"
@@ -872,6 +929,7 @@ fn rollouts(s: &App, p: Paint) -> El {
                 .child(ui::word(p, copy, p.muted())),
         )
     } else {
+        // A revealed row can sit flush with either edge. Keep its marks at full contrast.
         ui::scroller(
             p,
             col()
@@ -887,10 +945,10 @@ fn rollouts(s: &App, p: Paint) -> El {
                         .instant_changes()
                         .growth(GrowthSpec::default())
                         .virtual_rows(
-                            n,
+                            groups.len(),
                             ROLLOUT_ROW,
-                            |_: &App, i| rollout_key(i).into(),
-                            move |s: &App, i| rollout_row(s, p, at, i),
+                            |_: &App, i| group_key(i).into(),
+                            move |s: &App, i| rollout_row(s, p, at, i, groups[i].clone(), shared),
                         )
                         .virtual_rows_version(&run.id),
                 ),
@@ -909,76 +967,72 @@ fn rollout_mark(s: &App, p: Paint, t: &Trial) -> El {
     match t.rec.status {
         _ if t.live() => slot(ui::run_dot(p, s.offline(), 7.0)),
         TrialStatus::Passed => slot(ui::dot(v.pass, 7.0)),
-        TrialStatus::Failed | TrialStatus::TimedOut | TrialStatus::Errored => {
-            slot(ui::dot(v.fail, 7.0))
-        }
+        TrialStatus::Failed => slot(ui::dot(v.fail, 7.0)),
+        TrialStatus::TimedOut => slot(icon(&icons::CLOCK, 13.0).color(v.warn).a11y_hidden()),
+        TrialStatus::Errored => slot(text("!").font(ui::fig_strong(p, 14.0)).color(v.fail)),
         TrialStatus::Cancelled => slot(ui::dot(v.warn, 7.0)),
         _ => slot(el().size(7.0, 7.0).radius(3.5).border(1.0, p.faint())),
     }
 }
 
-/// `42s`, `1m`, `1h 07m`: a duration in a rail's width.
-fn short_dur(ms: u64) -> String {
-    match ms {
-        0..=999 => format!("{ms}ms"),
-        1000..=59_999 => format!("{}s", ms / 1000),
-        60_000..=3_599_999 => format!("{}m", ms / 60_000),
-        _ => format!("{}h {:02}m", ms / 3_600_000, ms % 3_600_000 / 60_000),
-    }
-}
-
-/// What a rollout has to show for itself: its step while it runs, its reward and time after.
-/// The second is a duration, kept in a column of its own so rewards line up down the rail.
-fn rollout_readout(p: Paint, t: &Trial) -> (String, Option<String>, Color) {
-    let v = verdict(p);
-    let wall = Some(short_dur(t.wall_ms()));
-    let word = |w: &str, ink| (w.to_owned(), None, ink);
-    match t.rec.status {
-        TrialStatus::Preparing => word("preparing", v.live),
-        TrialStatus::Grading => word("grading", v.live),
-        TrialStatus::RunningAgent if t.steps.is_empty() => word("running", v.live),
-        TrialStatus::RunningAgent => (format!("step {}", t.steps.len()), None, v.live),
-        TrialStatus::Passed | TrialStatus::Failed => match &t.rec.reward {
-            Some(r) => (ui::rate(r.reward), wall, p.muted()),
-            None => (String::new(), wall, p.muted()),
-        },
-        TrialStatus::TimedOut => ("timeout".to_owned(), wall, v.fail),
-        TrialStatus::Errored => ("error".to_owned(), wall, v.fail),
-        TrialStatus::Cancelled => word("cancelled", p.muted()),
-        _ => word("queued", p.faint()),
-    }
-}
-
-fn rollout_row(s: &App, p: Paint, run: usize, i: usize) -> El {
-    let Some(t) = s.data.runs.get(run).and_then(|r| r.trials.get(i)) else {
+fn rollout_row(
+    s: &App,
+    p: Paint,
+    run: usize,
+    group: usize,
+    indices: std::ops::Range<usize>,
+    shared: bool,
+) -> El {
+    let Some(trials) = s
+        .data
+        .runs
+        .get(run)
+        .and_then(|r| r.trials.get(indices.clone()))
+    else {
         return el();
     };
-    let on = s.traj.trial == Some((run, i));
-    let (on_ink, on_muted) = ornament::selected_inks(p);
-    let (word, _, _) = status_word(p, t);
-    let (readout, wall, tone) = rollout_readout(p, t);
-    let tone = if on && tone == p.muted() {
-        on_muted
-    } else {
-        tone
-    };
-    let figure = |copy: String| text(copy).font(ui::fig(p, 11.5)).color(tone).nowrap();
-    let id = t.rec.trial_id.clone();
-    let base = row()
-        .key(rollout_key(i))
+    let lead = trials.iter().find(|t| t.live()).unwrap_or(&trials[0]);
+    let task = &lead.rec.task_id;
+    let on = s
+        .traj
+        .trial
+        .is_some_and(|(r, i)| r == run && indices.contains(&i));
+    let mut line = row()
+        .key(group_key(group))
         .w_full()
         .h(ROLLOUT_ROW)
-        .pl(ui::PAD - 6.0)
-        .pr(12.0)
-        .gap(7.0)
-        .center_y();
-    let line = if on {
-        ornament::selected(base, p, 0.0)
-    } else {
-        interact::hover_row(base, p, 0.0)
-    };
-    line.press(p.k.c.pressed)
-        .role("row")
+        .pl(ui::PAD - 4.0)
+        .pr(10.0)
+        .center_y()
+        .child(rollout_target(
+            interact::hover_row(
+                row().h(30.0).grow(1.0).shrink().min_w(0.0).center_y(),
+                p,
+                0.0,
+            )
+            .child(
+                text(task.clone())
+                    .font(if on { p.strong() } else { p.row_title() })
+                    .color(if on { p.accent() } else { p.text() })
+                    .truncate()
+                    .shrink()
+                    .min_w(0.0),
+            ),
+            p,
+            lead,
+        ));
+    for (i, trial) in indices.zip(trials) {
+        line = line.child(rollout_attempt(s, p, run, i, trial, shared));
+    }
+    line
+}
+
+fn rollout_target(target: El, p: Paint, t: &Trial) -> El {
+    let (word, _, _) = status_word(p, t);
+    let id = t.rec.trial_id.clone();
+    target
+        .press(p.k.c.pressed)
+        .role("button")
         .label(format!(
             "{} attempt {}, {word}",
             t.rec.task_id, t.rec.attempt
@@ -988,24 +1042,33 @@ fn rollout_row(s: &App, p: Paint, run: usize, i: usize) -> El {
                 open_rollout(s, r, t, tx);
             }
         })
-        .child(rollout_mark(s, p, t))
-        .child(
-            text(t.rec.task_id.clone())
-                .font(if on { p.strong() } else { p.row_title() })
-                .color(if on { on_ink } else { p.text() })
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
+        .help(format!("{} · a{} · {word}", t.rec.task_id, t.rec.attempt))
+}
+
+fn rollout_attempt(s: &App, p: Paint, run: usize, i: usize, t: &Trial, shared: bool) -> El {
+    let on = s.traj.trial == Some((run, i));
+    let (on_ink, _) = ornament::selected_inks(p);
+    let base = row()
+        .key(format!("rollout-{i}"))
+        .min_w(if shared { ATTEMPT_W } else { 41.0 })
+        .h(30.0)
+        .pl(if shared { 3.0 } else { 6.0 })
+        .pr(3.0)
+        .gap(2.0)
+        .center();
+    let line = if on {
+        ornament::selected(base, p, 0.0)
+    } else {
+        interact::hover_row(base, p, 0.0)
+    };
+    rollout_target(line, p, t)
+        .children((!shared).then(|| {
             text(format!("a{}", t.rec.attempt))
-                .font(ui::fig(p, 11.0))
-                .color(if on { on_muted } else { p.faint() })
-                .nowrap(),
-        )
-        .child(row().min_w(24.0).justify_end().child(figure(readout)))
-        .children(wall.map(|w| row().w(28.0).justify_end().child(figure(w))))
+                .font(ui::fig(p, 12.0))
+                .color(if on { on_ink } else { p.muted() })
+                .nowrap()
+        }))
+        .child(rollout_mark(s, p, t))
 }
 
 /// Steps through the rollouts by hand where the rail that lists them is away.
@@ -1014,8 +1077,9 @@ fn switcher(s: &App, p: Paint) -> El {
         Some((r, t)) => (Some(t), s.data.runs.get(r).map_or(0, |r| r.trials.len())),
         None => (None, 0),
     };
-    let can_show = s.win.get().0 >= ROLLOUTS_MIN_WIN;
+    let can_show = can_list(s);
     let count = match at {
+        Some(at) if s.pane_w() < 1000.0 => format!("{}/{n}", at + 1),
         Some(at) => format!("rollout {}/{n}", at + 1),
         None => "rollouts".to_owned(),
     };
@@ -1032,6 +1096,8 @@ fn switcher(s: &App, p: Paint) -> El {
             .help("Show rollouts  B")
             .on_press(|s: &mut App, tx: &mut Tx| {
                 s.traj.rail_hidden = false;
+                s.traj.details = false;
+                reveal_rollout(s, tx);
                 tx.instant();
             });
     }
@@ -1107,78 +1173,85 @@ fn status_word(p: Paint, t: &Trial) -> (&'static str, Color, bool) {
 fn head(s: &App, p: Paint, run: &Run, trial: &Trial) -> El {
     let rec = &trial.rec;
     let siblings: Vec<(usize, &Trial)> = run.trials_for(&rec.task_id).collect();
-    // Which rollout this is comes first and is never cut: the task, then the attempt.
-    let pill = p
-        .corner(row().key("attempt-pill"), p.m.radii.sm)
-        .h(20.0)
-        .px(7.0)
+    let mut header = row()
+        .key("traj-head")
+        .w_full()
+        .h(ui::BAR_H)
+        .px(ui::PAD)
         .center_y()
-        .border(p.hair.max(0.5), p.spec.border_strong)
+        .gap(12.0)
         .child(
-            text(format!(
-                "attempt {} of {}",
-                rec.attempt,
-                siblings.len().max(1)
-            ))
-            .font(ui::fig(p, 11.0))
-            .color(p.text())
-            .nowrap(),
-        );
-    // The rail's own heading names the run beside this one; without it the run leads.
-    let facts = if rollouts_shown(s) {
-        [&rec.model, &rec.harness, &rec.engine_kind, &run.name]
-    } else {
-        [&run.name, &rec.model, &rec.harness, &rec.engine_kind]
-    };
-    let facts: Vec<&str> = (facts.iter())
-        .map(|f| f.as_str())
-        .filter(|f| !f.is_empty())
-        .collect();
-    let context = row()
-        .key("traj-context")
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0)
-        .gap(10.0)
-        .center_y()
-        .child(pill)
-        .child(
-            text(facts.join(" \u{b7} "))
-                .font(ui::fig(p, 11.5))
-                .color(p.muted())
+            text(rec.task_id.clone())
+                .role("heading")
+                .level(1)
+                .font(ui::title(p, 16.0))
+                .color(p.text())
                 .truncate()
-                .grow(1.0)
                 .shrink()
-                .min_w(0.0),
+                .min_w(0.0)
+                .help(rec.task_id.clone()),
         );
-    let (word, ink, live) = status_word(p, trial);
-    let mut state = row().key("verdict").gap(7.0).center_y();
-    if live {
-        state = state.child(ui::live_dot(ink, 6.0));
-    }
-    state = state.child(text(word).font(ui::fig_strong(p, 12.5)).color(ink).nowrap());
-    let mut trailing = vec![state];
-    let figure = |v: String| text(v).font(ui::fig(p, 12.0)).color(p.text()).nowrap();
-    if let Some(r) = rec.reward.as_ref().filter(|_| !narrow(s)) {
-        trailing.push(
-            row()
-                .gap(5.0)
-                .items_baseline()
-                .child(ui::word(p, "reward", p.faint()))
-                .child(figure(ui::rate(r.reward))),
-        );
-    }
-    trailing.push(figure(ui::usd(rec.cost_usd)));
-    trailing.push(figure(ui::dur(trial.elapsed_ms(s.data.now_unix))).key("wall"));
     let railed = rollouts_shown(s);
-    // Without the rail the switcher says where this is among the rollouts, and takes the room.
-    if siblings.len() > 1 && (railed || s.win.get().0 >= ROLLOUTS_MIN_WIN) {
-        trailing.push(attempts(s, p, &siblings));
+    let room = trace_w(s) - if railed { 0.0 } else { 150.0 };
+    if siblings.len() > 1 && room >= 590.0 + siblings.len() as f32 * 32.0 {
+        header = header.child(attempts(s, p, &siblings));
+    } else {
+        header = header.child(ui::word(p, &format!("a{}", rec.attempt), p.muted()));
+    }
+    let (word, ink, live) = status_word(p, trial);
+    let ink = if live && s.offline() { p.muted() } else { ink };
+    let mut state = row()
+        .key("verdict")
+        .gap(7.0)
+        .center_y()
+        .child(text(word).font(ui::fig_strong(p, 13.0)).color(ink).nowrap());
+    if let Some(r) = &rec.reward {
+        state = state.child(
+            text(ui::rate(r.reward))
+                .font(ui::fig(p, 13.0))
+                .color(p.text())
+                .nowrap(),
+        );
+    }
+    let figure = |v: String| text(v).font(ui::fig(p, 12.5)).color(p.text()).nowrap();
+    let sep = || ui::word(p, "·", p.faint());
+    let tokens = rec.tokens_in + rec.tokens_out;
+    header = header
+        .child(el().grow(1.0))
+        .child(state)
+        .child(sep())
+        .child(figure(ui::usd(rec.cost_usd)))
+        .child(sep())
+        .child(figure(ui::dur(trial.elapsed_ms(s.data.now_unix))).key("wall"));
+    if tokens > 0 && room >= 640.0 {
+        header = header
+            .child(sep())
+            .child(figure(format!("{} tok", compact(tokens))));
     }
     if !railed {
-        trailing.push(switcher(s, p));
+        header = header.child(switcher(s, p));
     }
-    ui::header_with(p, "traj-head", &rec.task_id, context, trailing)
+    header.child(
+        ui::tactile(
+            row()
+                .key("details-toggle")
+                .role("button")
+                .label("Details")
+                .help("Toggle details  I")
+                .h(30.0)
+                .px(6.0)
+                .center_y()
+                .gap(6.0),
+            p,
+        )
+        .on_press(toggle_details)
+        .child(
+            text("Details")
+                .font(ui::sans(p, 13.0, 550.0))
+                .color(if s.traj.details { p.accent() } else { p.text() })
+                .nowrap(),
+        ),
+    )
 }
 
 /// Sibling attempts at the same task, each in its own verdict, the open one underlined.
@@ -1260,34 +1333,6 @@ fn toolbar(s: &App, p: Paint, trial: &Trial) -> El {
         .center_y()
         .child(tabs)
         .child(el().grow(1.0));
-    if trial.live() {
-        let v = verdict(p);
-        let on = s.traj.follow;
-        let (word, ink) = if on {
-            ("following", v.live)
-        } else {
-            ("paused", p.muted())
-        };
-        bar = bar.child(
-            ui::tactile(row(), p)
-                .key("follow")
-                .role("button")
-                .label("Follow the newest step")
-                .h(24.0)
-                .gap(7.0)
-                .center_y()
-                .on_press(|s: &mut App, tx: &mut Tx| {
-                    let on = !s.traj.follow;
-                    follow(s, on, tx);
-                })
-                .child(if on {
-                    ui::live_dot(ink, 6.0)
-                } else {
-                    ui::dot(p.faint(), 6.0)
-                })
-                .child(ui::word(p, word, ink)),
-        );
-    }
     if !s.traj.query().is_empty() {
         let m = &s.traj.matches;
         let copy = match m.iter().position(|&i| i == selected(s)) {
@@ -1421,7 +1466,7 @@ fn step_row(s: &App, p: Paint, i: usize) -> El {
         .key(row_key(i))
         .w_full()
         .px(ui::PAD)
-        .py(if on { 12.0 } else { 9.0 })
+        .py(17.0)
         .items_start();
     // Rows are append-only within a trial, so the index is the step's identity.
     let mut line = if on {
@@ -1432,14 +1477,13 @@ fn step_row(s: &App, p: Paint, i: usize) -> El {
     line = line
         .press(p.k.c.pressed)
         .on_press(move |s: &mut App, tx: &mut Tx| press_step(s, i, tx));
-    line = line.border_sides([0.0, 0.0, p.hair.max(0.5), 0.0], p.spec.border.alpha(0.6));
 
     let hit = s.traj.matches.binary_search(&i).is_ok();
     // The selected step has its bar, and the counter says which match it is.
     if hit && !on {
         line = line.child(
             el().key("match")
-                .absolute(9.0, 11.0)
+                .absolute(9.0, 20.0)
                 .size(3.0, 13.0)
                 .fill(p.accent())
                 .inert()
@@ -1553,73 +1597,75 @@ fn doing(step: &AtifStep) -> String {
     }
 }
 
-/// One line under a live attempt's pages: what it is doing right now, how long it has been at
-/// it and what it has spent.
+/// Keep live activity visible while reading earlier steps or another tab.
 fn activity(s: &App, p: Paint, trial: &Trial) -> El {
     let v = verdict(p);
     let rec = &trial.rec;
     let stale = s.offline();
-    let (word, detail) = match rec.status {
-        TrialStatus::Preparing => (
-            "preparing",
-            match rec.engine_kind.as_str() {
-                "" => "starting the sandbox".to_owned(),
-                engine => format!("starting the {engine} sandbox"),
-            },
-        ),
-        TrialStatus::Grading => ("grading", "running the verifier".to_owned()),
-        _ => (
-            "running",
-            match trial.steps.last() {
-                Some(step) => format!("step {} \u{b7} {}", trial.steps.len(), doing(step)),
-                None => "sandbox is up, waiting for the first step".to_owned(),
-            },
-        ),
+    let detail = match rec.status {
+        TrialStatus::Preparing => match rec.engine_kind.as_str() {
+            "" => "starting the sandbox".to_owned(),
+            engine => format!("starting the {engine} sandbox"),
+        },
+        TrialStatus::Grading => "running the verifier".to_owned(),
+        _ => match trial.steps.last() {
+            Some(step) => format!("step {} \u{b7} {}", trial.steps.len(), doing(step)),
+            None => "sandbox is up, waiting for the first step".to_owned(),
+        },
     };
-    let ink = if stale { p.muted() } else { v.live };
-    let tokens = rec.tokens_in + rec.tokens_out;
-    let mut figures = vec![ui::dur(trial.elapsed_ms(s.data.now_unix))];
-    if tokens > 0 {
-        figures.push(format!("{} tok", compact(tokens)));
-    }
-    if rec.cost_usd > 0.0 {
-        figures.push(ui::usd(rec.cost_usd));
-    }
+    let detail = if stale {
+        format!("offline · {detail}")
+    } else {
+        detail
+    };
     let mut bar = row()
         .key("activity")
         .role("status")
-        .label(format!("{word}, {detail}"))
+        .label(detail.clone())
         .w_full()
         .h(ACTIVITY_H)
         .px(ui::PAD)
         .gap(10.0)
         .center_y()
         .fill(p.spec.bg_panel)
-        .child(ui::run_dot(p, stale, 6.0))
-        .child(
-            text(if stale { "was running" } else { word })
-                .font(ui::fig_strong(p, 12.0))
-                .color(ink)
-                .nowrap(),
-        )
         .child(
             text(detail)
                 .key("activity-now")
                 .font(ui::fig(p, 12.0))
-                .color(p.text())
+                .color(p.muted())
                 .truncate()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
-        )
-        .child(
-            text(figures.join(" \u{b7} "))
-                .key("activity-figures")
-                .font(ui::fig(p, 11.5))
-                .color(p.muted())
-                .nowrap(),
         );
-    if !s.traj.follow {
+    {
+        let on = s.traj.follow;
+        let (word, ink) = if on {
+            ("following", if stale { p.muted() } else { v.live })
+        } else {
+            ("paused", p.muted())
+        };
+        bar = bar.child(
+            ui::tactile(row(), p)
+                .key("follow")
+                .role("button")
+                .label("Follow the newest step")
+                .h(24.0)
+                .gap(7.0)
+                .center_y()
+                .on_press(|s: &mut App, tx: &mut Tx| {
+                    let on = !s.traj.follow;
+                    follow(s, on, tx);
+                })
+                .child(if on {
+                    ui::run_dot(p, stale, 6.0)
+                } else {
+                    ui::dot(p.faint(), 6.0)
+                })
+                .child(ui::word(p, word, ink)),
+        );
+    }
+    if !s.traj.follow && !stale {
         bar = bar.child(
             ui::tactile(p.corner(row().key("jump-live"), p.m.radii.sm), p)
                 .role("button")
@@ -1629,15 +1675,13 @@ fn activity(s: &App, p: Paint, trial: &Trial) -> El {
                 .pr(5.0)
                 .gap(7.0)
                 .center_y()
-                .border(1.0, v.live)
                 .on_press(|s: &mut App, tx: &mut Tx| follow(s, true, tx))
                 .child(
                     text("Jump to live")
                         .font(ui::sans(p, 12.0, 550.0))
                         .color(v.live)
                         .nowrap(),
-                )
-                .child(ui::keys(p, "jump-cap", &["F"])),
+                ),
         );
     }
     bar
@@ -1716,12 +1760,12 @@ fn prose(p: Paint, src: &str, ink: Color, max_lines: Option<usize>) -> El {
             let at = shown.len();
             shown.push_str(piece);
             if i % 2 == 1 && !piece.is_empty() {
-                spans.push(Span::new(at, shown.len()).mono().size(12.0));
+                spans.push(Span::new(at, shown.len()).mono().size(13.0));
             }
         }
     }
-    let mut font = ui::sans(p, 13.0, 400.0);
-    font.line_height = 19.0;
+    let mut font = ui::sans(p, 14.5, 400.0);
+    font.line_height = 22.0;
     let t = rich(shown, spans)
         .font(font)
         .color(ink)
@@ -1781,6 +1825,9 @@ fn args_of(call: &ToolCall) -> Args {
 
 /// `src` from just above its first match, when that match would fall below a cut at `max` lines.
 fn excerpt(src: &str, terms: &Terms, max: usize) -> Option<String> {
+    if terms.is_empty() {
+        return None;
+    }
     let at = src.lines().position(|l| terms.any_in(l))?;
     if at < max {
         return None;
@@ -1798,52 +1845,63 @@ fn full(p: Paint, key: &str, src: &str, ink: Color) -> El {
         shown = src.lines().take(MAX_LINES).collect::<Vec<_>>().join("\n");
         shown.push_str(&format!("\n{}", ui::more_lines(total - MAX_LINES)));
     }
-    ui::well(
-        p,
-        col().key(key.to_owned()).w_full().px(12.0).py(9.0).child(
-            text(shown)
-                .font(ui::fig(p, 12.0))
-                .color(ink)
-                .wrap()
-                .w_full()
-                .selectable(true),
-        ),
+    output_edge(p, key).child(
+        text(shown)
+            .font(ui::fig(p, 13.0))
+            .color(ink)
+            .wrap()
+            .w_full()
+            .selectable(true),
     )
 }
 
+fn output_edge(p: Paint, key: &str) -> El {
+    col()
+        .key(key.to_owned())
+        .w_full()
+        .pl(13.0)
+        .border_sides([0.0, 0.0, 0.0, 2.0], p.spec.border_strong)
+}
+
 fn output(p: Paint, key: &str, src: &str, on: bool, expanded: bool, terms: &Terms) -> El {
-    // One line needs no well.
-    if src.trim_end().lines().count() == 1 {
-        let line = text(src.trim().to_owned())
-            .key(key.to_owned())
-            .font(ui::fig(p, 12.0))
-            .color(second_ink(p, on))
-            .selectable(true);
-        return if on {
-            line.wrap().w_full()
-        } else {
-            line.truncate()
-        };
-    }
-    if expanded {
-        return full(p, key, src, p.muted());
+    let ink = rune_ui::color::mix_srgb(second_ink(p, on), p.text(), 0.18);
+    if expanded || (on && !src.trim_end().contains('\n')) {
+        return full(p, key, src, ink);
     }
     let max = if on { OPEN_LINES } else { REST_LINES };
-    match excerpt(src, terms, max) {
-        Some(cut) => ui::code(p, key, &cut, Some(max + 1), p.muted()),
-        None => ui::code(p, key, src, Some(max), p.muted()),
+    let cut = excerpt(src, terms, max);
+    let mut lines = cut.as_deref().unwrap_or(src).lines();
+    let mut block = output_edge(p, key);
+    for line in lines.by_ref().take(max + usize::from(cut.is_some())) {
+        block = block.child(
+            text(if line.is_empty() { " " } else { line }.to_owned())
+                .font(ui::fig(p, 12.5))
+                .color(ink)
+                .truncate()
+                .selectable(true),
+        );
     }
+    let remaining = lines.count();
+    if remaining > 0 {
+        block = block.child(ui::word(p, &ui::more_lines(remaining), ink));
+    }
+    block
 }
 
 fn step_body(p: Paint, step: &AtifStep, on: bool, expanded: bool, terms: &Terms) -> El {
-    let mut c = col().gap(if on { 9.0 } else { 6.0 });
+    let mut c = col().gap(9.0);
     let kind = step.kind();
     if let Some(r) = step
         .reasoning_content
         .as_deref()
         .filter(|r| !r.trim().is_empty())
     {
-        c = c.child(prose(p, r, second_ink(p, on), (!on).then_some(2)));
+        c = c.child(prose(
+            p,
+            r,
+            rune_ui::color::mix_srgb(p.text(), p.muted(), 0.24),
+            (!on).then_some(3),
+        ));
     }
     let message = message_text(step);
     if !message.trim().is_empty() {
@@ -1880,7 +1938,7 @@ fn step_body(p: Paint, step: &AtifStep, on: bool, expanded: bool, terms: &Terms)
 
 fn call_block(p: Paint, n: usize, call: &ToolCall, on: bool) -> El {
     let v = verdict(p);
-    let args = args_of(call);
+    let mut args = args_of(call);
     let mut head = row()
         .key(format!("call-{n}"))
         .w_full()
@@ -1888,12 +1946,15 @@ fn call_block(p: Paint, n: usize, call: &ToolCall, on: bool) -> El {
         .items_baseline()
         .child(
             text(call.function_name.clone())
-                .font(ui::fig_strong(p, 12.0))
+                .font(ui::fig_strong(p, 13.0))
                 .color(p.text())
                 .nowrap(),
         );
     // At rest a call is one line: the command itself, or what it was pointed at.
-    let mut line = args.rest.clone();
+    let mut line = args.rest;
+    if on && line.is_empty() && args.block.as_ref().is_some_and(|b| !b.contains('\n')) {
+        line = args.block.take().unwrap_or_default();
+    }
     if !on && let Some(b) = &args.block {
         let mut lines = b.lines();
         line = lines.next().unwrap_or_default().to_owned();
@@ -1903,15 +1964,13 @@ fn call_block(p: Paint, n: usize, call: &ToolCall, on: bool) -> El {
         }
     }
     if !line.is_empty() {
-        head = head.child(
-            text(line)
-                .font(ui::fig(p, 12.0))
-                .color(if on { second_ink(p, on) } else { p.text() })
-                .truncate()
-                .shrink()
-                .min_w(0.0)
-                .selectable(true),
-        );
+        let line = text(line)
+            .font(ui::fig(p, 13.0))
+            .color(p.text())
+            .shrink()
+            .min_w(0.0)
+            .selectable(true);
+        head = head.child(if on { line.wrap() } else { line.truncate() });
     }
     if let Some(patch) = &args.patch {
         let (a, r) = ui::diff_stat(patch);
@@ -1971,7 +2030,7 @@ fn gate_tally(p: Paint, gates: &[(&str, &GateResult)]) -> Option<El> {
     })
 }
 
-fn rail(p: Paint, trial: &Trial, now: i64) -> El {
+fn rail(p: Paint, run: &Run, trial: &Trial, now: i64) -> El {
     let rec = &trial.rec;
     let v = verdict(p);
     let gates = trial.gates();
@@ -2057,6 +2116,21 @@ fn rail(p: Paint, trial: &Trial, now: i64) -> El {
                 .px(16.0)
                 .py(12.0)
                 .gap(18.0)
+                .child(
+                    text(
+                        [&run.name, &rec.model, &rec.harness, &rec.engine_kind]
+                            .into_iter()
+                            .map(String::as_str)
+                            .filter(|s| !s.is_empty())
+                            .collect::<Vec<_>>()
+                            .join(" · "),
+                    )
+                    .font(ui::fig(p, 12.0))
+                    .wrap()
+                    .w_full()
+                    .color(p.muted())
+                    .selectable(true),
+                )
                 .child(ui::section(
                     p,
                     "rail-gates",
@@ -2756,6 +2830,47 @@ mod tests {
         assert!(rt.state.traj.rail_hidden, "opening a rollout keeps it away");
         assert!(press(&mut rt, Press::Char('b')));
         assert!(drawn(&rt, "rollouts").is_some() && drawn(&rt, "rollout-switcher").is_none());
+    }
+
+    #[test]
+    fn long_attempt_series_repeats_the_task_and_reveals_the_whole_active_row() {
+        let mut app = App::demo();
+        let run = app.traj.trial.unwrap().0;
+        let trials = &mut app.data.runs[run].trials;
+        for (i, trial) in trials.iter_mut().enumerate() {
+            trial.rec.task_id = "long-series".into();
+            trial.rec.attempt = (i + 1) as _;
+        }
+        let last = trials.len() - 1;
+        app.traj.open(run, last, false);
+        let mut rt = open(app);
+        rt.frame(0.0);
+        rt.frame(0.5);
+        let group = group_key(last / 3);
+        assert!(says(&rt, &group, "long-series"));
+        let row = drawn(&rt, &group).unwrap();
+        assert!(row.visible[3] >= ROLLOUT_ROW - 1.0);
+        assert!(drawn(&rt, &format!("rollout-{last}")).is_some());
+    }
+
+    #[test]
+    fn details_tracks_rollouts_and_restores_the_previous_rail_preference() {
+        let mut rt = demo();
+        let (run, trial) = rt.state.traj.trial.unwrap();
+        for hidden in [false, true] {
+            if hidden {
+                assert!(press(&mut rt, Press::Char('b')));
+            }
+            assert!(press(&mut rt, Press::Char('i')));
+            assert!(press(&mut rt, Press::Char(']')));
+            assert_eq!(rt.state.traj.trial, Some((run, trial + 1)));
+            assert!(drawn(&rt, "rail-tokens").is_some());
+            assert!(drawn(&rt, "rollouts").is_none());
+            assert!(press(&mut rt, Press::Esc));
+            assert!(drawn(&rt, "rail-tokens").is_none());
+            assert_eq!(drawn(&rt, "rollouts").is_none(), hidden);
+            assert!(press(&mut rt, Press::Char('[')));
+        }
     }
 
     #[test]

@@ -44,11 +44,11 @@ enum Screen {
 }
 use Screen::{Charts, Diff, Matrix, Tasks};
 const VIEWS: [(Screen, &str); 5] = [
-    (Matrix, "runs"),
-    (Screen::Trace, "trajectory"),
-    (Charts, "charts"),
-    (Diff, "diff"),
-    (Tasks, "tasks"),
+    (Matrix, "Matrix"),
+    (Screen::Trace, "Trace"),
+    (Charts, "Pareto"),
+    (Diff, "Diff"),
+    (Tasks, "Tasks"),
 ];
 
 #[derive(Default)]
@@ -56,6 +56,7 @@ pub(crate) struct State {
     pub data: Data,
     pub trace: Trace,
     pub live_steps: HashMap<String, u64>,
+    pub last_step: Option<std::time::Instant>,
     pub detail_scroll: Cell<Option<usize>>,
     pub diff: RunDiff,
     pub run: usize,
@@ -65,6 +66,8 @@ pub(crate) struct State {
     pub attempt: usize,
     pub query: String,
     pub follow: bool,
+    pub picker: bool,
+    pub unchanged: bool,
     pub patch: bool,
     pub pulse: bool,
     pub kitty: bool,
@@ -125,6 +128,49 @@ impl State {
         let id = self.inspected.as_ref()?;
         self.trials().iter().find(|t| &t.trial_id == id)
     }
+    pub fn rollouts(&self) -> Vec<&TrialRecord> {
+        let mut trials: Vec<_> = self.trials().iter().collect();
+        trials.sort_unstable_by_key(|t| {
+            (
+                &t.task_id,
+                &t.model,
+                &t.harness,
+                &t.mod_name,
+                &t.mod_digest,
+                t.attempt,
+                &t.trial_id,
+            )
+        });
+        trials
+    }
+    fn shift_rollout(&mut self, delta: isize) {
+        let trials = self.rollouts();
+        if trials.is_empty() {
+            return;
+        }
+        let next = trials
+            .iter()
+            .position(|t| Some(&t.trial_id) == self.inspected.as_ref())
+            .map_or(0, |i| {
+                (i as isize + delta).rem_euclid(trials.len() as isize) as usize
+            });
+        let trial = trials[next];
+        if self.inspected.as_ref() == Some(&trial.trial_id) {
+            return;
+        }
+        self.inspected = Some(trial.trial_id.clone());
+        self.row = 0;
+        self.patch = false;
+        self.query.clear();
+        self.detail_scroll.set(None);
+        self.open_trace();
+    }
+    fn open_trace(&mut self) {
+        self.last_step = None;
+        self.follow = self.trial().is_some_and(|t| !t.status.is_terminal());
+        self.trace = Trace::default();
+        self.inspect();
+    }
     fn send(&self, cmd: Command) {
         if let Some(tx) = &self.tx {
             let _ = tx.send(cmd);
@@ -144,7 +190,7 @@ impl State {
     fn compare(&mut self) {
         if self.screen == Diff {
             self.diff = RunDiff::compute(self.records(self.base), self.trials(), 2000, 4740);
-            self.row = self.row.min(self.diff.tasks.len().saturating_sub(1));
+            self.row = self.row.min(diff::len(self).saturating_sub(1));
         }
     }
     fn baseline(&mut self) {
@@ -165,11 +211,14 @@ impl State {
             self.task_row = self.row;
         }
         self.back = None;
+        self.picker = false;
+        self.follow = false;
         let source = self.screen;
         let source_row = self.row;
         self.row = self.task_row;
         if next == Screen::Trace {
             self.inspected = match source {
+                Diff if source_row >= diff::len(self) => None,
                 Diff => self
                     .diff
                     .tasks
@@ -186,8 +235,7 @@ impl State {
             if matches!(source, Diff | Tasks) {
                 self.back = Some((source, source_row));
             }
-            self.trace = Trace::default();
-            self.inspect();
+            self.open_trace();
         } else if self.screen == Screen::Trace {
             self.inspected = None;
             self.trace = Trace::default();
@@ -195,7 +243,6 @@ impl State {
         self.screen = next;
         self.query.clear();
         self.detail_scroll.set(None);
-        self.follow = false;
         self.patch = false;
         if next != Matrix {
             self.row = 0;
@@ -210,7 +257,9 @@ impl State {
             return;
         }
         let shift = |i: usize| (i as isize + delta).rem_euclid(n as isize) as usize;
-        self.row = 0;
+        if self.screen != Tasks {
+            self.row = 0;
+        }
         if baseline {
             self.base = shift(self.base);
             if self.base == self.run {
@@ -223,10 +272,6 @@ impl State {
             self.col = 0;
             self.attempt = 0;
             self.baseline();
-            if self.screen == Screen::Trace {
-                self.screen = Matrix;
-                self.select_screen(Screen::Trace);
-            }
         }
     }
     fn navigate(&mut self, vertical: bool, d: isize) {
@@ -242,6 +287,10 @@ impl State {
                 self.attempt = 0;
             }
             Screen::Trace => {
+                if self.picker {
+                    self.shift_rollout(d);
+                    return;
+                }
                 self.follow = false;
                 if vertical || self.patch {
                     self.row = step(self.row, trajectory::len(self));
@@ -256,7 +305,7 @@ impl State {
             _ => {
                 let (w, h) = self.viewport;
                 let max = match self.screen {
-                    Diff => self.diff.tasks.len().saturating_sub(1),
+                    Diff => diff::len(self).saturating_sub(1),
                     Tasks => self.data.tasks.len().saturating_sub(1),
                     _ => analytics::max_row(self, w, h),
                 };
@@ -292,6 +341,8 @@ impl State {
         } else if esc {
             if self.help {
                 self.help = false;
+            } else if self.picker {
+                self.picker = false;
             } else if !self.query.is_empty() {
                 self.query.clear();
                 self.row = 0;
@@ -318,7 +369,12 @@ impl State {
             } else if key.matches("tab") || key.matches("shift+tab") {
                 let offset = if key.matches("tab") { 1 } else { 4 };
                 self.select_screen(VIEWS[(self.screen as usize + offset) % 5].0);
-            } else if key.matches("enter") && matches!(self.screen, Matrix | Diff | Tasks) {
+            } else if key.matches("enter") && self.picker {
+                self.picker = false;
+            } else if key.matches("enter")
+                && matches!(self.screen, Matrix | Diff | Tasks)
+                && (self.screen != Diff || diff::len(self) > 0)
+            {
                 self.select_screen(Screen::Trace);
             } else if key.matches("t") {
                 self.light = !self.light;
@@ -327,21 +383,39 @@ impl State {
                 self.inspect();
             } else if key.matches("/") {
                 self.select_screen(Screen::Trace);
+                self.picker = false;
                 self.searching = true;
                 self.follow = false;
                 self.query.clear();
                 self.row = 0;
             } else if key.matches("d") && self.screen == Screen::Trace {
+                self.picker = false;
                 self.patch = !self.patch;
                 self.row = 0;
                 self.follow = false;
                 self.query.clear();
             } else if key.matches("d") {
                 self.select_screen(Diff);
-            } else if key.matches("shift+g") && self.screen == Screen::Trace {
-                self.follow = !self.follow;
+            } else if (key.matches("shift+g") || key.matches("f")) && self.screen == Screen::Trace {
+                self.picker = false;
+                if key.matches("f") {
+                    self.patch = false;
+                    self.query.clear();
+                }
+                self.follow = true;
+                self.detail_scroll.set(None);
+            } else if key.matches("b") && self.screen == Screen::Trace {
+                self.picker = !self.picker;
+            } else if key.matches("u") && self.screen == Diff {
+                self.unchanged = !self.unchanged;
+                self.row = self.row.min(diff::len(self).saturating_sub(1));
             } else if key.matches("[") || key.matches("]") {
-                self.shift_run(if key.matches("[") { -1 } else { 1 }, false);
+                let delta = if key.matches("[") { -1 } else { 1 };
+                if self.screen == Screen::Trace {
+                    self.shift_rollout(delta);
+                } else {
+                    self.shift_run(delta, false);
+                }
             } else if key.matches("a") && self.screen == Matrix {
                 self.attempt = (self.attempt + 1) % matrix::shape(self).2.max(1);
             } else if key.matches("j") || key.matches("down") {
@@ -375,9 +449,14 @@ impl State {
                 }
             },
             Update::Data(mut data) => {
-                data.tasks.sort_unstable();
+                data.group_tasks();
                 if self.screen == Tasks {
-                    self.row = self.row.min(data.tasks.len().saturating_sub(1));
+                    self.row = self
+                        .data
+                        .tasks
+                        .get(self.row)
+                        .and_then(|task| data.tasks.iter().position(|id| id == task))
+                        .unwrap_or_else(|| self.row.min(data.tasks.len().saturating_sub(1)));
                 }
                 self.generation = self.generation.wrapping_add(1);
                 let index = |i: usize| {
@@ -399,7 +478,7 @@ impl State {
                 } else {
                     self.baseline();
                 }
-                if self.screen == Screen::Trace && self.trial().is_none() {
+                if self.screen == Screen::Trace && self.trial().is_none() && self.back.is_none() {
                     self.screen = Matrix;
                     self.row = self.task_row;
                     self.select_screen(Screen::Trace);
@@ -448,6 +527,7 @@ impl State {
                                 .get(self.run)
                                 .is_some_and(|run| run.run_id == run_id);
                     }
+                    self.last_step = Some(std::time::Instant::now());
                     let steps = &mut self.trace.steps;
                     match steps.binary_search_by_key(&step.step_id, |s| s.step_id) {
                         Ok(i) => steps[i] = *step,
@@ -494,8 +574,17 @@ impl State {
                     if inspect {
                         self.inspect();
                     } else if selected && self.screen == Screen::Trace && self.inspected.is_none() {
-                        self.inspected = matrix::selected(self).map(|t| t.trial_id.clone());
-                        self.inspect();
+                        self.inspected = match self.back {
+                            Some((Tasks, row)) => self
+                                .data
+                                .tasks
+                                .get(row)
+                                .and_then(|id| diff::example(self.trials(), id, false)),
+                            Some(_) => None,
+                            None => matrix::selected(self),
+                        }
+                        .map(|t| t.trial_id.clone());
+                        self.open_trace();
                     }
                     if selected {
                         self.generation = self.generation.wrapping_add(1);
@@ -535,20 +624,26 @@ fn content(lines: impl IntoIterator<Item = Line>) -> Content {
     Content(spans)
 }
 
-const HELP: [&str; 13] = [
-    " KEYBOARD   /   Esc to return",
-    " 1–5       runs · trajectory · charts · diff · tasks & engines",
-    " n         new run (starts with the selected task on view 5)",
-    " Tab       next view     Shift+Tab   previous view",
-    " j/k       tasks, steps or rows     h/l   models or runs",
-    " [ / ]     previous / next run      a     next attempt",
-    " Enter     inspect selected trial   Esc   back",
-    " /         find in trace or patch   G     follow newest step",
-    " d         compare runs (in trajectory: toggle patch)",
-    " h/l       change baseline A in diff    [ / ]   change B",
-    " b         toggle Braille / image charts",
-    " t         toggle daylight              r       refresh",
-    " ?         shortcuts                    q       quit",
+const HELP: &[(&str, &str)] = &[
+    ("Keys", ""),
+    (
+        "1–5",
+        "switch views           Tab / Shift+Tab   next / previous",
+    ),
+    ("j/k", "move down / up         Enter   inspect trial"),
+    ("[ ]", "change run             Esc     back"),
+    ("n", "new run                d       compare runs"),
+    ("/", "search trace from any view, or search the open patch"),
+    ("t", "change theme           r       refresh"),
+    ("", ""),
+    ("Matrix", "h/l   model            a   next attempt"),
+    ("Trace", "[ ]   rollout          b   rollout picker"),
+    ("", "h/l   scroll output    d   toggle patch"),
+    ("", "G/f   follow live steps"),
+    ("Pareto", "b     toggle chart graphics"),
+    ("Diff", "h/l   baseline A       [ ] candidate B"),
+    ("", "u     toggle unchanged tasks"),
+    ("Tasks", "n     run selected task"),
 ];
 
 impl Ui {
@@ -556,73 +651,82 @@ impl Ui {
         let s = &mut self.state;
         let p = s.palette();
         let (cols, rows) = app.size();
-        let w = usize::from(cols);
+        let inset = 2usize;
+        let w = usize::from(cols).saturating_sub(2 * inset);
         let mut h = usize::from(rows).saturating_sub(3);
-        let mode = if s.demo {
-            "DEMO"
+        let (mode, color) = if s.demo {
+            ("demo", p.muted)
         } else if s.offline {
-            "DISK"
+            ("disk", p.muted)
         } else if s.connected {
-            "LIVE"
+            ("live", p.pass)
         } else {
-            "RECONNECTING"
+            ("reconnecting", p.warn)
         };
-        let mut nav = vec![(
-            format!(" tb  {mode}  "),
-            if mode == "RECONNECTING" {
-                p.warn
-            } else {
-                p.ink
-            },
-        )];
+        let mut nav = Line::new();
+        let mut used = 0;
         for (i, (view, label)) in VIEWS.iter().enumerate() {
-            let n = i + 1;
-            if s.screen == *view {
-                nav.push((format!("[{n} {label}]"), p.accent));
-            } else if w >= 70 {
-                nav.push((format!(" {n} {label} "), p.muted));
+            let active = s.screen == *view;
+            if !active && w < 60 {
+                continue;
             }
+            let gap = if nav.is_empty() { "" } else { "  " };
+            let tab = format!("{gap}{} {label}", i + 1);
+            used += tab.len();
+            nav.push((tab, if active { p.accent } else { p.muted }));
         }
-        app.root().bg(p.bg);
+        let gap = w.saturating_sub(used + mode.len() + 2);
+        if gap > 0 {
+            nav.push((format!("{}●", " ".repeat(gap)), color));
+            nav.push((format!(" {mode}"), p.muted));
+        }
+        app.root().bg(p.bg).padding_x(inset);
         self.tabs.bg(p.panel).set_text(content([nav]));
-        let context = match s.screen {
-            Matrix => "j/k task   h/l model   [ ] run   a attempt   Enter inspect",
-            Screen::Trace => "j/k step   h/l output   / search   G follow   d patch   Esc back",
-            Charts => "j/k scroll ↓ reliability · suites · latency   [ ] run   b graphics",
-            Diff => "h/l baseline A   [ ] candidate B   j/k task   Enter inspect B",
-            Tasks => "j/k task   [ ] run   Enter inspect trial",
-        };
-        let (status, c) = if s.new_run.is_some() {
+        let (status, c) = if s.help || s.new_run.is_some() {
+            (String::new(), p.muted)
+        } else if s.searching || !s.query.is_empty() {
             (
-                " NEW RUN   ↑↓ field   ←→ change   Enter launch   Esc cancel".into(),
+                format!("/{}{}", s.query, if s.searching { "▏" } else { "" }),
                 p.accent,
             )
         } else if let Some(id) = &s.pending_id {
             (
-                format!(" Submitted {id} · waiting for run snapshot"),
-                p.accent,
-            )
-        } else if s.help {
-            (" shortcuts".into(), p.accent)
-        } else if s.searching || !s.query.is_empty() {
-            (
-                format!(" /{}{}", s.query, if s.searching { "▏" } else { "" }),
+                format!("Submitted {id} · waiting for run snapshot"),
                 p.accent,
             )
         } else if let Some(e) = &s.data.error {
-            (format!(" r retry   {e}"), p.warn)
+            (format!("r retry   {e}"), p.warn)
+        } else if s.screen == Charts
+            && let Some(run) = s.data.runs.get(s.run)
+        {
+            let name = if run.name.is_empty() {
+                &run.run_id
+            } else {
+                &run.name
+            };
+            (charts::clip_text(name, w), p.muted)
         } else {
-            (format!(" {context}"), p.muted)
+            (String::new(), p.muted)
         };
         self.status.set_text(content([vec![(status, c)]]));
-        let shortcuts = match w {
-            106.. => {
-                " 1–5 views   n new run   hjkl move   Enter/Esc   / search   d diff   t theme   r refresh   ? help   q quit"
+        let shortcuts = if let Some(dialog) = &s.new_run {
+            if dialog.sending {
+                "launching…"
+            } else if s.demo || s.offline || s.data.tasks.is_empty() {
+                "↑↓ field   ←→ change   Esc cancel"
+            } else {
+                "↑↓ field   ←→ change   Enter launch   Esc cancel"
             }
-            73.. => " 1–5 views  n new run  hjkl  Enter/Esc  / find  d diff  ? help  q quit",
-            _ => " n new run  1–5 views  ? help  q quit",
+        } else if s.help {
+            "Esc back   q quit"
+        } else if s.searching {
+            "Enter apply   Esc cancel"
+        } else if s.picker {
+            "j/k rollout   Enter select   Esc close"
+        } else {
+            "n run   / search   ? keys   q quit"
         };
-        self.footer.bg(p.panel).fg(p.ink).set_text(shortcuts);
+        self.footer.fg(p.muted).set_text(shortcuts);
         s.kitty = s.graphics
             && s.screen == Charts
             && !s.help
@@ -653,14 +757,15 @@ impl Ui {
             dialog.render(s, w, h)
         } else if s.help {
             HELP.iter()
-                .enumerate()
-                .map(|(i, t)| vec![(t.to_string(), if i == 0 { p.accent } else { p.ink })])
+                .map(|(key, hint)| {
+                    vec![(format!("{key:<10}"), p.accent), (hint.to_string(), p.ink)]
+                })
                 .collect()
         } else if s.loading {
-            vec![vec![(" reading runs…".into(), p.muted)]]
+            vec![vec![("reading runs…".into(), p.muted)]]
         } else if s.data.runs.is_empty() && s.screen != Tasks {
             vec![vec![(
-                " No runs yet. Try tb run @systems --oracle or tb tui --demo.".into(),
+                "No runs yet. Try tb run @systems --oracle or tb tui --demo.".into(),
                 p.ink,
             )]]
         } else {
@@ -816,7 +921,7 @@ pub(super) fn run(opts: TuiOptions) -> anyhow::Result<()> {
 impl State {
     fn load_demo(&mut self) {
         self.data = client::demo();
-        self.data.tasks.sort_unstable();
+        self.data.group_tasks();
         // Start on the most recent complete sweep, next to its baseline.
         self.run = self
             .data
@@ -824,6 +929,13 @@ impl State {
             .iter()
             .position(|r| r.status == tb_core::RunStatus::Completed)
             .unwrap_or_default();
+    }
+}
+
+impl Data {
+    fn group_tasks(&mut self) {
+        self.tasks
+            .sort_unstable_by(|a, b| (self.suites.get(a), a).cmp(&(self.suites.get(b), b)));
     }
 }
 

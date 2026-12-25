@@ -62,14 +62,25 @@ fn page(
     } else {
         let runners = charts::contestants(&cells);
         if !kitty {
-            out.push(title("pareto", "pass rate vs $/task", ink));
-            let rows = (height / 2).clamp(8, 18);
-            out.extend(charts::pareto_braille(trials, ink, width, rows));
+            if runners.iter().any(|c| c.cost.is_some()) {
+                let mut heading = title("pass rate", ink);
+                if width >= 64 {
+                    heading.push((
+                        "     ● frontier   ○ undominated   • dominated".into(),
+                        ink.muted,
+                    ));
+                }
+                out.push(heading);
+                // Leave the ranking intact and start reliability below the fold.
+                let rows = height.saturating_sub(cells.len() + 4).clamp(8, 26);
+                out.extend(charts::pareto_braille(trials, ink, width, rows));
+            } else {
+                out.push(vec![("no cost data".into(), ink.muted)]);
+            }
         }
-        out.push(charts::pareto_caption(trials, ink));
         section(&mut out, leaderboard(&cells, trials, ink, width));
         section(&mut out, reliability(&runners, ink, width));
-        if width >= 120 {
+        if width >= 112 {
             let half = (width - 4) / 2;
             let left = suites(&runners, known, ink, half);
             let right = latency(&runners, ink, half);
@@ -90,23 +101,17 @@ fn page(
 
 fn leaderboard(cells: &[Cell], trials: &[TrialRecord], ink: Ink, width: usize) -> Vec<Line> {
     let scored: u64 = cells.iter().map(|c| c.total.n).sum();
-    let mut out = vec![title(
-        "leaderboard",
-        &format!(
-            "{scored}/{} trials scored, 95% Wilson interval",
-            trials.len()
-        ),
-        ink,
-    )];
-    let strip = if width >= 96 { 24 } else { 0 };
-    let timing = width >= 64;
+    let mut out = Vec::new();
+    let strip = if width >= 86 {
+        width.saturating_sub(68).min(40)
+    } else {
+        0
+    };
+    let timing = width >= 60;
     // rank 4, passes 9, rate 6, interval 12, cost 9, latency 9
     let fixed = 40 + if timing { 9 } else { 0 } + if strip > 0 { strip + 2 } else { 0 };
-    let name = name_width(cells.iter(), width.saturating_sub(fixed));
-    let mut head = format!(
-        "    {:<name$}{:>9}{:>6}{:>12}",
-        "", "passed", "rate", "95% ci"
-    );
+    let name = name_width(cells.iter(), width.saturating_sub(fixed)).max(8);
+    let mut head = format!("{:>9}{:>6}{:>12}", "passed", "rate", "95% Wilson");
     if strip > 0 {
         head.push_str(&format!("  {:<strip$}", "0%"));
         let end = head.len() - 4;
@@ -116,7 +121,10 @@ fn leaderboard(cells: &[Cell], trials: &[TrialRecord], ink: Ink, width: usize) -
     if timing {
         head.push_str(&format!("{:>9}", "p50"));
     }
-    out.push(vec![(head, ink.muted)]);
+    out.push(vec![
+        (pad("leaderboard", name + 4), ink.ink),
+        (head, ink.muted),
+    ]);
     let mut rank = 0;
     for c in cells {
         let ci = wilson_ci_95(c.total.c, c.total.n);
@@ -150,6 +158,12 @@ fn leaderboard(cells: &[Cell], trials: &[TrialRecord], ink: Ink, width: usize) -
         }
         out.push(line);
     }
+    if scored < trials.len() as u64 {
+        out.push(vec![(
+            format!("{scored}/{} scored", trials.len()),
+            ink.muted,
+        )]);
+    }
     out
 }
 
@@ -157,26 +171,19 @@ fn leaderboard(cells: &[Cell], trials: &[TrialRecord], ink: Ink, width: usize) -
 fn reliability(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
     const ROWS: usize = 5;
     const GAP: usize = 3;
-    let mut out = vec![title(
-        "reliability",
-        "pass@k any of k passes, pass^k all k pass, mean over tasks",
-        ink,
-    )];
+    let mut out = vec![title("reliability", ink)];
     let curves: Vec<(&Cell, Vec<(f64, f64)>)> = cells
         .iter()
         .map(|c| (*c, c.curves()))
         .filter(|(_, c)| c.len() > 1)
         .collect();
     if curves.is_empty() {
-        out.push(vec![(
-            "needs at least 2 scored attempts per task (tb run -k 3)".into(),
-            ink.muted,
-        )]);
+        out.push(vec![("needs 2 scored attempts per task".into(), ink.muted)]);
         return out;
     }
-    let across = ((width + GAP) / (34 + GAP)).clamp(1, 3);
-    let tile = ((width + GAP) / across).saturating_sub(GAP).min(60);
     let shown = curves.len().min(MAX_TILES);
+    let across = ((width + GAP) / (34 + GAP)).clamp(1, if shown == 4 { 2 } else { 3 });
+    let tile = ((width + GAP) / across).saturating_sub(GAP).min(60);
     for group in curves[..shown].chunks(across) {
         let mut row: Vec<Line> = Vec::new();
         for (i, (cell, curve)) in group.iter().enumerate() {
@@ -187,14 +194,11 @@ fn reliability(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
                 beside(row, block, i * (tile + GAP))
             };
         }
-        out.extend(row);
+        section(&mut out, row);
     }
-    let hidden = cells.len() - shown;
+    let hidden = curves.len() - shown;
     if hidden > 0 {
-        out.push(vec![(
-            format!("{hidden} more not shown (fewer attempts or lower rank)"),
-            ink.muted,
-        )]);
+        out.push(vec![(format!("{hidden} more"), ink.muted)]);
     }
     out
 }
@@ -202,13 +206,13 @@ fn reliability(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
 fn fan(cell: &Cell, curve: &[(f64, f64)], ink: Ink, width: usize, rows: usize) -> Vec<Line> {
     let k = curve.len();
     let (first, last) = (curve[0].0, curve[k - 1]);
-    let any = format!(" @{k} {}", percent(last.0));
-    let all = format!(" ^{k} {}", percent(last.1));
+    let any = format!(" pass@{k} {}", percent(last.0));
+    let all = format!(" pass^{k} {}", percent(last.1));
     let tail = any.chars().count().max(all.chars().count());
     let mut canvas = Canvas::new(width.saturating_sub(5 + tail).max(6), rows);
     let x = |i: usize| i as f64 / (k - 1) as f64;
     for (i, w) in curve.windows(2).enumerate() {
-        canvas.stroke((x(i), 1.0 - w[0].1), (x(i + 1), 1.0 - w[1].1), ink.warn);
+        canvas.stroke((x(i), 1.0 - w[0].1), (x(i + 1), 1.0 - w[1].1), ink.muted);
         canvas.stroke((x(i), 1.0 - w[0].0), (x(i + 1), 1.0 - w[1].0), ink.accent);
     }
     let row = |v: f64| canvas.cell((0.0, 1.0 - v)).1;
@@ -233,7 +237,7 @@ fn fan(cell: &Cell, curve: &[(f64, f64)], ink: Ink, width: usize, rows: usize) -
         if r == top {
             line.push((any.clone(), ink.accent));
         } else if r == bottom {
-            line.push((all.clone(), ink.warn));
+            line.push((all.clone(), ink.muted));
         }
         line
     }));
@@ -262,12 +266,12 @@ fn suites(cells: &[&Cell], known: &Suites, ink: Ink, width: usize) -> Vec<Line> 
             slot.c += tally.c;
         }
     }
-    let (name, note) = if grouped {
-        ("suites", "pass rate by suite")
+    let name = if grouped {
+        "pass rate by suite"
     } else {
-        ("tasks", "pass rate by task")
+        "pass rate by task"
     };
-    let mut out = vec![title(name, note, ink)];
+    let mut out = vec![title(name, ink)];
     let solo = cells.len() == 1;
     let longest = if solo {
         groups.keys().map(|k| k.chars().count()).max().unwrap_or(0)
@@ -311,12 +315,15 @@ fn latency(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
     let mut wall: Vec<f64> = cells.iter().flat_map(|c| c.wall.iter().copied()).collect();
     wall.sort_by(f64::total_cmp);
     let q = |v: &[f64], q: f64| quantile(v, q).map_or("—".into(), duration);
-    let mut out = vec![title("latency", "wall time per trial, log scale", ink)];
+    let mut out = vec![title("latency", ink)];
     let Some(range) = log_range(&wall) else {
         out.push(vec![("no timings recorded".into(), ink.muted)]);
         return out;
     };
-    let plot = width.min(60);
+    out[0].push(("  log scale".into(), ink.muted));
+    let plot = width
+        .saturating_sub(1 + wall.len().to_string().len())
+        .min(60);
     let bins = ((wall.len() as f64).sqrt() * 2.0).ceil().clamp(6.0, 20.0) as usize;
     let each = (plot / bins).max(1);
     let counts = log_bins(&wall, range, bins);
@@ -332,7 +339,7 @@ fn latency(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
             })
             .collect();
         if row == ROWS - 1 {
-            text.push_str(&format!(" {peak} max"));
+            text.push_str(&format!(" {peak}"));
         }
         out.push(vec![(text, ink.accent)]);
     }
@@ -352,9 +359,15 @@ fn latency(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
         ink.ink,
     )]);
     if cells.len() > 1 {
-        let name = name_width(cells.iter().copied(), width.saturating_sub(46)).min(32);
+        let name = name_width(cells.iter().copied(), width.saturating_sub(35)).min(32);
+        let bins = width.saturating_sub(name + 17).clamp(6, 20);
+        let offset = name + 1 + bins;
+        out.push(vec![(
+            format!("{:offset$}{:>8}{:>8}", "", "p50", "p90"),
+            ink.muted,
+        )]);
         for c in cells.iter().filter(|c| !c.wall.is_empty()) {
-            let counts = log_bins(&c.wall, range, 20);
+            let counts = log_bins(&c.wall, range, bins);
             let peak = counts.iter().copied().max().unwrap_or(1).max(1);
             let spark = counts
                 .iter()
@@ -363,17 +376,14 @@ fn latency(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
             out.push(vec![
                 (format!("{} ", pad(&c.label, name)), ink.muted),
                 (spark, ink.accent),
-                (format!("  p50 {:>7}", q(&c.wall, 0.5)), ink.ink),
-                (format!("  p90 {:>7}", q(&c.wall, 0.9)), ink.muted),
+                (format!("{:>8}", q(&c.wall, 0.5)), ink.ink),
+                (format!("{:>8}", q(&c.wall, 0.9)), ink.muted),
             ]);
         }
     }
     let late: usize = cells.iter().map(|c| c.timed_out).sum();
     if late > 0 {
-        out.push(vec![(
-            format!("{late} timed out, so their true latency is longer"),
-            ink.warn,
-        )]);
+        out.push(vec![(format!("{late} timed out"), ink.warn)]);
     }
     out
 }
@@ -387,7 +397,7 @@ fn run_table(runs: &[RunSummary], ink: Ink, width: usize) -> Vec<Line> {
             .then(b.finished.cmp(&a.finished))
             .then_with(|| b.started_at.cmp(&a.started_at))
     });
-    let mut out = vec![title("runs", "by pass rate, task sets may differ", ink)];
+    let mut out = vec![title("runs by pass rate", ink)];
     let room = width.saturating_sub(34).min(36);
     let label = |r: &RunSummary| {
         if r.name.is_empty() {
@@ -428,8 +438,8 @@ fn run_table(runs: &[RunSummary], ink: Ink, width: usize) -> Vec<Line> {
 // ---------------------------------------------------------------------------
 // Line helpers
 
-fn title(name: &str, note: &str, ink: Ink) -> Line {
-    vec![(name.to_owned(), ink.ink), (format!("  {note}"), ink.muted)]
+fn title(name: &str, ink: Ink) -> Line {
+    vec![(name.to_owned(), ink.ink)]
 }
 
 fn section(out: &mut Vec<Line>, lines: Vec<Line>) {
@@ -460,14 +470,14 @@ fn block(eighths: usize) -> char {
     [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][eighths.min(8)]
 }
 
-/// Horizontal bar with eighth-cell precision, plus its dotted remainder.
+/// Horizontal bar with eighth-cell precision, padded to a shared width.
 fn bar(share: f64, width: usize) -> (String, String) {
     let eighths = (share.clamp(0.0, 1.0) * (width * 8) as f64).round() as usize;
     let mut full = "█".repeat(eighths / 8);
     if !eighths.is_multiple_of(8) {
         full.push(['▏', '▎', '▍', '▌', '▋', '▊', '▉'][eighths % 8 - 1]);
     }
-    (full, "·".repeat(width - eighths.div_ceil(8)))
+    (full, " ".repeat(width - eighths.div_ceil(8)))
 }
 
 /// Interval with its estimate on a 0–100% track.
@@ -576,10 +586,10 @@ mod tests {
             false,
         ));
         for part in [
-            "pareto",
+            "pass rate",
             "leaderboard",
             "reliability",
-            "suites",
+            "pass rate by suite",
             "latency",
             "nightly",
             "14/20",
@@ -599,7 +609,7 @@ mod tests {
             40,
             true,
         ));
-        assert!(!kitty.contains("pareto") && kitty.starts_with('●'));
+        assert!(kitty.starts_with("leaderboard"));
     }
 
     #[test]

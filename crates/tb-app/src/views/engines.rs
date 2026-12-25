@@ -16,7 +16,7 @@ use crate::ui;
 const CELL_MIN: f32 = 530.0;
 /// The ledger column every instrument shares, so its figures end on one rail.
 const LEDGER_W: f32 = 252.0;
-const LEDGER_H: f32 = 24.0;
+const LEDGER_H: f32 = 28.0;
 /// Sets a ledger's first line level with the engraved label beside it.
 const LEDGER_LIFT: f32 = -5.0;
 const TREND_H: f32 = 64.0;
@@ -243,14 +243,6 @@ pub fn view(s: &App, p: Paint) -> El {
         };
         status.push((what, inked(v.warn)));
     }
-    if status.is_empty() {
-        let quiet = match (e.polled, e.rows.is_empty()) {
-            (false, _) => "no readings yet",
-            (true, true) => "no engines",
-            (true, false) => "all engines ready",
-        };
-        status.push((quiet.to_owned(), p.muted()));
-    }
     let mut context = row().grow(1.0).min_w(0.0).gap(12.0).children(
         status
             .iter()
@@ -276,13 +268,20 @@ pub fn view(s: &App, p: Paint) -> El {
         .min_h_frac(1.0)
         // The header's rule stands in for the first band's.
         .mt(-p.hair.max(0.5))
-        .child(band("band-daemon", 0.0, paired, daemon(s, k), store(k), p))
         .child(band(
             "band-pool",
             1.0,
             paired,
-            pool(k),
             engine_table(s, k),
+            pool(k),
+            p,
+        ))
+        .child(band(
+            "band-daemon",
+            0.0,
+            s.pane_w() >= 860.0,
+            daemon(s, k),
+            store(k),
             p,
         ))
         .child(band("band-ns", 1.0, paired, local_ns(k), sandboxes(k), p))
@@ -319,8 +318,7 @@ fn band(key: &str, grow: f32, paired: bool, left: El, right: El, p: Paint) -> El
             .key(side.to_owned())
             .min_w(0.0)
             .px(ui::PAD)
-            .pt(10.0)
-            .pb(14.0)
+            .py(18.0)
             .border_sides([hair, 0.0, 0.0, divide], p.spec.border)
             .child(body);
         if paired { c.grow(1.0) } else { c.w_full() }
@@ -344,11 +342,6 @@ fn note(p: Paint, copy: impl Into<String>) -> El {
         .font(ui::fig(p, 11.0))
         .color(p.muted())
         .nowrap()
-}
-
-/// Small print that only describes.
-fn caption(p: Paint, copy: &str) -> El {
-    note(p, copy).color(p.faint())
 }
 
 /// One reading of the top strip: engraved label, figure, and the target it is held to.
@@ -405,7 +398,6 @@ fn daemon(s: &App, k: Panel) -> El {
     let plain = |label: &str, said: Said| gauge(p, label, said.el(p, 14.0, p.text()), None);
     body = body.child(strip(vec![
         gauge(p, "health", health, None),
-        plain("version", Said::new(k.seen, || e.version.clone())),
         plain("uptime", Said::new(k.seen, || uptime(e.uptime_secs))),
         gauge(
             p,
@@ -419,7 +411,8 @@ fn daemon(s: &App, k: Panel) -> El {
         .daemon
         .trim_start_matches("http://")
         .trim_start_matches("https://");
-    ui::section(p, "tbd", "tbd", Some(note(p, address)), body)
+    let label = format!("tbd {}", e.version);
+    ui::section(p, "tbd", label.trim(), Some(note(p, address)), body)
 }
 
 fn store(k: Panel) -> El {
@@ -442,16 +435,9 @@ fn store(k: Panel) -> El {
         gauge(p, "search p99", value, target),
         plain("runs", k.count(e.db.runs)),
         plain("trials", k.count(e.db.trials)),
-        plain("steps", k.count(e.db.steps)),
         plain("size", Said::new(k.seen, || ui::bytes(e.db.bytes))),
     ]);
-    ui::section(
-        p,
-        "store",
-        "Run store",
-        Some(caption(p, "sqlite + fts5")),
-        body,
-    )
+    ui::section(p, "store", "Run store", None, body)
 }
 
 /// How much of its budget a latency has used.
@@ -676,16 +662,8 @@ fn instrument(ledger: El, readout: El) -> El {
 
 fn pool(k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let [busy, idle, booting, empty] =
-        [Slot::Busy, Slot::Idle, Slot::Booting, Slot::Empty].map(|s| e.slots(s));
+    let empty = e.slots(Slot::Empty);
     let down = k.down("docker");
-    let counts = (!e.pool.is_empty() && down.is_none()).then(|| {
-        let busy_ink = if busy > 0 { k.live() } else { p.muted() };
-        let rest = format!(" · {idle}/{} warm", idle + booting + empty);
-        row()
-            .child(ui::word(p, &format!("{busy} busy"), busy_ink))
-            .child(ui::word(p, &rest, p.muted()))
-    });
     let mut ledger = col().gap(8.0);
     ledger = match down {
         Some(why) => ledger.child(fault(p, "docker is down", why)),
@@ -751,7 +729,7 @@ fn pool(k: Panel) -> El {
         p,
         "pool",
         "Docker warm pool",
-        counts,
+        None,
         instrument(ledger.child(trial), readout(p, hit)),
     )
 }
@@ -816,20 +794,8 @@ fn slots(k: Panel) -> El {
             .child(note(p, format!("{} {name}", e.slots(slot))))
     };
     let mut group = col().key("slots").w(LEDGER_W).gap(6.0);
-    let busy = e.busy();
-    if busy > 0 {
-        let mut bar = row().key("busy").w_full().h(10.0);
-        // Past this a segment is thinner than the gap beside it.
-        let segments = if busy > 48 { 1 } else { busy };
-        bar = bar.gap(if segments > 24 { 1.0 } else { 3.0 });
-        for i in 0..segments {
-            let cell = el().key(format!("b{i}")).grow(1.0).flex_basis(0.0).h_full();
-            bar = bar.child(dress(p.corner(cell, p.m.radii.xs), Slot::Busy));
-        }
-        group = group
-            .child(entry(Slot::Busy, "busy"))
-            .child(bar)
-            .child(row().w_full().py(2.0).child(ui::hrule(p)));
+    if e.busy() > 0 {
+        group = group.child(entry(Slot::Busy, "busy"));
     }
     let warm: Vec<Slot> = e
         .pool
@@ -1089,40 +1055,10 @@ const ENGINE_TRACKS: [Track; 6] = [
     Track::Right(46.0),
 ];
 
-/// What a healthy engine is, where a faulty one gives its cause.
-fn about(kind: &str) -> &'static str {
-    match kind {
-        "local-ns" => "linux namespaces",
-        "docker" => "engine api, warm pool",
-        "modal" => "detached sandboxes",
-        "ssh" => "remote host",
-        "plugin" => "json-rpc over stdio",
-        "harbor" => "harbor bridge",
-        _ => "",
-    }
-}
-
 fn engine_table(s: &App, k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let ready = e.in_state(EngineState::Ready);
-    let degraded = e.in_state(EngineState::Degraded);
     let timed = e.rows.iter().any(|r| r.p50_ms != Reading::Absent);
-    let trailing = (!e.rows.is_empty()).then(|| {
-        let missing = if timed {
-            ""
-        } else {
-            "setup p50 not reported · "
-        };
-        let count = note(p, format!("{missing}{ready}/{} ready", e.rows.len()));
-        let mut counts = row().child(count);
-        if degraded > 0 {
-            counts = counts
-                .child(note(p, " · "))
-                .child(note(p, format!("{degraded} degraded")).color(verdict(p).warn));
-        }
-        counts
-    });
-    // A column nobody fills is left out, and named beside the count instead.
+    let trailing = (!e.rows.is_empty() && !timed).then(|| note(p, "setup p50 not reported"));
     let tailed = e.rows.iter().any(|r| r.p99_ms != Reading::Absent);
     let columns = match (timed, tailed) {
         (false, _) => 4,
@@ -1140,14 +1076,20 @@ fn engine_table(s: &App, k: Panel) -> El {
         table = table.child(head(
             p,
             &ENGINE_TRACKS[..columns],
-            &["engine", "state", "note", "active", "setup p50", "p99"][..columns],
+            &["engine", "state", "cause", "active", "setup p50", "p99"][..columns],
         ));
     }
     let at = s.engines.row.min(e.rows.len().saturating_sub(1));
     for (i, r) in e.rows.iter().enumerate() {
         table = table.child(engine_row(k, r, i == at, columns));
     }
-    ui::section(p, "engines", "Engines", trailing, table)
+    col()
+        .key("engines")
+        .w_full()
+        .pt(6.0)
+        .gap(8.0)
+        .child(table)
+        .children(trailing)
 }
 
 fn engine_row(k: Panel, r: &EngineRow, selected: bool, columns: usize) -> El {
@@ -1157,7 +1099,7 @@ fn engine_row(k: Panel, r: &EngineRow, selected: bool, columns: usize) -> El {
         .key(format!("engine-{}", r.kind))
         .role("button")
         .label(format!("{}, {}", r.kind, r.state().word()))
-        .min_h(ui::ROW_H)
+        .min_h(34.0)
         .py(4.0)
         .mx(-BLEED)
         .px(BLEED)
@@ -1179,7 +1121,7 @@ fn engine_row(k: Panel, r: &EngineRow, selected: bool, columns: usize) -> El {
     };
     let v = verdict(p);
     let (ink, why) = match r.state() {
-        EngineState::Ready => (quiet, about(&r.kind)),
+        EngineState::Ready => (quiet, ""),
         EngineState::Degraded => (v.warn, cause(&r.note)),
         EngineState::Down => (v.fail, cause(&r.note)),
     };
@@ -1241,7 +1183,7 @@ fn sandboxes(k: Panel) -> El {
         table = table.child(fault(p, "modal is down", why));
     }
     let list = e.sandboxes.as_deref().unwrap_or_default();
-    let trailing = (!list.is_empty()).then(|| note(p, format!("{} in flight", list.len())));
+
     let body = if !list.is_empty() {
         sandbox_table(k, list)
     } else if !e.polled {
@@ -1258,7 +1200,7 @@ fn sandboxes(k: Panel) -> El {
             "tb run @systems-hard --engine modal",
         )
     };
-    ui::section(p, "modal", "Modal sandboxes", trailing, table.child(body))
+    ui::section(p, "modal", "Modal sandboxes", None, table.child(body))
 }
 
 fn sandbox_table(k: Panel, list: &[Sandbox]) -> El {
@@ -1342,8 +1284,7 @@ fn layers(k: Panel) -> El {
     } else {
         nothing(p, "no layers baked", "tb harnesses bake")
     };
-    let how = caption(p, "content-addressed, mounted read-only");
-    ui::section(p, "layers", "Harness layers", Some(how), body)
+    ui::section(p, "layers", "Harness layers", None, body)
 }
 
 fn layer_table(k: Panel, list: &[Layer]) -> El {
@@ -1432,7 +1373,7 @@ pub fn hints(s: &App) -> Vec<Hint> {
     if s.data.engines.rows.is_empty() {
         return vec![];
     }
-    vec![(&["J", "K"], "engine"), (&["\u{21b5}"], "copy smoke test")]
+    vec![(&["\u{21b5}"], "copy smoke test")]
 }
 
 #[cfg(test)]

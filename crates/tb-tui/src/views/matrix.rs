@@ -6,13 +6,13 @@ use std::{
 };
 
 use opentui::prelude::Color;
-use tb_core::{RunStatus, RunSummary, TrialRecord, TrialStatus, pass_pow_k, wilson_ci_95};
+use tb_core::{RunStatus, RunSummary, TrialRecord, TrialStatus};
 
 use crate::app::{Line, State};
 
-const RAIL: usize = 38;
-const RAIL_MIN_WIDTH: usize = 100;
-const GAP: usize = 2;
+const RAIL: usize = 32;
+const RAIL_MIN_WIDTH: usize = RAIL + 3 + 76;
+const GAP: usize = 4;
 
 /// One matrix column. Harness and mod stack are part of the identity so that
 /// ablation runs never pool two different configurations into one pass rate.
@@ -151,43 +151,32 @@ struct Summary {
     passed: u64,
     /// Mean over cells, so an uneven number of attempts does not reweight tasks.
     pass_1: Option<f64>,
-    /// `(k, pass^k)`, where `k` is the attempt count every scored cell has.
-    pass_pow: Option<(u64, f64)>,
-    mean_cost: Option<f64>,
     median_ms: Option<u64>,
 }
 
 fn summarize<'a>(cells: impl Iterator<Item = &'a [&'a TrialRecord]>) -> Summary {
     let mut out = Summary::default();
-    let (mut counts, mut walls, mut cost) = (Vec::new(), Vec::new(), 0.0);
+    let mut walls = Vec::new();
+    let mut scored_cells = 0usize;
+    let mut sum = 0.0;
     for cell in cells {
         let (mut n, mut c) = (0, 0);
         for t in cell.iter().filter(|t| scored(t)) {
             n += 1;
             c += u64::from(passed(t));
-            cost += t.cost_usd;
             walls.push(wall_ms(t));
         }
         if n > 0 {
-            counts.push((n, c));
+            scored_cells += 1;
+            sum += c as f64 / n as f64;
+            out.scored += n;
+            out.passed += c;
         }
     }
-    let Some(k) = counts.iter().map(|c| c.0).min() else {
+    if scored_cells == 0 {
         return out;
-    };
-    let cells = counts.len() as f64;
-    out.scored = counts.iter().map(|c| c.0).sum();
-    out.passed = counts.iter().map(|c| c.1).sum();
-    out.pass_1 = Some(
-        counts
-            .iter()
-            .map(|&(n, c)| c as f64 / n as f64)
-            .sum::<f64>()
-            / cells,
-    );
-    let pow = counts.iter().filter_map(|&(n, c)| pass_pow_k(n, c, k));
-    out.pass_pow = Some((k, pow.sum::<f64>() / cells));
-    out.mean_cost = Some(cost / out.scored as f64);
+    }
+    out.pass_1 = Some(sum / scored_cells as f64);
     walls.sort_unstable();
     let mid = walls.len() / 2;
     out.median_ms = Some(if walls.len() % 2 == 1 {
@@ -225,17 +214,17 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
         lines.push(
             Row::new(width, p.ink)
                 .put("start one with ", p.muted)
-                .put("tb run @systems --oracle", p.accent)
+                .put("tb run @systems --oracle", p.ink)
                 .done(),
         );
         lines.truncate(height);
         return lines;
     }
     if width < RAIL_MIN_WIDTH {
-        return main_pane(s, width, height);
+        return main_pane(s, width, height, false);
     }
     let rail = rail(s, RAIL, height);
-    let main = main_pane(s, width - RAIL - 3, height);
+    let main = main_pane(s, width - RAIL - 3, height, true);
     beside(rail, main, RAIL, height, p.muted)
 }
 
@@ -248,33 +237,30 @@ fn rail(s: &State, width: usize, height: usize) -> Vec<Line> {
             .put("runs", p.muted)
             .right(&format!("{}/{}", current + 1, runs.len()), p.muted)
             .done(),
+        vec![],
     ];
-    for i in window(current, runs.len(), height.saturating_sub(1)) {
+    for i in window(current, runs.len(), height.saturating_sub(2)) {
         let run = &runs[i];
         let on = i == current;
-        let (glyph, color) = run_mark(s, run);
-        let rate = if run.finished == 0 {
-            "-".into()
+        let mark = if on {
+            "›"
         } else {
-            format!(
-                "{:.0}%",
-                100.0 * run.passed as f64 / run.finished.max(1) as f64
-            )
+            match run.status {
+                RunStatus::Queued => "○",
+                RunStatus::Running => pulse(s),
+                RunStatus::Completed => " ",
+                RunStatus::Failed => "×",
+                RunStatus::Cancelled => "-",
+            }
         };
-        let tail = format!(
-            "{rate:>4} {:>7} {:>4}",
-            money(run.cost_usd),
-            age(run.started_at.as_deref())
-        );
+        let tail = age(run.started_at.as_deref());
         let mut row = Row::new(width, p.ink);
-        row.put(if on { "▌" } else { " " }, p.accent)
-            .put(glyph, color)
-            .put(" ", p.ink);
-        row.put(
-            &fit(run_name(run), width.saturating_sub(4 + cols(&tail))),
-            if on { p.accent } else { p.ink },
+        let color = if on { p.ink } else { p.muted };
+        row.put(mark, color).to(2).put(
+            &fit(run_name(run), width.saturating_sub(4 + cols(&tail).max(4))),
+            color,
         );
-        lines.push(row.right(&tail, if on { p.ink } else { p.muted }).done());
+        lines.push(row.right(&tail, p.muted).done());
     }
     lines.truncate(height);
     lines
@@ -288,39 +274,33 @@ fn run_name(run: &RunSummary) -> &str {
     }
 }
 
-fn run_mark(s: &State, run: &RunSummary) -> (&'static str, Color) {
-    let p = s.palette();
-    match run.status {
-        RunStatus::Queued => ("○", p.muted),
-        RunStatus::Running => (pulse(s), p.accent),
-        RunStatus::Completed if run.passed == run.total => ("●", p.pass),
-        RunStatus::Completed => ("●", p.warn),
-        RunStatus::Failed => ("×", p.fail),
-        RunStatus::Cancelled => ("-", p.muted),
-    }
-}
-
 /// Both frames are drawn, so the live state never relies on color alone.
 pub(super) fn pulse(s: &State) -> &'static str {
     if s.pulse { "◉" } else { "◎" }
 }
 
-fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
+fn main_pane(s: &State, width: usize, height: usize, has_rail: bool) -> Vec<Line> {
     let p = s.palette();
     let grid = Grid::new(s.trials());
     let run_index = s.run.min(s.data.runs.len() - 1);
     let run = &s.data.runs[run_index];
-    let (glyph, color) = run_mark(s, run);
     let mut title = Row::new(width, p.ink);
-    let progress = format!(
-        "{} {}/{}  {}",
-        run.status,
-        run.finished,
-        run.total,
-        money(run.cost_usd)
-    );
-    title.put(glyph, color).put(" ", p.ink).put(
-        &fit(run_name(run), width.saturating_sub(cols(&progress) + 4)),
+    if !has_rail {
+        title.put(
+            &format!("run {}/{}   ", run_index + 1, s.data.runs.len()),
+            p.muted,
+        );
+    }
+    let progress = if run.finished == run.total {
+        run.status.to_string()
+    } else {
+        format!("{} {}/{}", run.status, run.finished, run.total)
+    };
+    title.put(
+        &fit(
+            run_name(run),
+            width.saturating_sub(title.used + cols(&progress) + 2),
+        ),
         p.ink,
     );
     let mut lines = vec![title.right(&progress, p.muted).done()];
@@ -334,24 +314,16 @@ fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
         lines.truncate(height);
         return lines;
     }
-    lines.push(summary_line(s, &grid, width));
-    lines.push(rule(width, p.muted));
+    lines.push(summary_line(s, &grid, run, width));
+    lines.push(vec![]);
 
     let (row, col) = grid.cursor(s);
     let labels = grid.labels();
     let detailed = labels.iter().any(|l| !l.1.is_empty());
     // Drop secondary evidence before the grid itself on short terminals.
     let show_cell = height >= 12;
-    let show_columns = height >= 18;
-    let reserved = lines.len()
-        + 1
-        + usize::from(detailed)
-        + if show_columns { 4 } else { 0 }
-        + if show_cell { 4 } else { 0 };
-    let compact = show_cell && grid.tasks.len() + reserved > height;
-    let body = height
-        .saturating_sub(reserved - usize::from(compact))
-        .max(1);
+    let reserved = lines.len() + 2 + usize::from(detailed) + if show_cell { 4 } else { 0 };
+    let body = height.saturating_sub(reserved).max(1);
     let visible_rows = window(row, grid.tasks.len(), body);
 
     let longest = grid.tasks.iter().map(|t| cols(t)).max().unwrap_or(0);
@@ -359,7 +331,7 @@ fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
     let mut widths = column_widths(&names, &labels);
     let mut task_width = longest.clamp(8, 40);
     let all = |task: usize, widths: &[usize]| {
-        task + 1 + widths.iter().map(|w| w + GAP).sum::<usize>() <= width
+        task + 2 + widths.iter().map(|w| w + GAP).sum::<usize>() <= width
     };
     // To keep every column visible, shorten model names, then task names.
     if !all(task_width, &widths) {
@@ -369,13 +341,16 @@ fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
     if !all(task_width, &widths) {
         task_width = task_width.min(24);
     }
-    task_width = task_width.min(width.saturating_sub(widths[col] + GAP + 1).max(8));
-    let shown = visible(col, &widths, width.saturating_sub(task_width + 1));
+    task_width = task_width.min(width.saturating_sub(widths[col] + GAP + 2).max(8));
+    let room = width.saturating_sub(task_width + 2);
+    let shown = visible(col, &widths, room);
+    let spare = room.saturating_sub(widths[shown.clone()].iter().sum::<usize>());
+    let gap = (spare / shown.len()).clamp(GAP, 12);
     // Right edge of each visible column.
     let ends: Vec<_> = widths[shown.clone()]
         .iter()
         .scan(task_width + 1, |end, w| {
-            *end += w + GAP;
+            *end += w + gap;
             Some(*end)
         })
         .collect();
@@ -399,9 +374,10 @@ fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
         (n, false) => format!("task  (+{n} models)"),
         (n, true) => format!("task  (+{n} columns)"),
     };
-    head.put(" ", p.ink).put(&fit(&corner, task_width), p.muted);
+    head.put("  ", p.ink)
+        .put(&fit(&corner, task_width), p.muted);
     for (slot, c) in shown.clone().enumerate() {
-        let color = if c == col { p.accent } else { p.ink };
+        let color = if c == col { p.ink } else { p.muted };
         place(&mut head, slot, names[c], color);
     }
     lines.push(head.done());
@@ -413,21 +389,20 @@ fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
         lines.push(sub.done());
     }
 
+    lines.push(rule(width, p.muted));
     for r in visible_rows {
         let on = r == row;
         let mut line = Row::new(width, p.ink);
-        line.put(if on { "▌" } else { " " }, p.accent).put(
-            &fit(grid.tasks[r], task_width),
-            if on { p.accent } else { p.ink },
-        );
+        line.put(if on { "› " } else { "  " }, p.ink)
+            .put(&fit(grid.tasks[r], task_width), p.ink);
         for (slot, c) in shown.clone().enumerate() {
             let (text, color) = cell_text(s, grid.cell(r, c));
             if on && c == col {
                 // Brackets sit outside the value so digits stay aligned.
                 line.to(ends[slot].saturating_sub(cols(&text) + 1))
-                    .put("[", p.accent)
+                    .put("[", p.ink)
                     .put(&text, color)
-                    .put("]", p.accent);
+                    .put("]", p.ink);
             } else {
                 place(&mut line, slot, &text, color);
             }
@@ -435,32 +410,8 @@ fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
         lines.push(line.done());
     }
 
-    if show_columns {
-        lines.push(rule(width, p.muted));
-        let stats: Vec<_> = shown
-            .clone()
-            .map(|c| summarize((0..grid.tasks.len()).map(|r| grid.cell(r, c))))
-            .collect();
-        type Figure = fn(&Summary) -> Option<String>;
-        let figures: [(&str, Figure); 3] = [
-            ("pass@1", |x| x.pass_1.map(|v| format!("{v:.2}"))),
-            ("$/task", |x| x.mean_cost.map(money)),
-            ("median wall", |x| x.median_ms.map(duration)),
-        ];
-        for (name, figure) in figures {
-            let mut line = Row::new(width, p.ink);
-            line.put(" ", p.ink).put(&fit(name, task_width), p.muted);
-            for (slot, x) in stats.iter().enumerate() {
-                let text = figure(x).unwrap_or_else(|| "-".into());
-                place(&mut line, slot, &text, p.ink);
-            }
-            lines.push(line.done());
-        }
-    }
     if show_cell {
-        if !compact {
-            lines.push(rule(width, p.muted));
-        }
+        lines.push(vec![]);
         lines.extend(cell_detail(s, &grid, row, col, width));
     }
     lines.truncate(height);
@@ -501,34 +452,27 @@ fn visible(at: usize, widths: &[usize], room: usize) -> Range<usize> {
     }
 }
 
-fn summary_line(s: &State, grid: &Grid<'_>, width: usize) -> Line {
+fn summary_line(s: &State, grid: &Grid<'_>, run: &RunSummary, width: usize) -> Line {
     let p = s.palette();
     let x = summarize(grid.cells.values().map(Vec::as_slice));
     let mut row = Row::new(width, p.ink);
-    if x.scored == 0 {
+    let Some(rate) = x.pass_1 else {
         return row.put("no scored trials yet", p.muted).done();
-    }
-    let ci = wilson_ci_95(x.passed, x.scored);
-    let mut items = Vec::new();
-    if let Some(v) = x.pass_1 {
-        items.push(("pass@1".to_owned(), format!("{v:.2}")));
-    }
-    // With one attempt pass^1 repeats pass@1.
-    if let Some((k, v)) = x.pass_pow.filter(|v| v.0 > 1) {
-        items.push((format!("pass^{k}"), format!("{v:.2}")));
-    }
-    items.push(("95% CI".into(), format!("{:.2}-{:.2}", ci.low, ci.high)));
-    items.push(("$/task".into(), x.mean_cost.map_or("-".into(), money)));
-    items.push(("median".into(), x.median_ms.map_or("-".into(), duration)));
-    items.push(("passed".into(), format!("{}/{}", x.passed, x.scored)));
+    };
+    let items = [
+        ("pass@1", format!("{:.0}%", rate * 100.0)),
+        ("passed", format!("{}/{}", x.passed, x.scored)),
+        ("cost", money(run.cost_usd)),
+        ("median", x.median_ms.map_or("-".into(), duration)),
+    ];
     for (label, value) in items {
         let lead = if row.used == 0 { 0 } else { 3 };
-        if row.used + lead + cols(&label) + 1 + cols(&value) > width {
+        if row.used + lead + cols(label) + 1 + cols(&value) > width {
             break;
         }
         let at = row.used + lead;
         row.to(at)
-            .put(&label, p.muted)
+            .put(label, p.muted)
             .put(" ", p.ink)
             .put(&value, p.ink);
     }
@@ -561,9 +505,9 @@ fn cell_text(s: &State, cell: &[&TrialRecord]) -> (String, Color) {
     let color = match c {
         0 => p.fail,
         c if c == n => p.pass,
-        _ => p.warn,
+        _ => p.ink,
     };
-    (format!("{:.2}", c as f64 / n as f64), color)
+    (format!("{:.0}%", 100.0 * c as f64 / n as f64), color)
 }
 
 pub(super) fn status_color(s: &State, status: TrialStatus) -> Color {
@@ -599,10 +543,10 @@ fn cell_detail(s: &State, grid: &Grid<'_>, row: usize, col: usize, width: usize)
         let t = cell[i];
         let on = i == current;
         attempts
-            .put(if on { "[" } else { " " }, p.accent)
+            .put(if on { "[" } else { " " }, p.ink)
             .put(&format!("{} ", t.attempt), if on { p.ink } else { p.muted })
-            .put(t.status.as_str(), status_color(s, t.status))
-            .put(if on { "]" } else { " " }, p.accent);
+            .put(t.status.as_str(), if on { p.ink } else { p.muted })
+            .put(if on { "]" } else { " " }, p.ink);
     }
     lines.push(attempts.done());
 
@@ -706,8 +650,8 @@ pub(super) fn rule(width: usize, color: Color) -> Line {
     vec![("─".repeat(width), color)]
 }
 
-/// Joins two panes with a hairline.
-pub(super) fn beside(
+/// Joins two panes with a three-column gutter.
+fn beside(
     left: Vec<Line>,
     right: Vec<Line>,
     left_width: usize,
@@ -715,12 +659,12 @@ pub(super) fn beside(
     color: Color,
 ) -> Vec<Line> {
     let (mut left, mut right) = (left.into_iter(), right.into_iter());
-    (0..height)
+    (0..height.min(left.len().max(right.len())))
         .map(|_| {
             let mut line = left.next().unwrap_or_default();
             let used: usize = line.iter().map(|s| cols(&s.0)).sum();
             let pad = " ".repeat(left_width.saturating_sub(used));
-            line.push((format!("{pad} │ "), color));
+            line.push((format!("{pad}   "), color));
             line.extend(right.next().unwrap_or_default());
             line
         })
@@ -936,8 +880,6 @@ mod tests {
         let x = summarize(grid.cells.values().map(Vec::as_slice));
         assert_eq!((x.passed, x.scored), (3, 4));
         assert_eq!(x.pass_1, Some(0.75));
-        assert_eq!(x.pass_pow, Some((2, 0.5)));
-        assert_eq!(x.mean_cost, Some(0.5));
         assert_eq!(x.median_ms, Some(1500));
         assert_eq!(summarize([].into_iter()), Summary::default());
     }
@@ -975,8 +917,8 @@ mod tests {
             short_names(&["claude-opus-5-6", "gpt-codex", "claude-x", "x"]),
             ["opus-5-6", "gpt-codex", "claude-x", "x"]
         );
-        assert_eq!(visible(0, &[8, 8, 8], 20), 0..2);
-        assert_eq!(visible(2, &[8, 8, 8], 20), 1..3);
+        assert_eq!(visible(0, &[8, 8, 8], 24), 0..2);
+        assert_eq!(visible(2, &[8, 8, 8], 24), 1..3);
         assert_eq!(visible(1, &[8, 8, 8], 0), 1..2);
     }
 
