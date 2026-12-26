@@ -15,7 +15,7 @@ use std::fs;
 use std::io::Read;
 use std::ops::Range;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -585,14 +585,33 @@ async fn pull(store: &dyn ObjectStore, config: &TbConfig, run_id: &str, dest: &P
     // tempdir is 0700; keep the parent private and rename a normal directory out of it.
     let root = staging.path().join("run");
     tokio::fs::create_dir(&root).await?;
-    stream::iter(manifest.files)
-        .map(|(name, blob)| fetch(store, prefix, root.join(&name), name, blob))
+    let failed = AtomicBool::new(false);
+    let results: Vec<Result<()>> = stream::iter(manifest.files)
+        .map(|(name, blob)| {
+            let failed = &failed;
+            let dest_path = root.join(&name);
+            async move {
+                if failed.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                let result = fetch(store, prefix, dest_path, name, blob).await;
+                if result.is_err() {
+                    failed.store(true, Ordering::Relaxed);
+                }
+                result
+            }
+        })
         .buffer_unordered(FILE_CONCURRENCY)
-        .try_collect::<()>()
-        .await?;
+        .collect()
+        .await;
+    for result in results {
+        result?;
+    }
     tokio::fs::rename(&root, dest)
         .await
-        .with_context(|| format!("cannot move run into {}", dest.display()))
+        .with_context(|| format!("cannot move run into {}", dest.display()))?;
+    let _ = staging.close();
+    Ok(())
 }
 
 fn is_safe_name(name: &str) -> bool {
