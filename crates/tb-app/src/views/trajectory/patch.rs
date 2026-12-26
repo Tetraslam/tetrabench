@@ -196,43 +196,18 @@ pub(super) fn view(p: Paint, trial: &Trial, expanded: bool) -> El {
 }
 
 pub(super) fn block(p: Paint, key: &str, patch: &str, limit: usize) -> El {
-    let mut content = col().key(key.to_owned()).w_full().py(6.0);
-    let mut lines = patch.lines();
-    for line in lines.by_ref().take(limit) {
-        if line.starts_with("diff --git ") || line.starts_with("index ") {
-            continue;
-        }
-        if line == "GIT binary patch" {
-            content = content.child(ui::word(p, "Binary patch", p.muted()));
-            break;
-        }
-        let (ink, change) = match line.as_bytes().first() {
-            Some(b'+') if !line.starts_with("+++ ") => (p.text(), true),
-            Some(b'-') if !line.starts_with("--- ") => (p.muted(), true),
-            Some(b'@') => (p.text(), false),
-            Some(b' ') => (p.text(), false),
-            _ => (p.muted(), false),
-        };
-        let mut r = row().w_full().min_h(LOG_ROW).px(10.0);
-        if change {
-            r = r.fill(ink.alpha(0.09));
-        }
-        content = content.child(
-            r.child(
-                text(line.to_owned())
-                    .font(ui::fig(p, 12.0))
-                    .color(ink)
-                    .wrap()
-                    .w_full()
-                    .selectable(true),
-            ),
+    if patch.lines().any(|line| line == "GIT binary patch") {
+        return ui::well(
+            p,
+            col()
+                .key(key.to_owned())
+                .w_full()
+                .px(12.0)
+                .py(8.0)
+                .child(ui::word(p, "Binary patch", p.muted())),
         );
     }
-    let omitted = lines.count();
-    if omitted > 0 {
-        content = content.child(ui::word(p, &ui::more_lines(omitted), p.muted()));
-    }
-    ui::well(p, content)
+    super::cards::diff_block(p, key, patch, limit)
 }
 
 pub(super) fn toggle(s: &mut App, tx: &mut Tx) {

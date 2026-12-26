@@ -461,3 +461,147 @@ fn diff_brackets_open_the_requested_side_without_changing_theme() {
         assert_eq!(rt.state.traj.trial.unwrap().0, expected);
     }
 }
+
+fn attempt(rt: &Rt) -> u32 {
+    let (r, t) = rt.state.traj.trial.unwrap();
+    rt.state.data.runs[r].trials[t].rec.attempt
+}
+
+fn task(rt: &Rt) -> String {
+    let (r, t) = rt.state.traj.trial.unwrap();
+    rt.state.data.runs[r].trials[t].rec.task_id.clone()
+}
+
+fn shifted(k: Key) -> KeyEvent {
+    KeyEvent {
+        key: k,
+        mods: rune::Mods {
+            shift: true,
+            ..rune::Mods::default()
+        },
+    }
+}
+
+#[test]
+fn every_attempt_is_one_key_away_from_the_timeline() {
+    let mut rt = start(App::demo());
+    type_keys(&mut rt, "2");
+    let here = task(&rt);
+    // The fixture opens on the failing second attempt of three.
+    assert_eq!(attempt(&rt), 2);
+    type_keys(&mut rt, "-");
+    assert_eq!(attempt(&rt), 1);
+    type_keys(&mut rt, "-");
+    assert_eq!(attempt(&rt), 1, "the first attempt has none before it");
+    for to in [2, 3, 3] {
+        type_keys(&mut rt, "=");
+        assert_eq!(attempt(&rt), to);
+    }
+    for to in [2, 1] {
+        send(&mut rt, shifted(Key::Left));
+        assert_eq!(attempt(&rt), to);
+    }
+    for to in [2, 3] {
+        send(&mut rt, shifted(Key::Right));
+        assert_eq!(attempt(&rt), to);
+    }
+    assert_eq!(task(&rt), here);
+    assert_eq!(rt.state.view, View::Trajectory);
+    // The timeline kept the keyboard throughout, and the tab it was on.
+    assert!(!rt.state.traj.rail_focus);
+    type_keys(&mut rt, "j");
+    assert_eq!(rt.state.traj.step, 1);
+    press(&mut rt, Key::Tab);
+    type_keys(&mut rt, "-");
+    assert_eq!((attempt(&rt), rt.state.traj.tab), (2, Tab::Prompt));
+}
+
+#[test]
+fn the_rollouts_rail_takes_the_keyboard_and_walks_every_task_and_attempt() {
+    let mut rt = start(App::demo());
+    type_keys(&mut rt, "2");
+    assert!(!shown(&rt, "rail-cursor"));
+    type_keys(&mut rt, "h");
+    assert!(rt.state.traj.rail_focus && shown(&rt, "rail-cursor"));
+    assert!(says(&rt, "pick attempt"));
+    let here = task(&rt);
+    // Arrows step across the row's attempts.
+    press(&mut rt, Key::Left);
+    assert_eq!(attempt(&rt), 1);
+    for to in [2, 3, 3] {
+        press(&mut rt, Key::Right);
+        assert_eq!(attempt(&rt), to);
+    }
+    // A digit picks an attempt outright, and is not a workspace switch while on the rail.
+    for (digit, to) in [("1", 1), ("3", 3), ("2", 2)] {
+        type_keys(&mut rt, digit);
+        assert_eq!((rt.state.view, attempt(&rt)), (View::Trajectory, to));
+    }
+    for (key, to) in [("-", 1), ("=", 2)] {
+        type_keys(&mut rt, key);
+        assert_eq!(attempt(&rt), to);
+    }
+    assert_eq!(task(&rt), here);
+    // j and k walk the tasks, keeping the attempt's column.
+    type_keys(&mut rt, "j");
+    let below = task(&rt);
+    assert_ne!(below, here);
+    assert_eq!(attempt(&rt), 2);
+    assert!(rt.state.traj.rail_focus && shown(&rt, "rail-cursor"));
+    press(&mut rt, Key::Down);
+    assert_ne!(task(&rt), below);
+    type_keys(&mut rt, "kk");
+    assert_eq!(task(&rt), here);
+    assert_eq!(
+        rt.state.traj.step, 0,
+        "the rail's keys never move the trace's cursor"
+    );
+    // l hands the keyboard back: j is a step again and a digit a workspace.
+    type_keys(&mut rt, "l");
+    assert!(!rt.state.traj.rail_focus && !shown(&rt, "rail-cursor"));
+    type_keys(&mut rt, "j");
+    assert_eq!((task(&rt), rt.state.traj.step), (here.clone(), 1));
+    // Esc leaves the rail first, the workspace second.
+    type_keys(&mut rt, "h");
+    press(&mut rt, Key::Escape);
+    assert!(!rt.state.traj.rail_focus);
+    assert_eq!(rt.state.view, View::Trajectory);
+    // h brings back a rail that was put away.
+    type_keys(&mut rt, "b");
+    assert!(rt.state.traj.rail_hidden && !shown(&rt, "rollouts"));
+    type_keys(&mut rt, "h");
+    assert!(rt.state.traj.rail_focus && shown(&rt, "rollouts"));
+    press(&mut rt, Key::Enter);
+    assert!(!rt.state.traj.rail_focus);
+    type_keys(&mut rt, "3");
+    assert_eq!(rt.state.view, View::Pareto);
+}
+
+/// Rune's bulk paint scan misjudged the hint bar once a workspace switch had freed node slots
+/// and a trial switch then mounted and dropped a screenful of tall turns: a debug assertion in
+/// the real app. Every way of changing the open trial is pressed here after such a switch.
+#[test]
+fn switching_trials_after_a_workspace_switch_keeps_retained_paint_sound() {
+    for settle in [0, 40] {
+        for keys in [
+            "-",
+            "=",
+            "[",
+            "]",
+            "<",
+            ">",
+            "=-=-=-=-=",
+            "--===--==",
+            "e-e]G[j<k>",
+        ] {
+            let mut rt = start(App::demo());
+            type_keys(&mut rt, "2");
+            for _ in 0..settle {
+                rt.frame(1. / 60.);
+            }
+            type_keys(&mut rt, keys);
+            assert_eq!(rt.state.view, View::Trajectory);
+            assert!(shown(&rt, "paint-guard"), "{keys}");
+        }
+    }
+}

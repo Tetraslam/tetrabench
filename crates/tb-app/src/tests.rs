@@ -611,6 +611,50 @@ fn every_key_on_the_sheet_does_something_where_the_sheet_says() {
                     r.press(ch(g.to_ascii_lowercase().parse().unwrap()))
                         && r.press(ch(v.to_ascii_lowercase().parse().unwrap()))
                 }
+                ("Trajectory", ["Shift", ..]) => {
+                    let mut r = Rig::new();
+                    r.keys("2");
+                    let open = r.app.traj.trial;
+                    let shifted = |key| KeyEvent {
+                        key,
+                        mods: Mods {
+                            shift: true,
+                            ..Mods::default()
+                        },
+                    };
+                    let step = |r: &mut Rig, key| r.press(shifted(key)) && r.app.traj.trial != open;
+                    step(&mut r, Key::Right) || step(&mut r, Key::Left)
+                }
+                // The rail's own keys: `h` puts the keyboard on it, and they act from there.
+                ("Trajectory", ["H", "L"]) => {
+                    let mut r = Rig::new();
+                    r.keys("2h");
+                    let on = r.app.traj.rail_focus;
+                    r.keys("l");
+                    on && !r.app.traj.rail_focus
+                }
+                ("Trajectory", ["\u{2190}", "\u{2192}"] | ["1\u{2013}9"]) => {
+                    let mut r = Rig::new();
+                    r.keys("2h");
+                    let open = r.app.traj.trial;
+                    match caps.len() {
+                        1 => {
+                            r.keys("1");
+                            let first = r.app.traj.trial;
+                            r.keys("2");
+                            r.app.view == View::Trajectory && r.app.traj.trial != first
+                        }
+                        _ => {
+                            let step = |r: &mut Rig, key| {
+                                r.press(KeyEvent {
+                                    key,
+                                    mods: Mods::default(),
+                                }) && r.app.traj.trial != open
+                            };
+                            step(&mut r, Key::Right) || step(&mut r, Key::Left)
+                        }
+                    }
+                }
                 // Prev, next: either cap alone.
                 (_, [a, b]) if *a != "Shift" => {
                     sheet_key(&[a], &on(View::Trajectory)) && sheet_key(&[b], &on(View::Trajectory))

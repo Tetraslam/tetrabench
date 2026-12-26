@@ -1056,6 +1056,9 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
     }
 
+    if s.view == View::Trajectory && views::trajectory::on_raw_key(s, ev, tx) {
+        return true;
+    }
     let Some(press) = press_of(ev) else {
         return false;
     };

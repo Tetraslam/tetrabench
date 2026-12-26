@@ -1,12 +1,14 @@
 //! Trajectory Inspector: one attempt read top to bottom, as the agent lived it. The trace holds
 //! the page; the verifier's gates, timings and cost stand beside it as evidence.
 
+mod cards;
 mod content;
 mod controls;
 use content::{is_open, step_body};
 pub mod find;
 mod patch;
 mod prompt;
+mod syntax;
 
 use rune::{
     Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, TextEdit, TextHighlight, Tx, col, el, icon,
@@ -42,9 +44,20 @@ const ATTEMPT_W: f32 = 22.0;
 const ROLLOUTS_SCROLL: &str = "rollouts-scroll";
 /// Height of the line that says what a live attempt is doing.
 const ACTIVITY_H: f32 = 34.0;
-const TRACE_PAD: f32 = 28.0;
-const GUTTER: f32 = 48.0;
-const MEASURE: f32 = 820.0;
+const TRACE_PAD: f32 = 32.0;
+/// The margin step numbers hang in, right-aligned against the spine.
+const GUTTER: f32 = 44.0;
+/// The lane the spine runs down, between the margin and the page.
+const SPINE: f32 = 24.0;
+/// Where the spine stands in its lane.
+const SPINE_X: f32 = 5.0;
+/// Half the air between two turns.
+const TURN: f32 = 12.0;
+/// What an unmeasured turn is taken to stand, for the virtual list. Low guesses mount a
+/// screenful of tall turns only to drop most of them a frame later.
+const STEP_EST: f32 = 320.0;
+/// The page: cards fill it, prose stops short of it.
+const MEASURE: f32 = 780.0;
 /// Preview and log limit. Expanded tool arguments and observations are unbounded.
 const MAX_LINES: usize = 4000;
 const LOG_ROW: f32 = 18.0;
@@ -114,6 +127,8 @@ pub struct State {
     shown: bool,
     /// The rollouts rail is put away with `b`.
     pub rail_hidden: bool,
+    /// The keyboard is on the rollouts rail: `j`/`k` walk its tasks, the arrows its attempts.
+    pub rail_focus: bool,
     /// Details temporarily replaces the rollout list without changing its preference.
     pub details: bool,
     options: bool,
@@ -145,6 +160,7 @@ impl Default for State {
             find: Find::default(),
             shown: false,
             rail_hidden: false,
+            rail_focus: false,
             details: false,
             options: false,
             run: None,
@@ -159,6 +175,7 @@ impl State {
             step: if live { usize::MAX } else { 0 },
             follow: live,
             rail_hidden: self.rail_hidden,
+            rail_focus: self.rail_focus,
             preview_lines: self.preview_lines,
             wrap: self.wrap,
             wall_time: self.wall_time,
@@ -213,6 +230,7 @@ fn toggle_options(s: &mut App, tx: &mut Tx) {
 
 fn toggle_details(s: &mut App, tx: &mut Tx) {
     s.traj.details = !s.traj.details;
+    s.traj.rail_focus = false;
     reveal_rollout(s, tx);
 }
 
@@ -367,9 +385,18 @@ fn field_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 // Moving about.
 
+/// Selects a step and opens the page on it: a turn starts at the top of the view, however
+/// tall it is, so stepping through a rollout reads each one from its first line.
 fn select(s: &mut App, to: usize, tx: &mut Tx) {
+    if mark(s, to, tx) {
+        tx.scroll_key_to(row_key(s.traj.step), 0.0);
+    }
+}
+
+/// Selects a step where it stands, for a press on one already in view.
+fn mark(s: &mut App, to: usize, tx: &mut Tx) -> bool {
     let Some(key) = current(s).map(|(_, t)| scroll_key(t, Tab::Timeline)) else {
-        return;
+        return false;
     };
     let to = to.min(step_count(s).saturating_sub(1));
     if to != selected(s) {
@@ -377,20 +404,21 @@ fn select(s: &mut App, to: usize, tx: &mut Tx) {
     }
     if s.traj.follow {
         s.traj.follow = false;
-        tx.release_stick_bottom(key.clone());
+        tx.release_stick_bottom(key);
     }
     s.traj.step = to;
     s.traj.find.let_go();
     tx.instant();
-    tx.scroll_into_view_in(key, row_key(to));
+    true
 }
 
 /// A press selects a step; pressing the selected one opens or folds its output, as `Enter` does.
 fn press_step(s: &mut App, i: usize, tx: &mut Tx) {
+    s.traj.rail_focus = false;
     if i == selected(s) {
         toggle_output(s, tx);
     } else {
-        select(s, i, tx);
+        mark(s, i, tx);
     }
 }
 
@@ -438,6 +466,7 @@ fn switch_attempt(s: &mut App, by: isize, tx: &mut Tx) {
     };
     if let Some(&to) = at.checked_add_signed(by).and_then(|i| siblings.get(i)) {
         open_attempt(s, run, to, tx);
+        reveal_rollout(s, tx);
     }
 }
 
@@ -461,6 +490,105 @@ fn open_attempt(s: &mut App, run: usize, trial: usize, tx: &mut Tx) {
         find::sync(s);
         to_match(s);
     }
+}
+
+/// Whether the rail holds the keyboard. A rail that is put away holds nothing.
+fn on_rail(s: &App) -> bool {
+    s.traj.rail_focus && rollouts_shown(s)
+}
+
+/// Moves the keyboard onto the rollouts rail, bringing it back if it was put away, or off it.
+fn focus_rail(s: &mut App, on: bool, tx: &mut Tx) -> bool {
+    if on {
+        if !can_list(s) || s.data.runs.is_empty() {
+            return false;
+        }
+        s.traj.rail_hidden = false;
+        s.traj.details = false;
+        s.traj.rail_focus = true;
+        reveal_rollout(s, tx);
+    } else {
+        if !on_rail(s) {
+            return false;
+        }
+        s.traj.rail_focus = false;
+    }
+    tx.instant();
+    true
+}
+
+/// The `n`th attempt, counted from one, at the open rollout's task.
+fn pick_attempt(s: &mut App, n: usize, tx: &mut Tx) -> bool {
+    let (Some((run, _)), Some((r, t))) = (s.traj.trial, current(s)) else {
+        return false;
+    };
+    let to = r.trials_for(&t.rec.task_id).map(|(i, _)| i).nth(n - 1);
+    match to {
+        Some(to) => {
+            open_attempt(s, run, to, tx);
+            reveal_rollout(s, tx);
+            true
+        }
+        None => false,
+    }
+}
+
+/// The task above or below in the rail, on the attempt in the same column where it has one.
+fn step_task(s: &mut App, by: isize, tx: &mut Tx) {
+    let Some(run) = rail_run(s).or(Some(s.runs.run)) else {
+        return;
+    };
+    let Some(r) = s.data.runs.get(run) else {
+        return;
+    };
+    let groups: Vec<_> = visible_groups(s, r).collect();
+    let open = s.traj.trial.filter(|t| t.0 == run).map(|t| t.1);
+    let at = open.and_then(|i| groups.iter().position(|g| g.contains(&i)));
+    let to = match (at, by) {
+        (Some(at), _) => at
+            .saturating_add_signed(by)
+            .min(groups.len().saturating_sub(1)),
+        (None, by) if by >= 0 => 0,
+        (None, _) => groups.len().saturating_sub(1),
+    };
+    let Some(group) = groups.get(to).filter(|_| Some(to) != at) else {
+        return;
+    };
+    let column = match (open, at) {
+        (Some(i), Some(at)) => i - groups[at].start,
+        _ => 0,
+    };
+    let shown = |i: &usize| s.traj.includes(&r.trials[*i]);
+    let trial = Some(group.start + column)
+        .filter(|i| group.contains(i) && shown(i))
+        .or_else(|| group.clone().find(shown));
+    if let Some(trial) = trial {
+        open_rollout(s, run, trial, tx);
+    }
+}
+
+/// Keys that `Press` cannot tell apart or that the window would take first: `h` and `l` move
+/// between the rail and the trace, Shift with an arrow steps attempts from anywhere, and on the
+/// rail a digit picks an attempt outright.
+pub fn on_raw_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || s.traj.find.focus {
+        return false;
+    }
+    match &ev.key {
+        Key::Left if ev.mods.shift => switch_attempt(s, -1, tx),
+        Key::Right if ev.mods.shift => switch_attempt(s, 1, tx),
+        Key::Text(t) if t == "h" => return focus_rail(s, true, tx),
+        Key::Text(t) if t == "l" => return focus_rail(s, false, tx),
+        Key::Text(t) if on_rail(s) => {
+            let mut chars = t.chars();
+            return match (chars.next().and_then(|c| c.to_digit(10)), chars.next()) {
+                (Some(n @ 1..=9), None) => pick_attempt(s, n as usize, tx),
+                _ => false,
+            };
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// The attempt a run opens on from the rail: one running now, else the first failure, else the
@@ -643,6 +771,8 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         } else if s.traj.details {
             toggle_details(s, tx);
             return true;
+        } else if on_rail(s) {
+            return focus_rail(s, false, tx);
         }
         return open;
     }
@@ -671,6 +801,7 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         }
         Press::Char('b') => {
             s.traj.rail_hidden = rollouts_shown(s);
+            s.traj.rail_focus = false;
             s.traj.details = false;
             reveal_rollout(s, tx);
             tx.instant();
@@ -685,6 +816,33 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
             return true;
         }
         _ => {}
+    }
+    // On the rail the arrows belong to it: tasks down the list, attempts across a row.
+    if on_rail(s) {
+        match press {
+            Press::Down => step_task(s, 1, tx),
+            Press::Up => step_task(s, -1, tx),
+            Press::Home => step_task(s, isize::MIN, tx),
+            Press::End => step_task(s, isize::MAX, tx),
+            Press::Left => switch_attempt(s, -1, tx),
+            Press::Right => switch_attempt(s, 1, tx),
+            Press::Enter => {
+                focus_rail(s, false, tx);
+            }
+            _ => {}
+        }
+        if matches!(
+            press,
+            Press::Down
+                | Press::Up
+                | Press::Home
+                | Press::End
+                | Press::Left
+                | Press::Right
+                | Press::Enter
+        ) {
+            return true;
+        }
     }
     let Some((_, trial)) = current(s) else {
         return false;
@@ -821,12 +979,25 @@ pub fn hints(s: &App) -> Vec<Hint> {
             (&["Esc"], "clear"),
         ];
     }
-    let Some((_, trial)) = current(s) else {
+    if on_rail(s) {
+        return vec![
+            (&["j", "k"], "task"),
+            (&["\u{2190}", "\u{2192}"], "attempt"),
+            (&["1\u{2013}9"], "pick attempt"),
+            (&["l"], "to the trace"),
+        ];
+    }
+    let Some((run, trial)) = current(s) else {
         return vec![(&["1"], "runs")];
     };
     let mut out: Vec<Hint> = Vec::new();
+    if run.trials_for(&trial.rec.task_id).nth(1).is_some() {
+        out.push((&["-", "="], "attempt"));
+    }
     if s.traj.tab == Tab::Timeline {
-        out.push((&["P"], "prompt"));
+        if can_list(s) {
+            out.push((&["h"], "rollouts"));
+        }
         out.push((
             &["↵"],
             if trial
@@ -900,7 +1071,8 @@ pub fn view(s: &App, p: Paint) -> El {
         .w_full()
         .h_full()
         .min_h(0.0)
-        .items_stretch();
+        .items_stretch()
+        .child(paint_guard());
     if rollouts_shown(s) {
         frame = frame.child(rollouts(s, p)).child(ui::vrule(p));
     }
@@ -948,8 +1120,15 @@ pub fn view(s: &App, p: Paint) -> El {
         .min_h(0.0)
         .children((s.traj.tab == Tab::Timeline && s.traj.options).then(|| controls::trace(s, p)))
         .children(
-            (s.traj.tab == Tab::Diff && trial.rec.status.is_terminal() && !trial.passed())
-                .then(|| failure_line(p, trial, s.data.now_unix)),
+            (s.traj.tab == Tab::Diff && trial.rec.status.is_terminal() && !trial.passed()).then(
+                || {
+                    row().w_full().px(ui::PAD).pt(14.0).child(failure_line(
+                        p,
+                        trial,
+                        s.data.now_unix,
+                    ))
+                },
+            ),
         )
         .children(find::strip(s, p))
         .child(body);
@@ -975,6 +1154,23 @@ pub fn view(s: &App, p: Paint) -> El {
             .child(ui::hrule(p))
             .child(split),
     )
+}
+
+/// Keeps Rune's retained paint on its checked scan while this workspace is up.
+///
+/// At the pinned Rune rev, the bulk "clean span" scan misjudges nodes beside a virtual list
+/// that mounts and drops hundreds of nodes in one commit, once an earlier workspace switch has
+/// freed low node slots: debug builds assert (`clean span own mismatch`), release builds would
+/// trust a stale paint record. A turn here is that heavy. Rune takes the checked scan whenever
+/// the tree holds a screen-box node, and one with no scaled ancestor draws exactly as before,
+/// so an empty one is the whole of the workaround.
+fn paint_guard() -> El {
+    el().key("paint-guard")
+        .absolute(0.0, 0.0)
+        .size(0.0, 0.0)
+        .screen_box(true)
+        .inert()
+        .a11y_hidden()
 }
 
 // The rollouts rail.
@@ -1114,7 +1310,7 @@ fn rollouts(s: &App, p: Paint) -> El {
         .pr(10.0)
         .gap(8.0)
         .center_y()
-        .child(ui::eyebrow(p, "rollouts"))
+        .child(ui::eyebrow(p, "rollouts").color(if on_rail(s) { p.accent() } else { p.muted() }))
         .child(tally)
         .child(
             ui::tactile(
@@ -1138,6 +1334,12 @@ fn rollouts(s: &App, p: Paint) -> El {
         )
         .child(el().grow(1.0))
         .children(columns.map(|group| {
+            let open = s
+                .traj
+                .trial
+                .filter(|open| open.0 == at)
+                .and_then(|open| run.trials.get(open.1))
+                .map(|t| t.rec.attempt);
             row().children(
                 run.trials[group.clone()]
                     .iter()
@@ -1145,7 +1347,11 @@ fn rollouts(s: &App, p: Paint) -> El {
                         row().w(ATTEMPT_W).center().child(ui::word(
                             p,
                             &format!("a{}", t.rec.attempt),
-                            p.muted(),
+                            match open == Some(t.rec.attempt) {
+                                true if on_rail(s) => p.accent(),
+                                true => p.text(),
+                                false => p.muted(),
+                            },
                         ))
                     })
                     .collect::<Vec<_>>(),
@@ -1270,6 +1476,17 @@ fn rollout_row(s: &App, p: Paint, run: usize, group: usize, indices: std::ops::R
             el().w(ATTEMPT_W)
         });
     }
+    // The keyboard's place on the rail: the instrument's leading bar, on the open task.
+    if on && on_rail(s) {
+        line = line.fill(p.k.c.hover).child(
+            el().key("rail-cursor")
+                .pin(Some(0.0), Some(5.0), None, Some(5.0))
+                .w(2.0)
+                .fill(p.accent())
+                .inert()
+                .a11y_hidden(),
+        );
+    }
     line
 }
 
@@ -1309,7 +1526,11 @@ fn rollout_attempt(s: &App, p: Paint, run: usize, i: usize, t: &Trial) -> El {
         .w(ATTEMPT_W)
         .h(28.0)
         .center();
-    let line = if on {
+    let line = if on && on_rail(s) {
+        base.fill(p.k.c.hover)
+            .border(1.0, p.accent())
+            .child(tick.key("selection"))
+    } else if on {
         base.fill(p.k.c.hover).child(tick.key("selection"))
     } else {
         interact::hover_row(base, p, 0.0).child(tick)
@@ -1653,9 +1874,30 @@ fn quiet_line(p: Paint, copy: &str, live: bool) -> El {
     )
 }
 
+/// The verdict on an attempt that did not pass: one hairline callout, cinnabar on its leading
+/// edge only, with the way to the evidence.
 fn failure_line(p: Paint, trial: &Trial, now: i64) -> El {
     let (_, ink, _) = status_word(p, trial);
-    let mut reason = trial.signal(now);
+    // The status leads in the verdict's ink; the cause follows in the reading ink.
+    let failing: Vec<&str> = trial
+        .gates()
+        .into_iter()
+        .filter_map(|(name, g)| (!g.passed).then_some(name))
+        .collect();
+    let mut reason = match (trial.rec.status, failing.as_slice()) {
+        (TrialStatus::Failed, []) => "Failed".to_owned(),
+        (TrialStatus::Failed, [gate]) => format!("Failed \u{b7} gate {gate}"),
+        (TrialStatus::Failed, gates) => format!("Failed \u{b7} gates {}", gates.join(", ")),
+        _ => {
+            let said = trial.signal(now);
+            let mut chars = said.chars();
+            match chars.next() {
+                Some(first) => first.to_uppercase().chain(chars).collect(),
+                None => said,
+            }
+        }
+    };
+    let lead = reason.find([':', '\u{b7}']).unwrap_or(reason.len());
     let detail = match trial.rec.status {
         TrialStatus::Failed => trial
             .gates()
@@ -1673,7 +1915,7 @@ fn failure_line(p: Paint, trial: &Trial, now: i64) -> El {
         _ => trial.rec.error.as_deref(),
     };
     if let Some(message) = detail.filter(|e| !e.trim().is_empty()) {
-        reason.push_str(" · ");
+        reason.push_str(" \u{2014} ");
         reason.push_str(&ui::diagnostic(message));
     }
     let link = |key: &'static str, label: String| {
@@ -1694,21 +1936,45 @@ fn failure_line(p: Paint, trial: &Trial, now: i64) -> El {
                 .nowrap(),
         )
     };
+    let shown = reason.replace(['\n', '\r'], " ");
+    let lead = lead.min(shown.len());
+    let mut copy = ui::fig(p, 12.5);
+    copy.line_height = 19.0;
+    let radius = p.round(p.m.radii.md);
     row()
         .key("failure-line")
         .w_full()
-        .min_h(26.0)
+        .min_h(36.0)
+        .pl(14.0)
+        .pr(6.0)
+        .py(6.0)
         .gap(8.0)
         .center_y()
+        .radius(radius)
+        .fill(ink.alpha(0.06))
+        .border(
+            p.hair.max(0.5),
+            rune_ui::color::mix_srgb(p.spec.border, ink, 0.45),
+        )
         .child(
-            text(reason.replace(['\n', '\r'], " "))
-                .font(ui::fig_strong(p, 12.0))
-                .color(ink)
-                .wrap()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .help(reason),
+            el().pin(Some(0.0), Some(0.0), None, Some(0.0))
+                .w(2.0)
+                .fill(ink)
+                .inert()
+                .a11y_hidden(),
+        )
+        .child(
+            rune::rich(
+                shown,
+                vec![rune::Span::new(0, lead).color(ink).weight(600.0)],
+            )
+            .font(copy)
+            .color(p.text())
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0)
+            .selectable(true)
+            .help(reason),
         )
         .children(
             trial
@@ -1723,14 +1989,14 @@ fn failure_line(p: Paint, trial: &Trial, now: i64) -> El {
                     )
                 }),
         )
-        .child(
-            link("open-verifier", "Verifier →".into()).on_press(|s: &mut App, tx: &mut Tx| {
+        .child(link("open-verifier", "Open Verifier [V]".into()).on_press(
+            |s: &mut App, tx: &mut Tx| {
                 s.traj.tab = Tab::Verifier;
                 if let Some((_, t)) = current(s) {
                     tx.scroll_to_instant(scroll_key(t, Tab::Verifier), 0.0, 0.0);
                 }
-            }),
-        )
+            },
+        ))
 }
 
 fn timeline(s: &App, p: Paint, trial: &Trial) -> El {
@@ -1750,7 +2016,7 @@ fn timeline(s: &App, p: Paint, trial: &Trial) -> El {
             return empty;
         }
         let body = col()
-            .pl(TRACE_PAD + GUTTER - ui::PAD)
+            .pl(TRACE_PAD + GUTTER + SPINE - ui::PAD)
             .children(failed.then(|| failure_line(p, trial, s.data.now_unix).max_w(MEASURE)))
             .children(task.map(|t| t.max_w(MEASURE)))
             .child(empty.h(48.0));
@@ -1762,7 +2028,7 @@ fn timeline(s: &App, p: Paint, trial: &Trial) -> El {
         stack
             .virtual_rows(
                 trial.steps.len(),
-                48.0,
+                STEP_EST,
                 |_: &App, i| row_key(i).into(),
                 move |s: &App, i| step_row(s, p, i, selection),
             )
@@ -1782,7 +2048,7 @@ fn timeline(s: &App, p: Paint, trial: &Trial) -> El {
         let keys = indices.clone();
         stack.virtual_rows(
             indices.len(),
-            48.0,
+            STEP_EST,
             move |_: &App, i| row_key(keys[i]).into(),
             move |s: &App, i| step_row(s, p, indices[i], selection),
         )
@@ -1834,14 +2100,30 @@ fn step_row(s: &App, p: Paint, i: usize, selection: usize) -> El {
         return el();
     };
     let on = i == selection;
+    // One lit thing at a time: with the keyboard on the rail, the trace's cursor goes quiet.
+    let lit = if on_rail(s) { p.text() } else { p.accent() };
     let kind = step.kind();
     let blank = data::step_blank(step) && !step.fields.contains_key("model_context");
     let awaited =
         blank && trial.rec.status == TrialStatus::RunningAgent && i + 1 == trial.steps.len();
-    let mut gutter = col().w(GUTTER).gap(3.0).child(
+    // The two halves of the brief meet with no air between them.
+    let (above, below) = match content::part(s, trial, i) {
+        Some(prompt::Part::Top) => (TURN, 0.0),
+        Some(prompt::Part::Bottom) => (0.0, TURN),
+        // The last turn leaves room under it, so the page does not end on its final line.
+        _ if i + 1 == trial.steps.len() => (TURN, TURN + 44.0),
+        _ => (TURN, TURN),
+    };
+    let mut number = ui::fig(p, 12.0);
+    number.line_height = 19.0;
+    if on {
+        number.weight = 600.0;
+    }
+    let mut gutter = col().w(GUTTER).pt(above).pr(12.0).items_end().child(
         text(format!("{:02}", i + 1))
-            .font(ui::fig(p, 12.0))
-            .color(if on { p.accent() } else { p.muted() }),
+            .font(number)
+            .color(if on { lit } else { p.muted() })
+            .nowrap(),
     );
     let stamp = if s.traj.wall_time {
         step.timestamp
@@ -1854,8 +2136,8 @@ fn step_row(s: &App, p: Paint, i: usize, selection: usize) -> El {
     if let Some(at) = stamp {
         gutter = gutter.child(
             text(at)
-                .font(ui::fig(p, if s.traj.wall_time { 9.5 } else { 10.5 }))
-                .color(p.muted())
+                .font(ui::fig(p, if s.traj.wall_time { 8.5 } else { 10.0 }))
+                .color(p.faint())
                 .nowrap(),
         );
     }
@@ -1876,28 +2158,50 @@ fn step_row(s: &App, p: Paint, i: usize, selection: usize) -> El {
     if !terms.is_empty() {
         body = body.highlight_texts(|shown| marks(p, &terms, shown));
     }
-    let row_base = row().w_full().px(TRACE_PAD).py(12.0).items_start();
-    let mut line = if on {
-        row_base.fill(p.spec.bg_panel)
-    } else {
-        interact::hover_row(row_base, p, 0.0)
-    };
-    if hit && !on {
-        line = line.child(
-            el().key("match")
-                .absolute(12.0, 18.0)
-                .size(4.0, 4.0)
-                .radius(2.0)
-                .fill(p.muted())
-                .inert(),
-        );
-    }
-    let mut step_line = line
-        .press(p.k.c.pressed)
-        .on_press(move |s: &mut App, tx: &mut Tx| press_step(s, i, tx))
-        .child(if on { gutter.key("selection") } else { gutter })
-        .child(body.grow(1.0).shrink().min_w(0.0).max_w(MEASURE));
     let first_row = i == 0 || s.traj.trace != Trace::All && visible_step(s, 0, true) == Some(i);
+    // The spine: one hairline through every turn, lit where the selection is.
+    let node_y = above + 7.0;
+    let lane = el()
+        .w(SPINE)
+        .child(
+            el().pin(
+                Some(SPINE_X - if on { 0.5 } else { 0.0 }),
+                Some(if first_row { node_y } else { 0.0 }),
+                None,
+                Some(0.0),
+            )
+            .w(if on { 2.0 } else { 1.0 })
+            .fill(if on { lit } else { p.spec.border })
+            .inert()
+            .a11y_hidden(),
+        )
+        .child(
+            el().absolute(SPINE_X - 2.0, node_y)
+                .size(5.0, 5.0)
+                .fill(if on {
+                    lit
+                } else if hit {
+                    p.text()
+                } else {
+                    p.spec.border_strong
+                })
+                .inert()
+                .a11y_hidden(),
+        );
+    let mut step_line = row()
+        .w_full()
+        .px(TRACE_PAD)
+        .items_stretch()
+        .child(if on { gutter.key("selection") } else { gutter })
+        .child(lane)
+        .child(
+            body.pt(above)
+                .pb(below)
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .max_w(MEASURE),
+        );
     let failed = first_row && trial.rec.status.is_terminal() && !trial.passed();
     let fallback = if i == 0 && kind != StepKind::System {
         prompt::fallback(s, p, trial)
@@ -1907,10 +2211,15 @@ fn step_row(s: &App, p: Paint, i: usize, selection: usize) -> El {
     if failed || fallback.is_some() {
         let mut before = col()
             .w_full()
-            .pl(TRACE_PAD + GUTTER)
+            .pl(TRACE_PAD + GUTTER + SPINE)
             .pr(TRACE_PAD)
-            .pt(10.0)
-            .gap(10.0);
+            .pt(18.0)
+            .pb(if failed && fallback.is_none() {
+                4.0
+            } else {
+                0.0
+            })
+            .gap(14.0);
         if failed {
             before = before.child(failure_line(p, trial, s.data.now_unix).max_w(MEASURE));
         }
@@ -1919,7 +2228,16 @@ fn step_row(s: &App, p: Paint, i: usize, selection: usize) -> El {
         }
         step_line = col().w_full().child(before).child(step_line);
     }
-    step_line.key(row_key(i))
+    // A whisper of hover says the turn can be pressed; the selection is the spine's to show.
+    let step_line = if on {
+        step_line
+    } else {
+        step_line.hover(p.text().alpha(0.022))
+    };
+    step_line
+        .press(p.text().alpha(0.04))
+        .on_press(move |s: &mut App, tx: &mut Tx| press_step(s, i, tx))
+        .key(row_key(i))
 }
 
 /// A step the harness has opened and the model has not filled in: never an empty row.
@@ -2073,20 +2391,6 @@ fn call_summary(call: &ToolCall) -> String {
         .find_map(|key| call.arguments.get(*key))
         .map(data::value_text)
         .unwrap_or_else(|| data::call_args(&call.arguments))
-}
-
-/// `src` from just above its first match, when that match would fall below a cut at `max` lines.
-fn excerpt(src: &str, terms: &Terms, max: usize) -> Option<String> {
-    if terms.is_empty() {
-        return None;
-    }
-    let at = src.lines().position(|l| terms.any_in(l))?;
-    if at < max {
-        return None;
-    }
-    let skip = if max == 1 { at } else { at - 1 };
-    let rest: Vec<&str> = src.lines().skip(skip).take(max).collect();
-    Some(format!("… {skip} lines above\n{}", rest.join("\n")))
 }
 
 /// Every line whole, wrapped rather than cut.
@@ -2732,6 +3036,131 @@ mod tests {
         rt.frame(1.0 / 60.0);
     }
 
+    /// A step that calls `tool` with `args` and is answered with `out`.
+    fn called(id: u64, tool: &str, args: serde_json::Value, out: &str) -> AtifStep {
+        let mut step = AtifStep::new(id, StepKind::ToolCall, "");
+        step.tool_calls = vec![ToolCall {
+            tool_call_id: format!("c{id}"),
+            function_name: tool.into(),
+            arguments: args,
+            ..Default::default()
+        }];
+        step.observation = Some(tb_core::Observation {
+            results: vec![tb_core::ObservationResult {
+                source_call_id: Some(format!("c{id}")),
+                content: out.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        step
+    }
+
+    #[test]
+    fn each_tool_is_drawn_in_its_own_idiom_and_never_as_raw_arguments() {
+        use serde_json::json;
+        let mut rt = demo();
+        let (r, t) = rt.state.traj.trial.unwrap();
+        rt.update(|s, _| {
+            let mut failed = called(
+                1,
+                "shell",
+                json!({"command": "make test", "timeout": 120}),
+                "boom",
+            );
+            failed.observation.as_mut().unwrap().results[0]
+                .fields
+                .insert("extra".into(), json!({"exit_code": 2, "duration_ms": 143}));
+            s.data.runs[r].trials[t].steps = vec![
+                failed,
+                called(
+                    2,
+                    "read",
+                    json!({"path": "/w/app.py"}),
+                    "Read file /w/app.py, lines 4-5\n4: def f():\n5:     return 1",
+                ),
+                called(
+                    3,
+                    "edit",
+                    json!({"path": "/w/app.py", "oldString": "a\nb", "newString": "a\nB\nc"}),
+                    "Edited app.py (1 replacement)",
+                ),
+                called(
+                    4,
+                    "grep",
+                    json!({"pattern": "needle", "path": "src"}),
+                    "src/a.rs:3:let needle = 1;\nsrc/b.rs:9:needle()",
+                ),
+                called(
+                    5,
+                    "write",
+                    json!({"path": "/w/new.py", "content": "x = 1\ny = 2\n"}),
+                    "Wrote file",
+                ),
+                called(
+                    6,
+                    "todowrite",
+                    json!({"todos": ["one"], "mode": "plan"}),
+                    "saved",
+                ),
+            ];
+        });
+        rt.frame(0.0);
+        let step = |i: usize, copy: &str| says(&rt, &format!("step-{i}"), copy);
+        // A shell call is its command, its exit and its time; the output is terminal text.
+        assert!(step(0, "$ make test") && step(0, "exit 2") && step(0, "143 ms"));
+        assert!(step(0, "timeout 120") && says(&rt, "out-0", "boom"));
+        // A read is numbered code under its path and range.
+        assert!(step(1, "/w/app.py") && step(1, "lines 4\u{2013}5"));
+        assert!(step(1, "def f():") && step(1, "4") && !step(1, "Read file") && !step(1, "4: "));
+        // An edit is a diff with its counts, and its answer a receipt.
+        assert!(step(2, "+2") && step(2, "\u{2212}1") && step(2, "B"));
+        assert!(step(2, "Edited app.py (1 replacement)"));
+        // A search is its pattern, a tally, and match rows.
+        assert!(step(3, "needle  in src") && step(3, "2 matches"));
+        assert!(step(3, "src/a.rs:3") && step(3, "let needle = 1;"));
+        assert!(step(4, "/w/new.py") && step(4, "written") && step(4, "y = 2"));
+        // A tool with no idiom still gets a card with its name and arguments.
+        assert!(step(5, "todowrite") && step(5, "mode plan") && step(5, "saved"));
+        for i in 0..6 {
+            for raw in [
+                "OBSERVATION",
+                "Observation",
+                "oldString",
+                "newString",
+                "{\"",
+            ] {
+                assert!(!step(i, raw), "step {i} shows {raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn stepping_opens_each_turn_at_its_top_and_the_spine_follows_the_selection() {
+        let mut rt = demo();
+        let (r, t) = rt.state.traj.trial.unwrap();
+        rt.update(|s, _| {
+            let tall = "line\n".repeat(30);
+            s.data.runs[r].trials[t].steps = (1..=6)
+                .map(|id| called(id, "shell", serde_json::json!({"command": "seq 30"}), &tall))
+                .collect();
+        });
+        rt.frame(0.0);
+        let top = |rt: &Runtime<App>, key: &str| drawn(rt, key).map(|e| e.rect[1]);
+        let page = top(&rt, "step-0").unwrap();
+        for i in 1..4 {
+            press(&mut rt, Press::Down);
+            rt.frame(1.0 / 60.0);
+            assert_eq!(selected(&rt.state), i);
+            let at = top(&rt, &row_key(i)).unwrap();
+            assert!(
+                (at - page).abs() < 1.0,
+                "step {i} opens at {at}, not {page}"
+            );
+            assert!(drawn(&rt, &format!("{}/selection", row_key(i))).is_some());
+        }
+    }
+
     #[test]
     fn prompt_preserves_launch_text_mods_and_file_coverage() {
         let mut rt = demo();
@@ -2876,8 +3305,10 @@ mod tests {
             steps[2].observation.as_mut().unwrap().results[0].content = long.clone().into();
         });
         rt.frame(0.0);
-        assert!(says(&rt, "step-0", "Harness:"));
-        assert!(says(&rt, "step-0", "argv:"));
+        // The launch context is one quiet line; the argv stays on the Prompt tab.
+        assert!(says(&rt, "step-0", "TASK BRIEF"));
+        assert!(says(&rt, "launch", "docker"));
+        assert!(!says(&rt, "step-0", "argv"));
         press(&mut rt, Press::Down);
         let msg = message_text(&rt.state.data.runs[r].trials[t].steps[1]);
         assert!(says(&rt, "step-1", msg.split_whitespace().last().unwrap()));
@@ -2917,7 +3348,7 @@ mod tests {
                 rec.error = None;
             });
             rt.frame(0.0);
-            assert!(says(&rt, "failure-line", "cancelled"));
+            assert!(says(&rt, "failure-line", "Cancelled"));
         }
     }
 
@@ -2975,6 +3406,9 @@ mod tests {
         });
         rt.frame(0.0);
         assert!(says(&rt, "step-0", "Show all 41 lines"));
+        // The way to the rest stands where the preview ends.
+        rt.update(|_, tx| tx.scroll_key_to("show-all-0-0", 40.0));
+        rt.frame(1.0 / 60.0);
         click(&mut rt, "show-all-0-0");
         assert!(says(&rt, "step-0", "last line"));
         rt.update(|s, _| s.traj.open(r, t, false));
@@ -3547,7 +3981,10 @@ mod tests {
             s.traj.tab = Tab::Diff;
         });
         rt.frame(0.0);
-        assert!(says(&rt, "workspace-diff", "+after"));
+        // A diff row is its sign and its line, side by side.
+        assert!(says(&rt, "workspace-diff", "after"));
+        assert!(says(&rt, "workspace-diff", "before"));
+        assert!(says(&rt, "workspace-diff", "+"));
         assert!(!says(&rt, "workspace-diff", "encoded"));
         click(&mut rt, "binary-files");
         assert!(says(&rt, "workspace-diff", "encoded"));

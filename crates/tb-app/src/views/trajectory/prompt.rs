@@ -1,6 +1,8 @@
 //! Resolve only the preamble: a later user turn is never the task definition.
+use super::content::{self, Voice};
 use super::{
-    App, Color, El, Paint, Tab, Trial, Tx, col, current, message_text, page, row, text, ui,
+    App, Color, El, Paint, Tab, Terms, Trial, Tx, cards, col, current, message_text, page, row,
+    set_tab, text, ui,
 };
 use rune_ui::{Button, ButtonSize, Toast};
 use tb_core::{AtifStep, ModelContext, StepSource};
@@ -258,44 +260,203 @@ pub(super) fn view(s: &App, p: Paint, trial: &Trial) -> El {
     page(p, trial, Tab::Prompt, body)
 }
 
-pub(super) fn system(p: Paint, step: &AtifStep, message: &str) -> El {
-    let mut c = col().w_full().gap(7.0);
-    if let Some(ctx) = step
-        .fields
-        .get("model_context")
-        .and_then(|v| serde_json::from_value::<ModelContext>(v.clone()).ok())
-    {
-        // Forward-compatible records may use non-ASCII identifiers; the ATIF
-        // digest summary assumes an ASCII hash when abbreviating it.
-        let mut ctx = ctx;
-        let digest = ctx.mod_digest.take_if(|d| !d.is_ascii());
-        let summary = ctx.render_summary();
-        if !message.is_empty() && message != summary {
-            c = c.child(super::content::prose(p, message, p.text()));
-        }
-        let environment = summary
-            .split_once("Instructions overlay:\n")
-            .map_or(summary.as_str(), |(head, _)| head);
-        c = c.child(mono(p, environment.trim_end().to_owned(), p.text()));
-        if let Some(digest) = digest.or(ctx.mod_digest) {
-            c = c.child(mono(p, format!("Digest: {digest}"), p.muted()));
-        }
-        if !ctx.argv.is_empty() {
-            c = c.child(mono(
-                p,
-                format!("argv: {}", serde_json::json!(ctx.argv)),
-                p.muted(),
-            ));
-        }
-        if let Some(overlay) = ctx.instructions_overlay {
-            c = c.child(super::content::prose(p, &overlay, p.text()));
-        }
-    } else {
-        c = c.child(super::content::prose(p, message, p.text()));
-    }
-    c
+/// Which of a brief's two recorded steps a row draws. The launch context and the instruction
+/// are separate steps, so they are separate rows, cut to meet as one card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Part {
+    Whole,
+    /// The heading and the launch context; the instruction follows in the next row.
+    Top,
+    Bottom,
 }
 
+fn context(step: &AtifStep) -> Option<ModelContext> {
+    serde_json::from_value(step.fields.get("model_context")?.clone()).ok()
+}
+
+/// What the attempt was launched with, in a line: `opencode 2.6.7 · docker · 11 starter files`.
+fn launch_line(trial: &Trial, ctx: Option<&ModelContext>) -> String {
+    let rec = &trial.rec;
+    let Some(c) = ctx else {
+        let mut parts = vec![
+            rec.harness.clone(),
+            ui::short_model(&rec.model).to_owned(),
+            rec.engine_kind.clone(),
+        ];
+        if !matches!(rec.mod_name.as_str(), "" | "none") {
+            parts.push(format!("mod {}", rec.mod_name));
+        }
+        parts.retain(|part| !part.is_empty());
+        return parts.join(" \u{b7} ");
+    };
+    let mut parts = vec![
+        format!("{} {}", c.harness, c.harness_version)
+            .trim()
+            .to_owned(),
+        ui::short_model(&c.model).to_owned(),
+        c.engine.clone(),
+    ];
+    let files = c.workspace_files_total.unwrap_or(c.workspace_files.len());
+    if files > 0 {
+        parts.push(format!(
+            "{files} starter file{}",
+            if files == 1 { "" } else { "s" }
+        ));
+    }
+    if let Some(spec) = c.mod_spec.as_ref().filter(|m| !m.is_empty()) {
+        parts.push(format!("mod {spec}"));
+    }
+    if c.instructions_overlay.is_some() {
+        parts.push("instructions overlay".to_owned());
+    }
+    parts.retain(|part| !part.is_empty());
+    parts.join(" \u{b7} ")
+}
+
+fn link(p: Paint, key: String, label: &str, help: &str) -> El {
+    ui::tactile(
+        row()
+            .key(key)
+            .h(24.0)
+            .px(6.0)
+            .center_y()
+            .role("button")
+            .label(label.to_owned())
+            .help(help.to_owned()),
+        p,
+    )
+    .child(
+        text(label.to_owned())
+            .font(ui::sans(p, 12.0, 550.0))
+            .color(p.muted())
+            .nowrap(),
+    )
+}
+
+/// The task brief: the instruction as the document it is, under what it was launched with.
+pub(super) fn brief(s: &App, p: Paint, trial: &Trial, key: &str, part: Part, terms: &Terms) -> El {
+    let prompt = resolve(s, trial);
+    let ctx = prompt.system.and_then(context);
+    let surf = cards::surf(p);
+    let hair = p.hair.max(0.5);
+    let rule = || rune::el().w_full().h(hair).fill(surf.line).a11y_hidden();
+    let fill = if p.dark() {
+        p.spec.bg_panel
+    } else {
+        p.spec.bg_card
+    };
+    let mut card = col().key("brief").w_full().fill(fill);
+    if part != Part::Bottom {
+        let tag = if prompt.instruction.is_none() {
+            "Prompt unavailable"
+        } else if prompt.inferred {
+            "From task definition"
+        } else {
+            "Recorded at launch"
+        };
+        card = card
+            .child(
+                row()
+                    .w_full()
+                    .h(38.0)
+                    .pl(18.0)
+                    .pr(10.0)
+                    .gap(12.0)
+                    .center_y()
+                    .child(ui::eyebrow(p, "Task brief").color(p.text()))
+                    .child(ui::word(p, tag, p.muted()))
+                    .child(rune::el().grow(1.0))
+                    .child(
+                        link(
+                            p,
+                            format!("copy-brief-{key}"),
+                            "Copy",
+                            "Copy instruction.md  C",
+                        )
+                        .on_press(copy),
+                    )
+                    .child(
+                        link(
+                            p,
+                            format!("show-prompt-{key}"),
+                            "Context [P]",
+                            "Open prompt (P)",
+                        )
+                        .on_press(|s: &mut App| set_tab(s, "prompt")),
+                    ),
+            )
+            .child(rule())
+            .child(
+                row().key("launch").w_full().px(18.0).py(8.0).child(
+                    text(launch_line(trial, ctx.as_ref()))
+                        .font(ui::fig(p, 11.5))
+                        .color(p.muted())
+                        .wrap()
+                        .w_full()
+                        .selectable(true),
+                ),
+            );
+        // A system message that is not just the launch summary is the model's to read too.
+        if let Some(sys) = prompt.system {
+            let said = message_text(sys);
+            let summary = ctx.as_ref().map(ModelContext::render_summary);
+            if !said.trim().is_empty() && ctx.is_none() && summary.as_deref() != Some(&said) {
+                card = card.child(rule()).child(
+                    col()
+                        .w_full()
+                        .px(20.0)
+                        .py(14.0)
+                        .gap(5.0)
+                        .child(ui::eyebrow(p, "System"))
+                        .child(content::set(p, &said, Voice::thought(p), terms)),
+                );
+            }
+        }
+    }
+    if part != Part::Top {
+        if part == Part::Whole {
+            card = card.child(rule());
+        }
+        card = card.child(
+            col()
+                .w_full()
+                .px(20.0)
+                .pt(18.0)
+                .pb(10.0)
+                .child(match &prompt.instruction {
+                    Some(src) => content::set(p, src, Voice::speech(p), terms),
+                    None => text("No launch prompt or matching task definition is available.")
+                        .font(ui::sans(p, 13.5, 400.0))
+                        .color(p.muted())
+                        .wrap()
+                        .w_full(),
+                }),
+        );
+    } else {
+        card = card.child(rule());
+    }
+    let r = p.round(p.m.radii.lg);
+    match part {
+        Part::Whole => card.radius(r).clip_rounded(r).border(hair, surf.line),
+        Part::Top => card
+            .corners([r, r, 0.0, 0.0])
+            .border_sides([hair, hair, 0.0, hair], surf.line),
+        Part::Bottom => card
+            .corners([0.0, 0.0, r, r])
+            .border_sides([0.0, hair, hair, hair], surf.line),
+    }
+}
+
+/// A system turn after the first: context handed to the model mid-run.
+pub(super) fn system(p: Paint, message: &str, terms: &Terms) -> El {
+    col()
+        .w_full()
+        .gap(5.0)
+        .child(ui::eyebrow(p, "System"))
+        .child(content::set(p, message, Voice::thought(p), terms))
+}
+
+/// The brief for an attempt whose trace never recorded one, from its task definition.
 pub(super) fn fallback(s: &App, p: Paint, trial: &Trial) -> Option<El> {
     let has_system = trial
         .steps
@@ -308,12 +469,6 @@ pub(super) fn fallback(s: &App, p: Paint, trial: &Trial) -> Option<El> {
     {
         return None;
     }
-    let prompt = resolve(s, trial);
-    Some(
-        col()
-            .w_full()
-            .gap(6.0)
-            .child(ui::eyebrow(p, "Task instruction · from task definition"))
-            .child(super::content::prose(p, &prompt.instruction?, p.text())),
-    )
+    resolve(s, trial).instruction?;
+    Some(brief(s, p, trial, "task", Part::Whole, &Terms::parse("")))
 }

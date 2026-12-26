@@ -484,14 +484,15 @@ fn every_trajectory_tab_opens_as_tab_does() {
 }
 
 #[test]
-fn both_preamble_links_open_the_same_prompt_without_toggling_expansion() {
+fn the_brief_link_opens_the_prompt_without_toggling_expansion() {
     let mut rt = at(View::Trajectory);
+    // The launch context and the instruction are one card with one way to the Prompt tab.
+    click(&mut rt, "show-prompt-0");
+    assert_eq!(rt.state.traj.tab, Tab::Prompt);
+    assert!(!rt.state.traj.expanded);
+    assert!(shown(&rt, "prompt-task"));
+    click(&mut rt, "traj-tabs/tab-timeline");
     for i in 0..2 {
-        click(&mut rt, &format!("show-prompt-{i}"));
-        assert_eq!(rt.state.traj.tab, Tab::Prompt);
-        assert!(!rt.state.traj.expanded);
-        assert!(shown(&rt, "prompt-task"));
-        click(&mut rt, "traj-tabs/tab-timeline");
         click(&mut rt, &format!("step-{i}"));
         if i == 1 {
             click(&mut rt, "step-1");
