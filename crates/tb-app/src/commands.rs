@@ -108,6 +108,7 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
         out.push(
             needs_tbd(
                 PaletteItem::new("resume", "Resume the selected run", "Bench")
+                    .keys(&["Shift", "R"])
                     .subtitle("Confirm in Runs to retry unfinished and failed trials"),
             )
             .aliases(&["retry", "restart"]),

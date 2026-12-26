@@ -58,7 +58,7 @@ const SEED: u64 = 4740;
 /// Prefer a sweep over a smoke test, then the selected candidate, then recency.
 pub(crate) fn auto_select(s: &mut State) {
     let mut scored: Vec<_> = (0..s.data.runs.len())
-        .filter(|&i| labels::scored(s, i) > 0)
+        .filter(|&i| s.run_visible(i) && labels::scored(s, i) > 0)
         .collect();
     scored.sort_by_cached_key(|&i| {
         let rows = s.records(i);
@@ -162,13 +162,20 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
                 s.run = row;
             }
         } else {
-            if key.matches("j") || key.matches("down") {
-                row = (row + 1) % n;
+            let delta = if key.matches("j") || key.matches("down") {
+                1
+            } else if key.matches("k") || key.matches("up") {
+                n - 1
+            } else {
+                0
+            };
+            for _ in 0..n {
+                row = (row + delta) % n;
+                if s.run_visible(row) {
+                    break;
+                }
             }
-            if key.matches("k") || key.matches("up") {
-                row = (row + n - 1) % n;
-            }
-            o.picker = Some((a, row.min(n - 1)));
+            s.comparison.picker = Some((a, row.min(n - 1)));
             return true;
         }
     } else if key.matches("a") || key.matches("b") {
@@ -254,20 +261,25 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     let o = &s.comparison;
     if let Some((a, row)) = o.picker {
         let room = height.saturating_sub(2);
-        let start = row
+        let visible: Vec<_> = (0..runs.len()).filter(|&i| s.run_visible(i)).collect();
+        let start = visible
+            .iter()
+            .position(|&i| i == row)
+            .unwrap_or_default()
             .saturating_sub(room / 2)
-            .min(runs.len().saturating_sub(room));
+            .min(visible.len().saturating_sub(room));
         let mut lines = vec![
             vec![(
                 format!(
-                    "Choose run {}    passed / scored    ↑ ↓ move    Enter select    Esc cancel",
+                    "Choose run {}    j/k move    Enter select    Esc cancel",
                     if a { "A" } else { "B" }
                 ),
                 p.muted,
             )],
             vec![],
         ];
-        for (i, r) in runs.iter().enumerate().skip(start).take(room) {
+        for &i in visible.iter().skip(start).take(room) {
+            let r = &runs[i];
             let side = if i == s.base {
                 "A"
             } else if i == s.run {
@@ -279,13 +291,13 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
             let records = s.records(i);
             let n = labels::scored(s, i);
             let score = if n == 0 {
-                "unscored".to_owned()
+                "—".to_owned()
             } else {
                 let passed = records
                     .iter()
                     .filter(|t| t.status == TrialStatus::Passed)
                     .count();
-                format!("{passed}/{n}  {:>3.0}%", 100. * passed as f64 / n as f64)
+                format!("{:>3.0}%", 100. * passed as f64 / n as f64)
             };
             let mut title = labels::title(s, i);
             if let Some(first) = records.first()
@@ -296,16 +308,12 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
             }
             lines.push(vec![(
                 fit(
-                    &format!(
-                        "{mark} {side}  {score:>15}  #{:<3} {:<9}  {title}",
-                        i + 1,
-                        r.status.as_str()
-                    ),
+                    &format!("{mark} {side}  {score:>6}  #{:<3}  {title}", i + 1),
                     width,
                 ),
                 if i == row {
                     p.accent
-                } else if n == 0 {
+                } else if n == 0 || r.status != tb_core::RunStatus::Completed {
                     p.muted
                 } else {
                     p.ink
@@ -350,7 +358,7 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
             candidate,
             vec![(
                 "No shared scored tasks. Choose a different run with a or b.".into(),
-                p.warn,
+                p.muted,
             )],
         ];
     }
@@ -383,7 +391,7 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     let color = if b.delta < 0. {
         p.fail
     } else if b.delta > 0. {
-        p.pass
+        p.muted
     } else {
         p.ink
     };
@@ -466,9 +474,9 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     let mut first = 0;
     for (label, count, color) in [
         ("Regressions", d.regressions, p.fail),
-        ("Improvements", d.improvements, p.pass),
+        ("Improvements", d.improvements, p.muted),
         ("Lower rates · same verdict", summary.lower, p.fail),
-        ("Higher rates · same verdict", summary.higher, p.pass),
+        ("Higher rates · same verdict", summary.higher, p.muted),
         (
             "Unchanged rates",
             d.tasks.len() - flips - summary.lower - summary.higher,
@@ -633,7 +641,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join("\n");
                 if picker.is_some() {
-                    assert!(text.contains("1/1") && text.contains("2 tasks"), "{text}");
+                    assert!(text.contains("100%") && text.contains("2 tasks"), "{text}");
                 } else {
                     assert!(
                         text.contains("1 lower rate · 1 verdict flip")

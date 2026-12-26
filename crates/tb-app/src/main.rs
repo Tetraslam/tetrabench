@@ -3,6 +3,7 @@
 //! ```text
 //! tb-app                      connect to tbd at $TB_DAEMON or 127.0.0.1:4740
 //! tb-app --demo               the built-in fixture, no daemon
+//! tb-app --workspace trajectory  open a live workspace without loading a fixture
 //! tb-app --scene pareto --light --width 1440 --height 900 --out DIR
 //!                             render headlessly to DIR/frame_*.png; no window opens
 //! tb-app --messy --scene diff --out DIR
@@ -54,6 +55,7 @@ fn parse(args: Vec<String>) -> (Launch, Vec<String>) {
                     .and_then(rune_ui::DirectionTheme::from_id)
             }
             "--daemon" => launch.daemon = value(&mut it),
+            "--workspace" => launch.workspace = value(&mut it).as_deref().and_then(View::from_key),
             "--width" => w = value(&mut it).and_then(|v| v.parse::<f32>().ok()),
             "--height" => h = value(&mut it).and_then(|v| v.parse::<f32>().ok()),
             // A scene is a state of the fixture.
@@ -111,6 +113,10 @@ fn spec() -> AppSpec<App> {
         min_size: Some(MIN),
         scenes: &[
             ("runs", |s| scene_view(s, View::Runs)),
+            ("run-info", |s| {
+                scene_view(s, View::Runs);
+                views::on_key(s, app::Press::Char('i'), &mut Tx::default());
+            }),
             ("messy", |s| {
                 s.load_fixture(demo::messy());
                 scene_view(s, View::Runs);
@@ -123,13 +129,36 @@ fn spec() -> AppSpec<App> {
                         tb_core::RunStatus::Cancelled | tb_core::RunStatus::Failed
                     )
                 }) {
-                    s.select_run(i);
+                    s.reveal_run(i);
                 } else {
                     s.cancel_selected(&mut Tx::default());
                 }
                 s.resume_selected(&mut Tx::default());
             }),
             ("trajectory", |s| scene_view(s, View::Trajectory)),
+            ("prompt", |s| {
+                scene_view(s, View::Trajectory);
+                if let Some(r) = s
+                    .data
+                    .runs
+                    .iter()
+                    .position(|run| run.mod_name == "dotagents" && !run.trials.is_empty())
+                {
+                    s.select_run(r);
+                    s.traj.open(r, 0, false);
+                }
+                s.traj.tab = views::trajectory::Tab::Prompt;
+            }),
+            ("trajectory-task", |s| {
+                scene_view(s, View::Trajectory);
+                s.traj.step = 1;
+                s.traj.expanded = true;
+            }),
+            ("trajectory-tool", |s| {
+                scene_view(s, View::Trajectory);
+                s.traj.step = 2;
+                s.traj.expanded = true;
+            }),
             ("verifier", |s| {
                 scene_view(s, View::Trajectory);
                 s.traj.tab = views::trajectory::Tab::Verifier;

@@ -150,6 +150,7 @@ fn a_rail_row_selects_its_run_as_j_does() {
 fn a_matrix_heading_selects_its_run() {
     let mut rt = at(View::Runs);
     assert!(!shown(&rt, "mhead-0"));
+    click(&mut rt, "run-info");
     click(&mut rt, "matrix-compare");
     click(&mut rt, "mhead-1");
     assert_ne!(rt.state.runs.run, 0);
@@ -180,7 +181,7 @@ fn a_task_row_opens_its_trial_as_enter_does_and_esc_returns() {
 }
 
 #[test]
-fn rail_enter_opens_the_marked_row_even_when_the_sort_changes() {
+fn rail_enter_marks_the_first_actionable_row_and_enter_opens_it() {
     let mut app = App::demo();
     app.load_fixture(crate::demo::messy());
     let completed = app
@@ -191,10 +192,9 @@ fn rail_enter_opens_the_marked_row_even_when_the_sort_changes() {
         .unwrap();
     app.select_run(completed);
     let mut rt = open(app);
-    for sort in 0..2 {
-        if sort == 1 {
-            type_keys(&mut rt, "s");
-        }
+    for _ in 0..2 {
+        assert!(press(&mut rt, &key(Key::Enter)));
+        assert_eq!(rt.state.runs.pane, Pane::Matrix);
         let task = rt
             .state
             .data
@@ -212,12 +212,10 @@ fn rail_enter_opens_the_marked_row_even_when_the_sort_changes() {
         let wash = row()
             .position(|e| e.path.ends_with("/select-wash"))
             .unwrap();
-        for label in [task.as_str(), rt.state.data.suite_of(&task)] {
-            let ink = row()
-                .position(|e| e.text.as_deref() == Some(label))
-                .unwrap();
-            assert!(wash < ink, "selection must paint beneath {label}");
-        }
+        let ink = row()
+            .position(|e| e.text.as_deref() == Some(&task))
+            .unwrap();
+        assert!(wash < ink, "selection must paint beneath {task}");
         assert!(press(&mut rt, &key(Key::Enter)));
         let (r, i) = rt.state.traj.trial.unwrap();
         assert_eq!(r, completed);
@@ -251,11 +249,13 @@ fn every_attempt_on_a_failed_task_opens_the_exact_rollout() {
     let trials: Vec<_> = run.trials_for(task).map(|(i, _)| i).collect();
     assert_eq!(trials.len(), 3);
     let mut rt = open(app);
-    for i in trials {
-        click(&mut rt, &format!("attempt-{index}-{i}"));
-        assert_eq!(rt.state.view, View::Trajectory);
-        assert_eq!(rt.state.traj.trial, Some((index, i)));
-        assert!(press(&mut rt, &key(Key::Escape)));
+    for target in ["attempt", "tick"] {
+        for &i in &trials {
+            click(&mut rt, &format!("{target}-{index}-{i}"));
+            assert_eq!(rt.state.view, View::Trajectory);
+            assert_eq!(rt.state.traj.trial, Some((index, i)));
+            assert!(press(&mut rt, &key(Key::Escape)));
+        }
     }
 }
 
@@ -264,9 +264,8 @@ fn an_active_strip_row_opens_its_live_stream() {
     let mut app = App::demo();
     app.load_fixture(crate::demo::messy());
     let (r, t) = live_trial(&app);
-    let id = app.data.runs[r].trials[t].rec.trial_id.clone();
     let mut rt = open(app);
-    click(&mut rt, &format!("active-{id}"));
+    click(&mut rt, &format!("tick-{r}-{t}"));
     assert_eq!(rt.state.traj.trial, Some((r, t)));
     assert!(rt.state.traj.follow);
 }
@@ -275,7 +274,7 @@ fn an_active_strip_row_opens_its_live_stream() {
 fn a_resume_confirmation_belongs_to_one_run_and_demo_never_submits() {
     let mut app = App::demo();
     app.load_fixture(crate::demo::messy());
-    app.select_run(0);
+    app.reveal_run(0);
     let mut rt = open(app);
     click(&mut rt, "resume-run");
     assert!(rt.state.resume.is_armed());
@@ -449,7 +448,7 @@ fn trajectory_details_are_optional_and_preserve_the_selected_step() {
         assert!(!says(&rt, "cache read"));
         assert_eq!(rt.state.traj.trial, trial);
         assert_eq!(rt.state.traj.step, 2);
-        assert!(barred(&rt, "step-2"));
+        assert!(shown(&rt, "step-2/selection"));
     }
 }
 
@@ -457,6 +456,7 @@ fn trajectory_details_are_optional_and_preserve_the_selected_step() {
 fn every_trajectory_tab_opens_as_tab_does() {
     let (mut mouse, mut keys) = (at(View::Trajectory), at(View::Trajectory));
     for (id, tab) in [
+        ("prompt", Tab::Prompt),
         ("verifier", Tab::Verifier),
         ("diff", Tab::Diff),
         ("logs", Tab::Logs),
@@ -484,13 +484,36 @@ fn every_trajectory_tab_opens_as_tab_does() {
 }
 
 #[test]
+fn both_preamble_links_open_the_same_prompt_without_toggling_expansion() {
+    let mut rt = at(View::Trajectory);
+    for i in 0..2 {
+        click(&mut rt, &format!("show-prompt-{i}"));
+        assert_eq!(rt.state.traj.tab, Tab::Prompt);
+        assert!(!rt.state.traj.expanded);
+        assert!(shown(&rt, "prompt-task"));
+        click(&mut rt, "traj-tabs/tab-timeline");
+        click(&mut rt, &format!("step-{i}"));
+        if i == 1 {
+            click(&mut rt, "step-1");
+        }
+        assert!(rt.state.traj.expanded);
+        click(&mut rt, &format!("step-{i}"));
+        assert!(!rt.state.traj.expanded);
+    }
+}
+
+#[test]
 fn a_step_selects_and_pressing_it_again_opens_its_output_as_enter_does() {
     let (mut mouse, mut keys) = (at(View::Trajectory), at(View::Trajectory));
     for i in 1..4 {
+        mouse.update(move |_, tx| tx.scroll_key_to(format!("step-{i}"), 0.));
+        mouse.frame(DT);
+        mouse.settle_all();
+        mouse.frame(DT);
         click(&mut mouse, &format!("step-{i}"));
         type_keys(&mut keys, "j");
         assert_eq!(mouse.state.traj.step, i);
-        assert!(barred(&mouse, &format!("step-{i}")));
+        assert!(shown(&mouse, &format!("step-{i}/selection")));
         assert_eq!(state(&mouse), state(&keys));
     }
     for open in [true, false] {
@@ -607,7 +630,7 @@ fn a_rollout_row_opens_its_rollout_as_the_brackets_do() {
         click_in(&mut mouse, "rollouts", &format!("rollout-{i}"));
         assert!(press(&mut keys, &ch(by)));
         assert_eq!(mouse.state.traj.trial, Some((run, i)));
-        assert!(barred(&mouse, &format!("rollout-{i}")));
+        assert!(shown(&mouse, &format!("rollout-{i}/selection")));
         assert_eq!(state(&mouse), state(&keys));
         // The header names what was opened, and its steps are the ones drawn.
         let t = &mouse.state.data.runs[run].trials[i];
@@ -1165,10 +1188,7 @@ fn controls(app: &App) -> Vec<(View, String)> {
     let engine = &app.data.engines.rows[app.data.engines.rows.len() - 1].kind;
     vec![
         (View::Runs, format!("run-{last}")),
-        (
-            View::Runs,
-            format!("active-{}", runs[0].trials[trial].rec.trial_id),
-        ),
+        (View::Runs, format!("tick-0-{trial}")),
         (View::Runs, live_pill(app)),
         (View::Runs, format!("live-{live}")),
         (View::Trajectory, "step-1".into()),
@@ -1580,6 +1600,7 @@ fn a_typed_selector_is_a_target_as_it_stands() {
     click(&mut rt, "suite-chip-all");
     click(&mut rt, "suite-chip-all");
     assert!(rt.state.new_run.targets().is_empty());
+    click(&mut rt, crate::overlays::FILTER_INPUT);
     type_text(&mut rt, "./benchmarks/mine/new-task");
     assert_eq!(rt.state.new_run.targets(), ["./benchmarks/mine/new-task"]);
     assert!(says(&rt, "runs as typed"));

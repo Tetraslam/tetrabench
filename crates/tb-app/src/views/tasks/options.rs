@@ -145,6 +145,37 @@ fn scan(s: &mut App, tx: &mut Tx) {
     }
 }
 
+pub(super) fn toggle_open(s: &mut App, tx: &mut Tx) {
+    s.tasks.options.open ^= true;
+    if s.tasks.options.open {
+        tx.focus_next_in("studio-settings", true);
+    } else {
+        tx.blur();
+    }
+}
+
+/// Keep Rune's native picker for mouse, typeahead, Enter and Escape. Intercept
+/// navigation before typeahead so `j` and `k` move the same highlight as arrows.
+pub(in crate::views) fn picker_keys(
+    layer: &mut Vec<El>,
+    key: &'static str,
+    items: Vec<PickerOption>,
+    access: impl Fn(&mut App) -> &mut PickerState + 'static,
+) {
+    if let Some(list) = layer.pop() {
+        layer.push(list.on_key_preview(move |s: &mut App, ev, tx| {
+            let picker = access(s);
+            match crate::app::press_of(ev) {
+                Some(Press::Down | Press::Right) => picker.select_next(&items),
+                Some(Press::Up | Press::Left) => picker.select_prev(&items),
+                _ => return false,
+            };
+            tx.scroll_into_view(rune_ui::picker::option_key(key, picker.highlighted()));
+            true
+        }));
+    }
+}
+
 pub(super) fn toggle(s: &App, p: Paint) -> El {
     let o = &s.tasks.options;
     let changed = o.filtered(s.tasks.miner)
@@ -164,7 +195,7 @@ pub(super) fn toggle(s: &App, p: Paint) -> El {
     .size(ButtonSize::Small)
     .tone(ButtonTone::Ghost)
     .active(s.tasks.options.open)
-    .on_press(|s: &mut App| s.tasks.options.open ^= true)
+    .on_press_tx(toggle_open)
     .build(p)
 }
 
@@ -186,7 +217,7 @@ pub(super) fn controls(s: &App, p: Paint, layer: &mut Vec<El>) -> Option<El> {
                 .map(|v| PickerOption::new(v, v)),
         );
         let c = read(o);
-        Picker::new(
+        let trigger = Picker::new(
             key,
             &items,
             Some(&c.value),
@@ -195,10 +226,65 @@ pub(super) fn controls(s: &App, p: Paint, layer: &mut Vec<El>) -> Option<El> {
         )
         .label(label)
         .on_choose(move |s, id, _| id.clone_into(&mut write(&mut s.tasks.options).value))
-        .build(p, layer)
+        .build(p, layer);
+        if c.picker.is_open() {
+            picker_keys(layer, key, items, move |s| {
+                &mut write(&mut s.tasks.options).picker
+            });
+        }
+        trigger
     };
     let line = || row().w_full().flex_wrap().center_y().gap(8.).px(PAD);
-    let mut panel = col().key("studio-settings").w_full().gap(6.).pb(8.);
+    let mut panel = col()
+        .key("studio-settings")
+        .w_full()
+        .gap(10.)
+        .pb(12.)
+        .on_key_preview(|s: &mut App, ev, tx| {
+            if tx.text_focused() {
+                if tx.focus_within("mine-score") || tx.focus_within("mine-limit") {
+                    return false;
+                }
+                match ev.key {
+                    rune::Key::Tab if ev.mods.shift => {
+                        tx.focus_previous_in("studio-settings", true)
+                    }
+                    rune::Key::Tab if tx.focus_within("mine-output") => {
+                        tx.focus_next_in("studio-settings", true)
+                    }
+                    rune::Key::Tab | rune::Key::Enter | rune::Key::Escape => toggle_open(s, tx),
+                    _ => return false,
+                }
+                return true;
+            }
+            let press = crate::app::press_of(ev);
+            match press {
+                Some(Press::Left | Press::Right)
+                    if matches!(tx.focused(), Some("mine-score" | "mine-limit")) =>
+                {
+                    let (n, step) = if tx.focused() == Some("mine-score") {
+                        (&mut s.tasks.options.score, 0.01)
+                    } else {
+                        (&mut s.tasks.options.limit, 1.)
+                    };
+                    n.set(
+                        n.value()
+                            + if press == Some(Press::Left) {
+                                -step
+                            } else {
+                                step
+                            },
+                    );
+                }
+                Some(Press::Down | Press::Tab | Press::Right) => {
+                    tx.focus_next_in("studio-settings", true)
+                }
+                Some(Press::Up | Press::Left) => tx.focus_previous_in("studio-settings", true),
+                Some(Press::Esc) => toggle_open(s, tx),
+                _ => return false,
+            }
+            true
+        });
     if s.tasks.miner {
         panel = panel.child(
             line()
@@ -238,6 +324,9 @@ pub(super) fn controls(s: &App, p: Paint, layer: &mut Vec<El>) -> Option<El> {
                     .build(p),
                 ),
         );
+        if let Some(m) = selected_session(s).filter(|m| m.drafted.is_none()) {
+            panel = panel.child(destination(s, p, &m.summary.session_id));
+        }
     } else {
         let tasks = &s.data.tasks;
         panel = panel
@@ -303,19 +392,23 @@ pub(super) fn controls(s: &App, p: Paint, layer: &mut Vec<El>) -> Option<El> {
     Some(panel)
 }
 
-pub(super) fn destination(s: &App, p: Paint, session_id: &str) -> El {
+fn destination(s: &App, p: Paint, session_id: &str) -> El {
     let id = session_id.to_owned();
     let o = &s.tasks.options;
     let empty = TextEdit::new("");
-    col()
+    row()
         .w_full()
+        .px(PAD)
         .gap(8.)
         .child(
             TextField::new("mine-output", &o.output, |s: &mut App| {
                 &mut s.tasks.options.output
             })
             .label("Output directory on tbd")
-            .build(p),
+            .build(p)
+            .grow(1.)
+            .min_w(0.)
+            .flex_basis(0.),
         )
         .child(
             TextField::new(
@@ -331,13 +424,82 @@ pub(super) fn destination(s: &App, p: Paint, session_id: &str) -> El {
             )
             .label("Task slug")
             .placeholder("Automatic")
-            .build(p),
+            .build(p)
+            .grow(1.)
+            .min_w(0.)
+            .flex_basis(0.),
         )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_drives_options_picker_and_detail_buttons() {
+        use rune::{Env, Key, KeyEvent, Runtime};
+        let mut app = App::demo();
+        app.view = View::Tasks;
+        let mut rt = Runtime::new(
+            app,
+            crate::app::view,
+            crate::app::WINDOW,
+            Env::new(true, 2.),
+        );
+        rt.frame(0.);
+        let start = |rt: &mut Runtime<App>, press| {
+            rt.update(|s, tx| assert!(on_key(s, press, tx)));
+            rt.frame(0.1);
+        };
+        let key = |rt: &mut Runtime<App>, key| {
+            rt.key(KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            rt.frame(0.1);
+            rt.frame(0.1);
+        };
+        let focused = |rt: &Runtime<App>| {
+            rt.elements()
+                .into_iter()
+                .find(|e| e.focused)
+                .and_then(|e| e.key)
+        };
+        start(&mut rt, Press::Char('i'));
+        assert_eq!(focused(&rt).as_deref(), Some("tasks-suite-trigger"));
+        key(&mut rt, Key::Enter);
+        key(&mut rt, Key::Text("j".into()));
+        key(&mut rt, Key::Enter);
+        assert!(!rt.state.tasks.options.suite.value.is_empty());
+        key(&mut rt, Key::Tab);
+        assert_eq!(focused(&rt).as_deref(), Some("tasks-tag-trigger"));
+        key(&mut rt, Key::Escape);
+        assert!(!rt.state.tasks.options.open);
+        start(&mut rt, Press::Right);
+        assert_eq!(focused(&rt).as_deref(), Some("task-run"));
+        key(&mut rt, Key::Text("j".into()));
+        assert_eq!(focused(&rt).as_deref(), Some("task-check"));
+        key(&mut rt, Key::Escape);
+        assert!(focused(&rt).is_none());
+        start(&mut rt, Press::Tab);
+        start(&mut rt, Press::Char('i'));
+        key(&mut rt, Key::Text("l".into()));
+        assert_eq!(rt.state.tasks.options.score.value(), 0.01);
+        key(&mut rt, Key::Tab);
+        key(&mut rt, Key::Right);
+        assert_eq!(rt.state.tasks.options.limit(), 51);
+        for _ in 0..4 {
+            key(&mut rt, Key::Tab);
+        }
+        key(&mut rt, Key::Text("j".into()));
+        let id = &selected_session(&rt.state).unwrap().summary.session_id;
+        assert_eq!(rt.state.tasks.options.names[id].text, "j");
+        key(&mut rt, Key::Escape);
+        assert!(!rt.state.tasks.options.open);
+        start(&mut rt, Press::Right);
+        key(&mut rt, Key::Enter);
+        assert!(selected_session(&rt.state).unwrap().drafted.is_some());
+    }
 
     #[test]
     fn audit_and_run_follow_the_intersection_of_facets() {

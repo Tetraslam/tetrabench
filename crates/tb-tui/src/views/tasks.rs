@@ -98,11 +98,13 @@ fn cycle<'a>(values: impl Iterator<Item = &'a String>, current: Option<&str>) ->
 }
 
 fn filtered(s: &State) -> impl Iterator<Item = &String> {
-    s.data.tasks.iter().filter(|id| {
-        s.catalog
-            .suite
-            .as_ref()
-            .is_none_or(|v| s.data.suites.get(*id) == Some(v))
+    let query = s.query.to_lowercase();
+    s.data.tasks.iter().filter(move |id| {
+        (query.is_empty() || id.to_lowercase().contains(&query))
+            && s.catalog
+                .suite
+                .as_ref()
+                .is_none_or(|v| s.data.suites.get(*id) == Some(v))
             && s.catalog.tag.as_ref().is_none_or(|v| {
                 s.data
                     .task_tags
@@ -113,11 +115,17 @@ fn filtered(s: &State) -> impl Iterator<Item = &String> {
 }
 
 fn ranked(s: &State) -> Vec<&MineSessionSummary> {
+    let query = s.query.to_lowercase();
     let mut sessions: Vec<_> = s
         .data
         .sessions
         .iter()
         .filter(|t| t.score >= s.catalog.query.min_score.unwrap_or_default())
+        .filter(|t| {
+            query.is_empty()
+                || t.title.to_lowercase().contains(&query)
+                || t.session_id.to_lowercase().contains(&query)
+        })
         .collect();
     sessions.sort_by(|a, b| {
         b.score
@@ -237,16 +245,25 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
             s.catalog.edit = Some(edit);
             return true;
         }
-    } else if key.matches("tab") || key.matches("m") {
+    } else if key.matches("escape") && !s.query.is_empty() {
+        return false;
+    } else if key.matches("tab")
+        || key.matches("m")
+        || (s.catalog.mine && (key.matches("escape") || key.matches("h") || key.matches("left")))
+        || (!s.catalog.mine && (key.matches("l") || key.matches("right")))
+    {
         s.catalog.mine = !s.catalog.mine;
+        s.query.clear();
+    } else if key.matches("h") || key.matches("l") || key.matches("left") || key.matches("right") {
+        return true;
     } else if s.catalog.mine {
-        if key.matches("s") || key.matches("l") {
+        if key.matches("s") || key.matches("shift+l") {
             s.catalog.edit = Some(Filter {
                 score: key.matches("s"),
                 value: String::new(),
             });
             return true;
-        } else if key.matches("d") {
+        } else if key.matches("d") || key.matches("enter") {
             if online(s) {
                 s.catalog.dialog = ranked(s)
                     .get(s.row)
@@ -273,7 +290,11 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
             .filter_map(|id| s.data.task_tags.get(id))
             .flatten();
         s.catalog.tag = cycle(tags, s.catalog.tag.as_deref());
-    } else if key.matches("i") {
+    } else if key.matches("i")
+        || (key.matches("enter")
+            && selected(s)
+                .is_some_and(|id| latest_scored(s, id).is_none() && instruction(s, id).is_some()))
+    {
         if let Some(id) = selected(s)
             && let Some(text) = instruction(s, id)
         {
@@ -580,7 +601,7 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
             String::new()
         } else if o.mine {
             format!(
-                "{actions}s Min score {}   l Limit {}",
+                "{actions}s Min score {}   L Limit {}",
                 o.query.min_score.unwrap_or_default(),
                 o.query.limit.unwrap_or(50)
             )
@@ -600,7 +621,7 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
                 if o.mine { " [Mine]" } else { "  Mine " }.into(),
                 if o.mine { p.accent } else { p.muted },
             ),
-            ("   Tab switch    ".into(), p.muted),
+            ("   Tab switch   / filter   ".into(), p.muted),
             (controls, p.ink),
         ]];
         if let Some(edit) = &o.edit {
@@ -673,7 +694,7 @@ fn engines(s: &State, width: usize) -> Line {
     }
     let mut line = Row::new(width, p.muted);
     for (label, names, ink) in [
-        ("Ready", ready, p.pass),
+        ("Ready", ready, p.muted),
         ("Down", down, p.fail),
         ("Unconfigured", unconfigured, p.muted),
     ] {
@@ -819,13 +840,7 @@ fn catalog(s: &State, width: usize, height: usize) -> Vec<Line> {
             .put(&format!("{mutants:>7}"), p.ink);
         if let Some(history) = scores.get(task.as_str()).filter(|h| h.runs > 0) {
             let score = &history.model;
-            let color = if score.passed == score.total {
-                p.pass
-            } else if score.passed == 0 {
-                p.fail
-            } else {
-                p.warn
-            };
+            let color = if score.passed == 0 { p.fail } else { p.muted };
             let rate = score.passed as f64 * 100. / score.total as f64;
             row.put(&format!("{rate:>12.0}%"), color)
                 .put(&format!("{:>6}", history.runs), p.ink);
@@ -907,7 +922,7 @@ fn catalog(s: &State, width: usize, height: usize) -> Vec<Line> {
             ""
         };
         if !status.is_empty() {
-            checks.push((format!("   {status}"), p.warn));
+            checks.push((format!("   {status}"), p.muted));
         }
     }
     lines.extend([checks, engines(s, width)]);

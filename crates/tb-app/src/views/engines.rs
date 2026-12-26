@@ -1,5 +1,5 @@
 //! Engines & Workers: the daemon, its sandboxes, its caches and its uploads as one ruled panel
-//! of readings. A healthy system is quiet: teal is work in flight, amber a missed target, red a
+//! of readings. A healthy system is quiet: teal is work in flight, red a
 //! fault. A reading the daemon does not send says so, one it has not taken yet says why, and
 //! neither is ever drawn as a zero.
 
@@ -13,7 +13,6 @@ use super::Hint;
 use crate::app::{App, Conn, Press};
 use crate::data::{EngineRow, EngineState, Engines, History, Layer, Reading, Sandbox, Slot};
 use crate::picker::shell;
-use crate::theme::verdict;
 use crate::ui;
 
 /// The narrowest a grid cell gets: a pane with no room for two stacks them.
@@ -24,15 +23,11 @@ const LEDGER_H: f32 = 28.0;
 /// Sets a ledger's first line level with the engraved label beside it.
 const LEDGER_LIFT: f32 = -5.0;
 const TREND_H: f32 = 64.0;
-/// Rows reach this far past the cell's text, so the selection bar clears it.
-const BLEED: f32 = 10.0;
 /// Slots drawn before the rest are only counted.
 const SLOTS_DRAWN: usize = 96;
 const DASH: &str = "\u{2013}";
 
-const SEARCH_TARGET_MS: f32 = 5.0;
 const HIT_TARGET: f32 = 0.95;
-const WARM_TARGET_MS: f32 = 250.0;
 const SPAWN_TARGET_MS: f32 = 35.0;
 
 const BOOTING: LoopSpec = LoopSpec::opacity(1.6, 0.0, 1.0, 0.35);
@@ -112,7 +107,7 @@ impl Panel<'_> {
     /// The ink of work in flight; a stale snapshot has none.
     fn live(&self) -> Color {
         if self.current {
-            verdict(self.p).live
+            self.p.accent()
         } else {
             self.p.muted()
         }
@@ -136,15 +131,6 @@ impl Panel<'_> {
             _ if !self.e.polled => Said::Quiet(DASH),
             Reading::Pending => Said::Quiet(pending),
             Reading::Absent => Said::Quiet(ABSENT),
-        }
-    }
-
-    /// Text ink for a reading that met its target or was never taken, amber for a miss.
-    fn judged(&self, r: &Reading<f32>, met: impl FnOnce(f32) -> bool) -> Color {
-        if r.taken().is_none_or(|&v| met(v)) {
-            self.p.text()
-        } else {
-            verdict(self.p).warn
         }
     }
 
@@ -255,7 +241,6 @@ pub fn view(s: &App, p: Paint) -> El {
             && e.fault.is_none()
             && !s.engines.paused,
     };
-    let v = verdict(p);
     // Colour is for now: a snapshot from before the daemon went away is history.
     let inked = |ink: Color| if k.current { ink } else { p.muted() };
     let unset = e.rows.iter().filter(|r| unconfigured(r)).count();
@@ -268,7 +253,10 @@ pub fn view(s: &App, p: Paint) -> El {
         status.push((format!("{ready} ready"), p.text()));
     }
     if down > 0 {
-        status.push((format!("{} down", counted(down, "engine")), inked(v.fail)));
+        status.push((
+            format!("{} down", counted(down, "engine")),
+            inked(p.danger()),
+        ));
     }
     if degraded > 0 {
         let what = if down > 0 {
@@ -276,7 +264,7 @@ pub fn view(s: &App, p: Paint) -> El {
         } else {
             format!("{} degraded", counted(degraded, "engine"))
         };
-        status.push((what, inked(v.warn)));
+        status.push((what, inked(p.muted())));
     }
     if launcher > 0 && s.pane_w() >= 860. {
         status.push((format!("{launcher} launcher only"), p.muted()));
@@ -303,7 +291,7 @@ pub fn view(s: &App, p: Paint) -> El {
         .map(|why| {
             text(format!("Check failed: {why}"))
                 .font(ui::fig(p, 11.5))
-                .color(verdict(p).warn)
+                .color(p.danger())
                 .truncate()
                 .mx(ui::PAD)
                 .pb(8.)
@@ -354,10 +342,36 @@ pub fn view(s: &App, p: Paint) -> El {
         .tone(ButtonTone::Ghost)
         .size(ButtonSize::Small)
         .active(s.engines.options)
-        .on_press(|s: &mut App| s.engines.options ^= true)
+        .on_press_tx(toggle_options)
         .build(p),
     );
     col()
+        .key("engines-pane")
+        .on_key_preview(|_: &mut App, ev, tx| {
+            if tx.focus_within("engine-controls") || tx.focus_within("smoke-suite-listbox") {
+                return false;
+            }
+            match ev.key {
+                rune::Key::PageDown => {
+                    tx.scroll_page("engines-scroll", 1);
+                    return true;
+                }
+                rune::Key::PageUp => {
+                    tx.scroll_page("engines-scroll", -1);
+                    return true;
+                }
+                _ => {}
+            }
+            match crate::app::press_of(ev) {
+                Some(Press::Down | Press::Tab | Press::Right) => {
+                    tx.focus_next_in("engines-pane", true)
+                }
+                Some(Press::Up) => tx.focus_previous_in("engines-pane", true),
+                Some(Press::Left | Press::Esc) => tx.blur(),
+                _ => return false,
+            }
+            true
+        })
         .w_full()
         .h_full()
         .min_h(0.0)
@@ -383,6 +397,15 @@ pub fn view(s: &App, p: Paint) -> El {
                 .child(grid),
         ))
         .children(layer)
+}
+
+fn toggle_options(s: &mut App, tx: &mut Tx) {
+    s.engines.options ^= true;
+    if s.engines.options {
+        tx.focus_next_in("engine-controls", true);
+    } else {
+        tx.blur();
+    }
 }
 
 fn check_button(s: &App, p: Paint) -> El {
@@ -422,9 +445,25 @@ fn controls(s: &App, p: Paint, layer: &mut Vec<El>) -> El {
     .label("Smoke-test suite")
     .on_choose(|s, id, _| s.engines.suite = Some(id.to_owned()))
     .build(p, layer);
+    if state.suite_picker.is_open() {
+        super::tasks::picker_keys(layer, "smoke-suite", suites, |s| {
+            &mut s.engines.suite_picker
+        });
+    }
     let button = |label: &str, key: &str| Button::new(label).key(key).size(ButtonSize::Small);
     row()
         .key("engine-controls")
+        .on_key_preview(|s: &mut App, ev, tx| {
+            match crate::app::press_of(ev) {
+                Some(Press::Down | Press::Tab | Press::Right) => {
+                    tx.focus_next_in("engine-controls", true)
+                }
+                Some(Press::Up | Press::Left) => tx.focus_previous_in("engine-controls", true),
+                Some(Press::Esc) => toggle_options(s, tx),
+                _ => return false,
+            }
+            true
+        })
         .w_full()
         .flex_wrap()
         .px(ui::PAD)
@@ -452,9 +491,7 @@ fn controls(s: &App, p: Paint, layer: &mut Vec<El>) -> El {
         .child(
             button("Copy", "engine-copy")
                 .disabled(s.data.engines.rows.is_empty())
-                .on_press_tx(|s: &mut App, tx| {
-                    on_key(s, Press::Enter, tx);
-                })
+                .on_press_tx(copy_smoke)
                 .build(p),
         )
 }
@@ -480,6 +517,7 @@ fn band(key: &str, grow: f32, paired: bool, left: El, right: El, p: Paint) -> El
             .py(12.0)
             .border_sides([hair, 0.0, 0.0, divide], p.spec.border)
             .child(body);
+        let c = interact::focus_ring(c.focusable(true).keyboard_focus_only(), p, 0.);
         if paired { c.grow(1.0) } else { c.w_full() }
     };
     let b = if paired { row().items_stretch() } else { col() };
@@ -521,12 +559,11 @@ fn strip(cells: Vec<El>) -> El {
 
 fn daemon(s: &App, k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let v = verdict(p);
     let (mark, word, ink) = match &s.conn {
         Conn::Demo => (ui::dot(p.muted(), 6.0), "demo fixture", p.text()),
         Conn::Connecting { .. } => (ui::live_dot(p.faint(), 6.0), "connecting", p.muted()),
-        Conn::Online { .. } => (ui::dot(v.pass, 6.0), "online", p.text()),
-        Conn::Offline { .. } => (ui::dot(v.warn, 6.0), "offline", v.warn),
+        Conn::Online { .. } => (ui::dot(p.muted(), 6.0), "online", p.text()),
+        Conn::Offline { .. } => (ui::dot(p.muted(), 6.0), "offline", p.muted()),
     };
     let rate = k.said(
         &e.events_per_sec,
@@ -592,18 +629,10 @@ fn daemon(s: &App, k: Panel) -> El {
 fn store(k: Panel) -> El {
     let (p, e) = (k.p, k.e);
     let search = &e.search_p99_ms;
-    let value = k.said(search, |v| format!("{v:.1} ms"), "no searches").el(
-        p,
-        14.0,
-        k.judged(search, |v| v < SEARCH_TARGET_MS),
-    );
-    let target = search.taken().map(|&v| {
-        row()
-            .gap(6.0)
-            .center_y()
-            .child(against(p, v, SEARCH_TARGET_MS, 32.0))
-            .child(note(p, "< 5 ms"))
-    });
+    let value = k
+        .said(search, |v| format!("{v:.1} ms"), "no searches")
+        .el(p, 14.0, p.text());
+    let target = search.taken().map(|_| note(p, "target < 5 ms"));
     let plain = |label: &str, said: Said| gauge(p, label, said.el(p, 14.0, p.text()), None);
     let body = strip(vec![
         gauge(p, "search p99", value, target),
@@ -612,17 +641,6 @@ fn store(k: Panel) -> El {
         plain("size", Said::new(k.seen, || ui::bytes(e.db.bytes))),
     ]);
     ui::section(p, "store", "Run store", None, body)
-}
-
-/// How much of its budget a latency has used.
-fn against(p: Paint, value: f32, target: f32, width: f32) -> El {
-    let frac = f64::from(value / target);
-    let ink = if frac > 1.0 {
-        verdict(p).warn
-    } else {
-        p.muted()
-    };
-    ui::meter(p, frac, width, 3.0, ink)
 }
 
 /// `s` in at most `room` characters, cut in the middle. A cut always hides three or more: for
@@ -867,21 +885,14 @@ fn pool(k: Panel) -> El {
     let oracle = &e.oracle_p50_ms;
     let mut trial = col().child(fact(
         p,
-        "median oracle trial",
+        if oracle.taken().is_some() {
+            "oracle p50 · warm < 250 ms"
+        } else {
+            "median oracle trial"
+        },
         k.said(oracle, |v| ms(*v), "no oracle passed yet"),
-        k.judged(oracle, |v| v < WARM_TARGET_MS),
+        p.text(),
     ));
-    if let Some(&v) = oracle.taken() {
-        trial = trial.child(
-            row()
-                .w(LEDGER_W)
-                .gap(8.0)
-                .center_y()
-                .child(against(p, v, WARM_TARGET_MS, 144.0))
-                .child(el().grow(1.0))
-                .child(note(p, "warm < 250 ms")),
-        );
-    }
     let checkouts = match e.pool_checkouts {
         Reading::Taken((_, 0)) => Reading::Pending,
         some => some,
@@ -901,7 +912,7 @@ fn pool(k: Panel) -> El {
         label: "reuse since daemon start",
         value: k.said(rate, |r| format!("{:.1}", r * 100.0), "no requests yet"),
         unit: "%",
-        ink: k.judged(rate, |r| r >= HIT_TARGET),
+        ink: p.text(),
         target: "target 95%",
         history: &e.pool_hits,
         datum: Some(HIT_TARGET),
@@ -916,7 +927,7 @@ fn pool(k: Panel) -> El {
         p,
         "pool",
         "Docker warm pool",
-        None,
+        (down.is_none() && e.busy() > 0).then(|| mono(p, format!("{} busy", e.busy()), k.live())),
         instrument(ledger.child(trial), readout(p, hit)),
     )
 }
@@ -929,7 +940,7 @@ fn fault(p: Paint, what: &str, why: &str) -> El {
         .child(
             text(what.to_owned())
                 .font(ui::fig(p, 12.0))
-                .color(verdict(p).fail)
+                .color(p.danger())
                 .nowrap(),
         )
         .child(aside(p, why))
@@ -954,23 +965,17 @@ fn columns_for(n: usize) -> usize {
         .unwrap_or(8)
 }
 
-/// Docker's containers in two groups, because only one has a size: those checked out share one
-/// bar, a segment each, and the warm pool below is a grid of its capacity.
+/// Checked-out containers do not occupy warm slots.
 fn slots(k: Panel) -> El {
     let (p, e) = (k.p, k.e);
     let hair = p.hair.max(0.5);
-    let warn = if k.current {
-        verdict(p).warn
-    } else {
-        p.muted()
-    };
     let dress = |cell: El, slot: Slot| match slot {
-        Slot::Busy => cell.fill(k.live()),
+        Slot::Busy => cell.fill(p.muted()),
         Slot::Idle => cell
             .fill(p.spec.border_strong)
             .border(hair.max(1.0), p.spec.border_strong),
         Slot::Empty => cell.border(hair.max(1.0), p.spec.border),
-        Slot::Booting => cell.border(1.5, warn),
+        Slot::Booting => cell.border(1.5, p.muted()),
     };
     let entry = |slot: Slot, name: &str| {
         let swatch = p.corner(el().size(8.0, 8.0), p.m.radii.xs);
@@ -981,23 +986,6 @@ fn slots(k: Panel) -> El {
             .child(note(p, format!("{} {name}", e.slots(slot))))
     };
     let mut group = col().key("slots").w(LEDGER_W).gap(6.0);
-    let busy = e.busy();
-    if busy > 0 {
-        let mut bar = row().key("checked-out").grow(1.).gap(2.).a11y_hidden();
-        // Very large counts use a solid bar instead of sub-pixel segments.
-        let segments = if busy <= 32 { busy } else { 1 };
-        for _ in 0..segments {
-            bar = bar.child(el().grow(1.).h(6.).fill(k.live()));
-        }
-        group = group.child(
-            row()
-                .w_full()
-                .center_y()
-                .gap(10.)
-                .child(note(p, format!("{busy} busy")))
-                .child(bar),
-        );
-    }
     let warm: Vec<Slot> = e
         .pool
         .iter()
@@ -1049,7 +1037,6 @@ fn slots(k: Panel) -> El {
 
 fn local_ns(k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let v = verdict(p);
     let active = e.row("local-ns").map_or(0, |r| r.active);
     let on_disk = &e.ns_snapshots;
     let leftover = on_disk.taken().is_some_and(|&n| n > active);
@@ -1067,11 +1054,7 @@ fn local_ns(k: Panel) -> El {
                 |on| if *on { "namespaces" } else { "none" }.to_owned(),
                 "unknown",
             ),
-            if e.ns_isolated == Reading::Taken(false) {
-                v.warn
-            } else {
-                p.text()
-            },
+            p.text(),
         ))
         .child(fact(
             p,
@@ -1085,11 +1068,7 @@ fn local_ns(k: Panel) -> El {
                 },
                 "unreadable",
             ),
-            if e.ns_reflink == Some(false) {
-                v.warn
-            } else {
-                p.text()
-            },
+            p.text(),
         ))
         .child(fact(
             p,
@@ -1111,7 +1090,7 @@ fn local_ns(k: Panel) -> El {
                 },
                 "none yet",
             ),
-            if leftover { v.warn } else { p.text() },
+            p.text(),
         ))
         .child(fact(
             p,
@@ -1125,7 +1104,7 @@ fn local_ns(k: Panel) -> El {
         label: "median sandbox test",
         value: k.said(p50, |v| format!("{v:.0}"), "not measured yet"),
         unit: "ms",
-        ink: k.judged(p50, |v| v < SPAWN_TARGET_MS),
+        ink: p.text(),
         target: "target 35 ms",
         history: probes,
         datum: Some(SPAWN_TARGET_MS),
@@ -1162,7 +1141,7 @@ fn tigris(k: Panel) -> El {
     let off = e.tigris_configured == Some(false);
     let (health, ink) = match (e.tigris_healthy, e.tigris_configured) {
         (Some(true), _) => (Said::Figure("ok".into()), p.text()),
-        (Some(false), _) => (Said::Figure("upload failed".into()), verdict(p).fail),
+        (Some(false), _) => (Said::Figure("upload failed".into()), p.danger()),
         _ if !e.polled => (Said::Quiet(DASH), p.faint()),
         (None, Some(true)) => (Said::Quiet("no upload yet"), p.faint()),
         (None, Some(false)) => (Said::Figure("not configured".into()), p.muted()),
@@ -1237,14 +1216,15 @@ enum Track {
 
 fn place(cell: El, track: Track) -> El {
     match track {
-        Track::Left(w) => row().w(w).center_y().child(cell),
-        Track::Right(w) => row().w(w).center_y().justify_end().child(cell),
-        Track::Flex => row().grow(1.0).min_w(0.0).center_y().child(cell),
+        Track::Left(w) => cell.w(w),
+        Track::Right(w) => cell.w(w).align(Align::End),
+        Track::Flex => cell.flex_basis(0.).grow(1.0).min_w(0.0),
     }
 }
 
 fn line(r: El, tracks: &[Track], cells: Vec<El>) -> El {
-    let mut r = r.gap(12.0).center_y();
+    // Let the selection extend into the gutter, never into the first glyph.
+    let mut r = r.mx(-10.).px(10.).gap(12.0).center_y();
     for (cell, &track) in cells.into_iter().zip(tracks) {
         r = r.child(place(cell, track));
     }
@@ -1253,7 +1233,7 @@ fn line(r: El, tracks: &[Track], cells: Vec<El>) -> El {
 
 fn head(p: Paint, tracks: &[Track], labels: &[&str]) -> El {
     let labels = labels.iter().map(|l| ui::eyebrow(p, l)).collect();
-    line(row().key("head").w_full().h(14.0).mb(6.0), tracks, labels)
+    line(row().key("head").h(14.0).mb(6.0), tracks, labels)
 }
 
 fn mono(p: Paint, copy: impl Into<String>, ink: Color) -> El {
@@ -1269,7 +1249,7 @@ const ENGINE_TRACKS: [Track; 5] = [
     Track::Left(100.0),
     Track::Flex,
     Track::Right(48.0),
-    Track::Right(82.0),
+    Track::Right(92.0),
 ];
 
 /// Only the missing defaults imply an optional backend hasn't been set up.
@@ -1529,10 +1509,8 @@ fn engine_row(k: Panel, r: &EngineRow, selected: bool, columns: usize) -> El {
         .key(format!("engine-{}", r.kind))
         .role("button")
         .label(format!("{}, {}, {}", r.kind, readiness(r), guidance(r)))
-        .min_h(32.0)
+        .min_h(38.0)
         .py(4.0)
-        .mx(-BLEED)
-        .px(BLEED)
         .press(p.k.c.pressed)
         .on_press(move |s: &mut App| {
             if let Some(i) = s.data.engines.rows.iter().position(|r| r.kind == kind) {
@@ -1549,11 +1527,9 @@ fn engine_row(k: Panel, r: &EngineRow, selected: bool, columns: usize) -> El {
     } else {
         p.muted()
     };
-    let v = verdict(p);
     let ink = match r.state() {
-        EngineState::Ready => quiet,
-        EngineState::Degraded => v.warn,
-        EngineState::Down => v.fail,
+        EngineState::Ready | EngineState::Degraded => quiet,
+        EngineState::Down => p.danger(),
     };
     let time = |r: &Reading<f32>, ink: Color| match r.taken() {
         Some(&v) => mono(p, ms(v), ink),
@@ -1579,7 +1555,6 @@ fn engine_row(k: Panel, r: &EngineRow, selected: bool, columns: usize) -> El {
             text(guidance(r).to_owned())
                 .font(ui::sans(p, 12., 400.))
                 .color(quiet)
-                .w_full()
                 .max_lines(3),
             mono(
                 p,
@@ -1672,7 +1647,7 @@ fn sandbox_table(k: Panel, list: &[Sandbox]) -> El {
     let mut table = col().w_full().child(head(p, &tracks, &labels));
     for b in list {
         let cells = labels.iter().map(|l| sandbox_cell(k, b, l)).collect();
-        let base = row().key(b.id.clone()).w_full().h(ui::ROW_H);
+        let base = row().key(b.id.clone()).h(ui::ROW_H);
         table = table.child(line(base, &tracks, cells));
     }
     table
@@ -1700,22 +1675,17 @@ fn sandbox_cell(k: Panel, b: &Sandbox, column: &str) -> El {
         ),
         "region" => or_dash(b.region.clone(), p.muted()),
         "cpu" => match b.cpu.map(f64::from) {
-            Some(cpu) => row()
-                .gap(6.0)
-                .center_y()
-                .child(ui::meter(p, cpu, 18.0, 3.0, p.muted()))
-                .child(mono(p, ui::pct(cpu), p.text()).w(30.0).align(Align::End)),
+            Some(cpu) => mono(p, ui::pct(cpu), p.text()).align(Align::End),
             None => or_dash(None, p.faint()),
         },
         _ => {
             let Some(state) = &b.state else {
                 return or_dash(None, p.faint());
             };
-            let v = verdict(p);
             let (mark, ink) = match state.as_str() {
-                "running" if k.current => (ui::live_dot(v.live, 6.0), p.text()),
-                "booting" if k.current => (ui::dot(v.warn, 6.0), p.text()),
-                "failed" | "error" | "errored" => (ui::dot(v.fail, 6.0), v.fail),
+                "running" if k.current => (ui::live_dot(p.accent(), 6.0), p.text()),
+                "booting" if k.current => (ui::dot(p.muted(), 6.0), p.text()),
+                "failed" | "error" | "errored" => (ui::dot(p.danger(), 6.0), p.danger()),
                 _ => (ui::dot(p.faint(), 6.0), p.muted()),
             };
             row()
@@ -1768,7 +1738,6 @@ fn layer_table(k: Panel, list: &[Layer]) -> El {
         let cells = labels.iter().map(|c| layer_cell(k, l, c)).collect();
         let base = row()
             .key(format!("{}-{}-{}", l.harness, l.version, l.digest))
-            .w_full()
             .h(ui::ROW_H);
         table = table.child(line(base, &tracks, cells));
     }
@@ -1797,10 +1766,31 @@ fn layer_cell(k: Panel, l: &Layer, column: &str) -> El {
     }
 }
 
+fn copy_smoke(s: &mut App, tx: &mut Tx) {
+    let rows = &s.data.engines.rows;
+    let Some(r) = rows.get(s.engines.row).or_else(|| rows.last()) else {
+        return;
+    };
+    let cmd = format!(
+        "tb run {} --oracle --engine {}",
+        shell(&format!("@{}", smoke_suite(s))),
+        shell(&r.kind)
+    );
+    tx.copy(cmd.clone());
+    s.toast(Toast::new("Copied smoke-test command").description(cmd), tx);
+}
+
 pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
-    if matches!(press, Press::Esc) && s.engines.options {
-        s.engines.options = false;
+    if matches!(press, Press::Char('o' | 'i')) || (press == Press::Esc && s.engines.options) {
+        toggle_options(s, tx);
         return true;
+    }
+    if matches!(press, Press::Tab | Press::Right) {
+        tx.focus_next_in("engines-pane", true);
+        return true;
+    }
+    if press == Press::Enter && tx.focus_within("engines-pane") {
+        return false;
     }
     let rows = &s.data.engines.rows;
     let Some(last) = rows.len().checked_sub(1) else {
@@ -1813,17 +1803,7 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         Press::Home => 0,
         Press::End => last,
         Press::Enter => {
-            let Some(r) = rows.get(at) else {
-                return false;
-            };
-            // The oracle over one suite is the cheapest end-to-end proof that an engine works.
-            let cmd = format!(
-                "tb run {} --oracle --engine {}",
-                shell(&format!("@{}", smoke_suite(s))),
-                shell(&r.kind)
-            );
-            tx.copy(cmd.clone());
-            s.toast(Toast::new("Copied smoke-test command").description(cmd), tx);
+            copy_smoke(s, tx);
             return true;
         }
         _ => return false,
@@ -1837,15 +1817,107 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
 }
 
 pub fn hints(s: &App) -> Vec<Hint> {
-    if s.data.engines.rows.is_empty() {
-        return vec![];
+    if s.engines.options {
+        return vec![
+            (&["Tab"], "next control"),
+            (&["↵"], "choose"),
+            (&["Esc"], "close"),
+        ];
     }
-    vec![(&["\u{21b5}"], "copy smoke test")]
+    let mut hints: Vec<Hint> = vec![(&["o"], "options"), (&["Tab"], "controls & readings")];
+    if !s.data.engines.rows.is_empty() {
+        hints.push((&["↵"], "copy smoke test"));
+    }
+    hints
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_engine_modal_and_layer_row_matches_its_header() {
+        for size in [crate::app::WINDOW, (960., 640.)] {
+            let mut app = App::demo();
+            crate::scene_engines(
+                &mut app,
+                include_str!("../../fixtures/engines-telemetry.json"),
+            );
+            let mut rt = rune::Runtime::new(app, crate::app::view, size, rune::Env::new(true, 1.));
+            rt.frame(0.);
+            rt.frame(0.1);
+            let all = rt.elements();
+            let children = |parent: &rune::ElementInfo| {
+                all.iter()
+                    .filter(|e| {
+                        !e.exiting
+                            && e.path
+                                .rsplit_once('/')
+                                .is_some_and(|(path, _)| path == parent.path)
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let tracks = |parent: &rune::ElementInfo| {
+                children(parent)
+                    .into_iter()
+                    .filter(|e| e.text.is_some())
+                    .map(|e| (e.rect[0], e.rect[2]))
+                    .collect::<Vec<_>>()
+            };
+            let mut tables = 0;
+            for head in all
+                .iter()
+                .filter(|e| e.key.as_deref() == Some("head") && e.path.contains("/engines-grid/"))
+            {
+                let expected = tracks(head);
+                let parent = all
+                    .iter()
+                    .find(|e| e.path == head.path.rsplit_once('/').unwrap().0)
+                    .unwrap();
+                let rows = children(parent);
+                assert!(rows.len() > 1 && expected.len() >= 4);
+                for row in rows {
+                    assert_eq!(tracks(row), expected, "{size:?} {}", row.path);
+                }
+                tables += 1;
+            }
+            assert_eq!(tables, 3);
+        }
+    }
+
+    #[test]
+    fn keyboard_switches_layout_and_chooses_a_smoke_suite() {
+        use rune::{Env, Key, KeyEvent, Runtime};
+        let mut app = App::demo();
+        app.view = crate::app::View::Engines;
+        let mut rt = Runtime::new(
+            app,
+            crate::app::view,
+            crate::app::WINDOW,
+            Env::new(true, 2.),
+        );
+        rt.frame(0.);
+        rt.update(|s, tx| assert!(on_key(s, Press::Char('o'), tx)));
+        rt.frame(0.1);
+        for key in [
+            Key::Enter,
+            Key::Tab,
+            Key::Enter,
+            Key::Text("j".into()),
+            Key::Enter,
+            Key::Escape,
+        ] {
+            rt.key(KeyEvent {
+                key,
+                mods: Default::default(),
+            });
+            rt.frame(0.1);
+            rt.frame(0.1);
+        }
+        assert!(rt.state.engines.compact);
+        assert!(rt.state.engines.suite.is_some());
+        assert!(!rt.state.engines.options);
+    }
 
     #[test]
     fn cold_pool_leaves_the_last_harness_clear_of_the_footer() {

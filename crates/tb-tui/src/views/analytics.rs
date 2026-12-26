@@ -56,7 +56,7 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
             Any => All,
             All => One,
         };
-    } else if key.matches("l") {
+    } else if key.matches("shift+l") {
         s.plot.log = !s.plot.log;
     } else if key.matches("c") {
         s.plot.ci = !s.plot.ci;
@@ -144,7 +144,7 @@ fn configured(s: &State, ink: Ink, width: usize, height: usize) -> Vec<Line> {
         ),
         (
             format!(
-                "l {}   c Wilson {}   s {}",
+                "L {}   c Wilson {}   s {}",
                 if options.log { "log" } else { "linear" },
                 if options.ci { "on" } else { "off" },
                 options.suite.as_deref().unwrap_or("all suites")
@@ -164,7 +164,7 @@ fn configured(s: &State, ink: Ink, width: usize, height: usize) -> Vec<Line> {
         out.push(vec![("no scored trials in this run yet".into(), ink.ink)]);
         out.push(vec![
             ("start one with ".into(), ink.muted),
-            ("tb run @systems --oracle".into(), ink.accent),
+            ("tb run @systems --oracle".into(), ink.ink),
         ]);
     } else {
         let runners = charts::contestants(&cells);
@@ -212,7 +212,7 @@ fn configured(s: &State, ink: Ink, width: usize, height: usize) -> Vec<Line> {
             let mut legend = Vec::new();
             if !single && points.iter().any(|(c, _, _)| !c.provisional) {
                 legend.extend([
-                    ("● frontier".into(), ink.accent),
+                    ("● frontier".into(), ink.ink),
                     ("   ○ undominated   • dominated".into(), ink.muted),
                 ]);
             }
@@ -435,7 +435,7 @@ fn fan(cell: &Cell, curve: &[(f64, f64)], ink: Ink, width: usize, rows: usize) -
     let x = |i: usize| i as f64 / (k - 1) as f64;
     for (i, w) in curve.windows(2).enumerate() {
         canvas.stroke((x(i), 1.0 - w[0].1), (x(i + 1), 1.0 - w[1].1), ink.muted);
-        canvas.stroke((x(i), 1.0 - w[0].0), (x(i + 1), 1.0 - w[1].0), ink.accent);
+        canvas.stroke((x(i), 1.0 - w[0].0), (x(i + 1), 1.0 - w[1].0), ink.ink);
     }
     let row = |v: f64| canvas.cell((0.0, 1.0 - v)).1;
     let (start, mut top, mut bottom) = (row(first), row(last.0), row(last.1));
@@ -457,7 +457,7 @@ fn fan(cell: &Cell, curve: &[(f64, f64)], ink: Ink, width: usize, rows: usize) -
         let mut line = vec![(format!("{lead:>4} "), ink.muted)];
         line.extend(plot);
         if r == top {
-            line.push((any.clone(), ink.accent));
+            line.push((any.clone(), ink.ink));
         } else if r == bottom {
             line.push((all.clone(), ink.muted));
         }
@@ -505,11 +505,11 @@ fn suites(cells: &[&Cell], known: &Suites, ink: Ink, width: usize) -> Vec<Line> 
     let label = longest.min(width.saturating_sub(24)).min(36);
     let room = width.saturating_sub(label + 16).clamp(4, 48);
     let bar_line = |out: &mut Vec<Line>, text: &str, color: Color, t: Tally| {
-        let (full, rest) = bar(t.rate(), room);
+        let (full, rest) = bar(t, room);
         out.push(vec![
             (format!("{} ", pad(text, label)), color),
-            (full, ink.pass),
-            (rest, ink.muted),
+            (full, ink.muted),
+            (rest, ink.fail),
             (format!("{:>5}", percent(t.rate())), ink.ink),
             (format!("{:>8}", ratio(t)), ink.muted),
         ]);
@@ -560,7 +560,7 @@ fn latency(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
         if row == ROWS - 1 {
             text.push_str(&format!(" {peak}"));
         }
-        out.push(vec![(text, ink.accent)]);
+        out.push(vec![(text, ink.ink)]);
     }
     let span = each * bins;
     let (lo, hi) = (duration(range.0), duration(range.1));
@@ -594,7 +594,7 @@ fn latency(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
                 .collect();
             out.push(vec![
                 (format!("{} ", pad(&c.label, name)), ink.muted),
-                (spark, ink.accent),
+                (spark, ink.ink),
                 (format!("{:>8}", q(&c.wall, 0.5)), ink.ink),
                 (format!("{:>8}", q(&c.wall, 0.9)), ink.muted),
             ]);
@@ -602,7 +602,7 @@ fn latency(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
     }
     let late: usize = cells.iter().map(|c| c.timed_out).sum();
     if late > 0 {
-        out.push(vec![(format!("{late} timed out"), ink.warn)]);
+        out.push(vec![(format!("{late} timed out"), ink.fail)]);
     }
     out
 }
@@ -610,6 +610,7 @@ fn latency(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
 fn run_table(s: &State, ink: Ink, width: usize) -> Vec<Line> {
     let runs = &s.data.runs;
     let mut ranked: Vec<_> = (0..runs.len())
+        .filter(|&i| s.run_visible(i))
         .filter_map(|i| {
             let mut tally = Tally::default();
             for pass in s.records(i).iter().filter_map(charts::verdict) {
@@ -633,19 +634,7 @@ fn run_table(s: &State, ink: Ink, width: usize) -> Vec<Line> {
     let room = width.saturating_sub(34).min(60);
     let shown: Vec<_> = ranked
         .iter()
-        .map(|&(i, t)| {
-            let r = &runs[i];
-            let status = match r.status {
-                tb_core::RunStatus::Completed if t.n >= r.total => String::new(),
-                tb_core::RunStatus::Completed => format!("partial {}/{} · ", t.n, r.total),
-                _ => format!("{} {}/{} · ", r.status.as_str(), t.n, r.total.max(t.n)),
-            };
-            (
-                i,
-                t,
-                format!("#{:<3} {status}{}", i + 1, labels::title(s, i)),
-            )
-        })
+        .map(|&(i, t)| (i, t, format!("#{:<3} {}", i + 1, labels::title(s, i))))
         .collect();
     let name = shown
         .iter()
@@ -654,11 +643,18 @@ fn run_table(s: &State, ink: Ink, width: usize) -> Vec<Line> {
         .unwrap_or(0)
         .min(room);
     for &(i, t, ref label) in &shown {
-        let (full, rest) = bar(t.rate(), 10);
+        let (full, rest) = bar(t, 10);
         out.push(vec![
-            (format!("{} ", pad(label, name)), ink.ink),
-            (full, ink.pass),
-            (rest, ink.muted),
+            (
+                format!("{} ", pad(label, name)),
+                if runs[i].status == tb_core::RunStatus::Completed {
+                    ink.ink
+                } else {
+                    ink.muted
+                },
+            ),
+            (full, ink.muted),
+            (rest, ink.fail),
             (format!("{:>5}", percent(t.rate())), ink.ink),
             (format!("{:>9}", ratio(t)), ink.muted),
             (format!("{:>9}", money(runs[i].cost_usd)), ink.muted),
@@ -702,14 +698,18 @@ fn block(eighths: usize) -> char {
     [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'][eighths.min(8)]
 }
 
-/// Horizontal bar with eighth-cell precision, padded to a shared width.
-fn bar(share: f64, width: usize) -> (String, String) {
-    let eighths = (share.clamp(0.0, 1.0) * (width * 8) as f64).round() as usize;
-    let mut full = "█".repeat(eighths / 8);
-    if !eighths.is_multiple_of(8) {
-        full.push(['▏', '▎', '▍', '▌', '▋', '▊', '▉'][eighths % 8 - 1]);
+/// One tick per scored trial. Reserve space for failures when the strip overflows.
+fn bar(t: Tally, width: usize) -> (String, String) {
+    let clipped = t.n > width as u64;
+    let room = width.saturating_sub(usize::from(clipped));
+    let failed = (t.n - t.c).min(room as u64) as usize;
+    let passed = t.c.min((room - failed) as u64) as usize;
+    let mut left = "│".repeat(passed);
+    if clipped && width > 0 {
+        left.push('…');
     }
-    (full, " ".repeat(width - eighths.div_ceil(8)))
+    let w = width - left.chars().count();
+    (left, format!("{:<w$}", "┃".repeat(failed)))
 }
 
 /// Interval with its estimate on a 0–100% track.
@@ -719,7 +719,7 @@ fn whisker(low: f64, at: f64, high: f64, width: usize, ink: Ink) -> Line {
     vec![
         (" ".repeat(low), ink.muted),
         ("─".repeat(at - low), ink.muted),
-        ("●".into(), ink.accent),
+        ("●".into(), ink.ink),
         ("─".repeat(high - at), ink.muted),
         (" ".repeat(width - 1 - high), ink.muted),
     ]
@@ -889,7 +889,10 @@ mod tests {
             assert!(!first.contains("Best ") && !first.contains("● frontier"));
             s.row = max_row(&s, width, height);
             let last = text(&render(&s, width, height));
-            assert!(last.contains("cancelled 10/12"), "{last}");
+            assert!(
+                last.contains("7/10") && !last.contains("cancelled"),
+                "{last}"
+            );
             assert_eq!(first.contains("j/k scroll"), s.row > 0);
             assert_eq!(last.contains("j/k scroll"), s.row > 0);
         }
@@ -1018,7 +1021,7 @@ mod tests {
     fn bars_and_whiskers_keep_their_width() {
         for i in 0..=40 {
             let v = f64::from(i) / 40.0;
-            let (full, rest) = bar(v, 7);
+            let (full, rest) = bar(Tally { n: 40, c: i as u64 }, 7);
             assert_eq!(full.chars().count() + rest.chars().count(), 7);
             assert_eq!(len(&whisker(v / 2.0, v, 1.0, 24, INK)), 24);
         }

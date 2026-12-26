@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use rune::{El, Key, KeyEvent, Tx, Waker, col, el, icon, row, text};
 use rune_ui::{
-    Button, ButtonSize, ChordState, ConfirmState, DirectionTheme, EmptyState, NavItem, Paint,
-    SidebarState, Tickable, Toast, WorkspaceState, icons, interact, nav_group, ornament,
+    Button, ButtonSize, ChordState, ConfirmState, DirectionTheme, EmptyState, Paint, SidebarState,
+    Tickable, Toast, WorkspaceState, icons, interact, nav_group,
 };
 use tb_core::{RunStatus, TrialStatus};
 
@@ -39,6 +39,7 @@ pub const GHOST_DELAY: f64 = 0.2;
 /// What the command line asked for, read once in `main` before the window exists.
 #[derive(Clone, Debug, Default)]
 pub struct Launch {
+    pub workspace: Option<View>,
     pub demo: bool,
     pub messy: bool,
     pub dark: Option<bool>,
@@ -70,9 +71,9 @@ impl View {
 
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Runs => "Runs & Matrix",
+            Self::Runs => "Runs",
             Self::Trajectory => "Trajectory",
-            Self::Pareto => "Pareto & Analytics",
+            Self::Pareto => "Pareto",
             Self::Diff => "Diff Lab",
             Self::Tasks => "Tasks & Mine",
             Self::Engines => "Engines",
@@ -227,6 +228,7 @@ pub struct App {
     /// Where `Esc` returns to.
     pub back: Vec<View>,
     pub dialog: Option<Dialog>,
+    pub keys_page: usize,
     pub chord: ChordState,
     pub cancel: ConfirmState,
     pub resume: ConfirmState,
@@ -295,9 +297,10 @@ impl App {
             prior_defaults: None,
             preferences,
             waker: None,
-            view: View::Runs,
+            view: launch.workspace.unwrap_or(View::Runs),
             back: Vec::new(),
             dialog: None,
+            keys_page: 0,
             chord: ChordState::new("g"),
             cancel: ConfirmState::default(),
             resume: ConfirmState::default(),
@@ -370,13 +373,16 @@ impl App {
             .iter()
             .position(|r| r.live())
             .or_else(|| {
-                runs.iter()
-                    .position(|r| r.trials.iter().any(|t| t.scored()))
+                runs.iter().position(|r| {
+                    r.trials.iter().any(|t| t.passed())
+                        || (r.trials.is_empty() && r.archived_passes > 0)
+                })
             })
             .unwrap_or(0);
         self.select_run(index);
+        runs::reconcile(self);
         // Parallel detail fetches may have exposed a smoke test before the sweep.
-        if self.view == View::Runs && self.traj.run.is_none() {
+        if self.traj.run.is_none() {
             self.traj.trial = self.initial_trial();
         }
     }
@@ -406,6 +412,9 @@ impl App {
     pub fn settle(&mut self) {
         let n = self.data.runs.len();
         self.runs.run = self.runs.run.min(n.saturating_sub(1));
+        if !self.initial_selection {
+            runs::reconcile(self);
+        }
         // A run picked in the trajectory rail is waiting on its rollouts; nothing else opens.
         if n > 0 && self.traj.trial.is_none() && self.traj.run.is_none() {
             self.traj.trial = self.initial_trial();
@@ -581,6 +590,7 @@ impl App {
         self.runs = runs::State::default();
         self.runs.metric = metric;
         self.runs.run = run;
+        runs::reveal(self);
         self.go(View::Runs);
     }
 
@@ -663,6 +673,12 @@ impl App {
         if dialog == Dialog::Settings {
             self.settings.prepare();
             self.prior_defaults = Some(self.settings.defaults.clone());
+        } else if dialog == Dialog::Shortcuts {
+            self.keys_page = match self.view {
+                View::Runs => 0,
+                View::Trajectory => 1,
+                _ => 2,
+            };
         }
         self.dialog = Some(dialog);
         true
@@ -957,6 +973,27 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         s.close_dialog(tx);
         return true;
     }
+    if s.dialog == Some(Dialog::Shortcuts) {
+        match press_of(ev) {
+            Some(Press::Right | Press::Left) => {
+                let n = overlays::SHORTCUTS.len();
+                let by = if press_of(ev) == Some(Press::Left) {
+                    n - 1
+                } else {
+                    1
+                };
+                s.keys_page = (s.keys_page + by) % n;
+                tx.scroll_to_instant("modal-body", 0., 0.);
+            }
+            Some(Press::Down) => tx.scroll_page("modal-body", 1),
+            Some(Press::Up) => tx.scroll_page("modal-body", -1),
+            Some(Press::Home) => tx.scroll_to_instant("modal-body", 0., 0.),
+            Some(Press::End) => tx.scroll_to_bottom_instant("modal-body"),
+            Some(Press::Char('?')) => s.close_dialog(tx),
+            _ => return false,
+        }
+        return true;
+    }
     if s.ws.palette.is_open() && ev.key == Key::Escape {
         if !s.ws.palette.pop_step() {
             s.ws.palette.close();
@@ -1022,19 +1059,21 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(press) = press_of(ev) else {
         return false;
     };
-    if press == Press::Esc && (s.cancel.disarm() | s.resume.disarm()) {
-        return true;
+    if press == Press::Esc {
+        tx.blur();
+        if s.cancel.disarm() | s.resume.disarm() {
+            return true;
+        }
     }
-    // In the trace the brackets step through rollouts; everywhere else they try a direction.
-    if s.view == View::Trajectory
-        && matches!(press, Press::Char('[' | ']'))
-        && views::on_key(s, press, tx)
-    {
+    // Never change the theme when a trace or comparison has no adjacent rollout.
+    if matches!(s.view, View::Trajectory | View::Diff) && matches!(press, Press::Char('[' | ']')) {
+        views::on_key(s, press, tx);
         return true;
     }
     match press {
         Press::Char(c @ '1'..='6') => {
             if let Some(v) = View::ALL.into_iter().find(|v| v.digit() == c) {
+                tx.blur();
                 s.go(v);
             }
         }
@@ -1050,7 +1089,8 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         }
         Press::Char('d') => s.compare_previous(tx),
         Press::Char('r') => s.refresh(tx),
-        Press::Char('n' | 'R') => s.open_new_run(tx),
+        Press::Char('n') => s.open_new_run(tx),
+        Press::Char('R') if s.view == View::Runs => s.resume_selected(tx),
         Press::Char('x') => s.press_cancel(tx),
         Press::Char('c') if s.suggested().is_some() => copy_suggested(s, tx),
         other => {
@@ -1268,13 +1308,12 @@ pub(crate) fn banner(s: &App, p: Paint) -> Option<El> {
 }
 
 fn mark(p: Paint) -> El {
-    let teal = p.accent();
     el().key("mark")
         .size(20.0, 20.0)
-        .border(1.5, teal)
+        .border(1.5, p.muted())
         .radius(p.round(3.0))
         .center()
-        .child(el().size(8.0, 8.0).fill(teal).a11y_hidden())
+        .child(el().size(8.0, 8.0).fill(p.text()).a11y_hidden())
         .a11y_hidden()
 }
 
@@ -1326,14 +1365,10 @@ pub(crate) fn brand(s: &App, p: Paint) -> El {
 pub(crate) fn rail(s: &App, p: Paint) -> El {
     let item = |key: String, glyph: &'static rune::Icon, name: String, on: bool| {
         let base = row().key(key).size(36.0, 32.0).center();
-        let base = if on {
-            ornament::selected(base, p, 0.0)
-        } else {
-            interact::hover_row(base, p, 0.0).press(p.k.c.pressed)
-        };
+        let base = interact::hover_row(base, p, 0.0).press(p.k.c.pressed);
         base.role("button").label(name.clone()).help(name).child(
             icon(glyph, 16.0)
-                .color(if on { p.text() } else { p.muted() })
+                .color(if on { p.accent() } else { p.muted() })
                 .a11y_hidden(),
         )
     };
@@ -1422,27 +1457,47 @@ fn toggle_dark(s: &mut App, tx: &mut Tx) {
 }
 
 pub(crate) fn nav(s: &App, p: Paint) -> Vec<El> {
-    let shell = s.ws.shell;
+    // The active workspace stays marked even while the keyboard is in a different pane.
+    // Reserve the selection wash and leading bar for that pane's cursor.
     let mut items: Vec<El> = View::ALL
         .into_iter()
         .map(|v| {
-            let title = match (s.nav_form(), v) {
-                (NavForm::Top, View::Runs) => "Runs",
-                (NavForm::Top, View::Pareto) => "Pareto",
-                (NavForm::Top, View::Tasks) => "Tasks",
-                _ => v.title(),
-            };
-            NavItem::new(format!("nav-{}", v.key()), v.icon(), title)
-                .selected(s.view == v)
-                .shell(shell)
-                .trailing(
+            let active = s.view == v;
+            let base = row()
+                .key(format!("nav-{}", v.key()))
+                .w_full()
+                .h(32.)
+                .px(p.m.sidebar_px + 4.)
+                .gap(9.)
+                .center_y()
+                .role("button")
+                .label(v.title())
+                .focusable(true)
+                .focus_selected(active);
+            interact::focus_ring(ui::tactile(base, p), p, 0.)
+                .child(
+                    icon(v.icon(), 13.)
+                        .color(if active { p.accent() } else { p.muted() })
+                        .a11y_hidden(),
+                )
+                .child(
+                    text(v.title())
+                        .grow(1.)
+                        .min_w(0.)
+                        .truncate()
+                        .font(if active { p.strong() } else { p.row_title() })
+                        .color(if active { p.text() } else { p.muted() }),
+                )
+                .child(
                     text(v.digit().to_string())
                         .font(ui::fig(p, 11.0))
                         .color(p.faint())
                         .nowrap(),
                 )
-                .on_press(move |s: &mut App| s.go(v))
-                .build(p)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    tx.blur();
+                    s.go(v);
+                })
         })
         .collect();
     let live: Vec<(usize, &crate::data::Run)> = s

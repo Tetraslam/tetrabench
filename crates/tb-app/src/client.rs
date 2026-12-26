@@ -1397,6 +1397,7 @@ fn upsert_summary(data: &mut Dataset, s: &RunSummary) -> usize {
         run.name.clone_from(&s.name);
     }
     run.status = s.status;
+    run.archived_passes = s.passed;
     run.tags.clone_from(&s.tags);
     if s.started_at.is_some() {
         run.started_unix = at;
@@ -1405,8 +1406,11 @@ fn upsert_summary(data: &mut Dataset, s: &RunSummary) -> usize {
 }
 
 fn fold_run(data: &mut Dataset, detail: RunDetail, trials: Vec<TrialRecord>) {
-    let RunDetail { run: rec, .. } = detail;
+    let RunDetail {
+        run: rec, stats, ..
+    } = detail;
     let spec = rec.spec;
+    let command = crate::picker::NewRun::replay(&spec);
     let i = upsert_summary(
         data,
         &RunSummary {
@@ -1416,10 +1420,13 @@ fn fold_run(data: &mut Dataset, detail: RunDetail, trials: Vec<TrialRecord>) {
             tags: spec.tags,
             started_at: rec.started_at,
             ended_at: rec.ended_at,
+            passed: stats.passed,
             ..RunSummary::default()
         },
     );
     let run = &mut data.runs[i];
+    run.command = Some(command);
+    run.duration_ms = (stats.duration_ms > 0).then_some(stats.duration_ms);
     let first = |v: Vec<String>, field: fn(&TrialRecord) -> &str| {
         v.into_iter()
             .find(|s| !s.is_empty())

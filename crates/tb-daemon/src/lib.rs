@@ -4,6 +4,9 @@
 pub mod db;
 mod integrations;
 mod mod_wire;
+// Share the offline launch contract without linking either executable to the other.
+#[path = "../../tb-cli/src/preamble.rs"]
+mod preamble;
 pub mod routes;
 mod scan;
 pub mod scheduler;

@@ -18,8 +18,8 @@ use std::{
     path::PathBuf,
 };
 use tb_core::{
-    LogStream, LogsQuery, RunLayout, TrajectoryQuery, TrajectoryResponse, TrialDetail, TrialLayout,
-    TrialRecord,
+    AtifStep, LogStream, LogsQuery, RunLayout, StepSource, TrajectoryQuery, TrajectoryResponse,
+    TrialDetail, TrialLayout, TrialRecord,
 };
 
 const DEFAULT_STEPS: usize = 1000;
@@ -75,8 +75,10 @@ pub async fn trajectory(
     Params(query): Params<TrajectoryQuery>,
 ) -> ApiResult<Json<TrajectoryResponse>> {
     let page = blocking(move || {
-        let (_, layout) = find(&state, &id)?;
+        let (trial, layout) = find(&state, &id)?;
+        let infer = || inferred(&state, &trial).unwrap_or_default();
         let page = Page {
+            infer: &infer,
             offset: query.offset.unwrap_or(0),
             // An empty page would point back at itself.
             limit: query.limit.unwrap_or(DEFAULT_STEPS).clamp(1, MAX_STEPS),
@@ -111,6 +113,60 @@ pub async fn trajectory(
     Ok(Json(page.await?))
 }
 
+/// Only infer from trusted discovery roots. An imported trial ID or task path is
+/// not authority to open arbitrary local files, resolve mods or stage credentials.
+fn inferred(state: &AppState, trial: &TrialRecord) -> Option<Vec<AtifStep>> {
+    let tasks = tb_core::discover_tasks_lenient::<String>(&[], &state.discovery).ok()?;
+    let task = tasks
+        .tasks
+        .into_iter()
+        .find(|task| task.id == trial.task_id)?;
+    let local = task
+        .config
+        .local_ns
+        .as_ref()
+        .filter(|_| trial.engine_kind == "local-ns");
+    let workdir = local
+        .and_then(|s| s.workdir.as_deref())
+        .or(task.config.environment.workdir.as_deref())
+        .unwrap_or("/workspace");
+    let root = task.path.join(
+        local
+            .and_then(|s| s.workspace.as_deref())
+            .unwrap_or("environment/workspace"),
+    );
+    let workspace = root
+        .canonicalize()
+        .ok()
+        .filter(|path| path.starts_with(&task.path))
+        .and_then(|path| crate::preamble::Workspace::scan(&path).ok())
+        .unwrap_or_default();
+    let timeout_secs = state
+        .db
+        .run(&trial.run_id)
+        .ok()
+        .and_then(|run| run.spec.timeout_secs)
+        .or_else(|| task.config.agent.timeout_sec.map(|s| s.ceil() as u64));
+    let redactor = crate::trial::redact::Redactor::with_providers([]);
+    let mut steps = crate::preamble::Capture {
+        trial,
+        task: &task,
+        model: &trial.model,
+        workdir,
+        argv: &[],
+        timeout_secs,
+        bundle: None,
+        overlay: None,
+        workspace,
+    }
+    .steps(|s| redactor.text(s).into_owned())
+    .ok()?;
+    for step in &mut steps {
+        step.fields.insert("inferred_from_task".into(), true.into());
+    }
+    Some(steps)
+}
+
 pub async fn diff(State(state): State<AppState>, Path(id): Path<String>) -> ApiResult<Text> {
     blocking(move || {
         let (_, layout) = find(&state, &id)?;
@@ -140,12 +196,13 @@ pub async fn logs(
 
 /// Picks a range of steps out of a trajectory, building only the ones it returns.
 #[derive(Clone, Copy)]
-struct Page {
+struct Page<'a> {
+    infer: &'a dyn Fn() -> Vec<AtifStep>,
     offset: usize,
     limit: usize,
 }
 
-impl Page {
+impl Page<'_> {
     fn read(self, json: &[u8]) -> serde_json::Result<TrajectoryResponse> {
         let mut json = serde_json::Deserializer::from_slice(json);
         let page = json.deserialize_map(self)?;
@@ -155,7 +212,7 @@ impl Page {
 }
 
 /// The trajectory object.
-impl<'de> Visitor<'de> for Page {
+impl<'de> Visitor<'de> for Page<'_> {
     type Value = TrajectoryResponse;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -175,9 +232,9 @@ impl<'de> Visitor<'de> for Page {
     }
 }
 
-struct Steps(Page);
+struct Steps<'a>(Page<'a>);
 
-impl<'de> DeserializeSeed<'de> for Steps {
+impl<'de> DeserializeSeed<'de> for Steps<'_> {
     type Value = TrajectoryResponse;
 
     fn deserialize<D: Deserializer<'de>>(self, json: D) -> Result<Self::Value, D::Error> {
@@ -185,7 +242,7 @@ impl<'de> DeserializeSeed<'de> for Steps {
     }
 }
 
-impl<'de> Visitor<'de> for Steps {
+impl<'de> Visitor<'de> for Steps<'_> {
     type Value = TrajectoryResponse;
 
     fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -193,16 +250,46 @@ impl<'de> Visitor<'de> for Steps {
     }
 
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let Page { offset, limit } = self.0;
+        let Page {
+            offset,
+            limit,
+            infer,
+        } = self.0;
         let mut page = TrajectoryResponse::default();
-        for _ in 0..offset {
+        let first = seq.next_element::<AtifStep>()?;
+        let prefix = if first.as_ref().is_none_or(|s| s.source == StepSource::Agent) {
+            infer()
+        } else {
+            Vec::new()
+        };
+        let renumber = !prefix.is_empty();
+        let mut consumed = 0;
+        for mut step in prefix.into_iter().chain(first) {
+            if consumed >= offset {
+                if page.steps.len() == limit {
+                    page.next_offset = Some(offset + limit);
+                } else {
+                    if renumber {
+                        step.step_id = consumed as u64 + 1;
+                    }
+                    page.steps.push(step);
+                }
+            }
+            consumed += 1;
+        }
+        for _ in consumed..offset {
             if seq.next_element::<IgnoredAny>()?.is_none() {
                 return Ok(page);
             }
         }
         while page.steps.len() < limit {
-            match seq.next_element()? {
-                Some(step) => page.steps.push(step),
+            match seq.next_element::<AtifStep>()? {
+                Some(mut step) => {
+                    if renumber {
+                        step.step_id = (offset + page.steps.len()) as u64 + 1;
+                    }
+                    page.steps.push(step);
+                }
                 None => return Ok(page),
             }
         }
@@ -231,7 +318,13 @@ mod tests {
         for limit in 1..=6 {
             let (mut offset, mut got) = (0, vec![]);
             loop {
-                let page = Page { offset, limit }.read(&json).unwrap();
+                let page = Page {
+                    offset,
+                    limit,
+                    infer: &Vec::new,
+                }
+                .read(&json)
+                .unwrap();
                 got.extend(page.steps);
                 match page.next_offset {
                     Some(next) => offset = next,
@@ -241,6 +334,7 @@ mod tests {
             assert_eq!(got, steps, "limit {limit}");
         }
         let past = Page {
+            infer: &Vec::new,
             offset: usize::MAX,
             limit: 1,
         };

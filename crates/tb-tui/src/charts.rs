@@ -20,9 +20,7 @@ pub(crate) struct Ink {
     pub bg: Color,
     pub ink: Color,
     pub muted: Color,
-    pub accent: Color,
-    pub pass: Color,
-    pub warn: Color,
+    pub fail: Color,
 }
 
 impl Ink {
@@ -32,9 +30,7 @@ impl Ink {
             bg: p.bg,
             ink: p.ink,
             muted: p.muted,
-            accent: p.accent,
-            pass: p.pass,
-            warn: p.warn,
+            fail: p.fail,
         }
     }
 }
@@ -904,7 +900,7 @@ pub(crate) fn braille(
         canvas.stroke(a, b, faint);
     }
     for w in path.windows(2) {
-        canvas.stroke(w[0], w[1], ink.accent);
+        canvas.stroke(w[0], w[1], ink.ink);
     }
     let marks: Vec<(usize, usize)> = s
         .points
@@ -949,7 +945,7 @@ pub(crate) fn braille(
     for (((point, &(x, y)), name), rect) in s.points.iter().zip(&marks).zip(&names).zip(boxes).rev()
     {
         let (mark, color, text) = match point.rank {
-            Rank::Hull => ("●", ink.accent, ink.ink),
+            Rank::Hull => ("●", ink.ink, ink.ink),
             Rank::Pareto => ("○", ink.ink, ink.ink),
             Rank::Dominated => ("•", ink.muted, ink.muted),
             Rank::Partial => ("◌", ink.muted, ink.muted),
@@ -1330,7 +1326,7 @@ fn raster(cells: &[Cell], o: &Options, ink: Ink, width: usize, height: usize) ->
     for pair in s.intervals() {
         img.stroke(&pair.map(at), hair, ink.muted, 0.42);
     }
-    img.stroke(&path, (size / 7.0).max(1.5), ink.accent, 0.9);
+    img.stroke(&path, (size / 7.0).max(1.5), ink.ink, 0.9);
 
     let marks: Vec<(f64, f64)> = s.points.iter().map(|p| at(s.unit(p.cost, p.acc))).collect();
     let limit = ((plot.w / 2.0 / text_width(size, "0")) as usize).max(8);
@@ -1369,7 +1365,7 @@ fn raster(cells: &[Cell], o: &Options, ink: Ink, width: usize, height: usize) ->
         // A ground-coloured ring separates marks from the frontier line.
         img.disc((x, y), radius * 1.45, ink.bg);
         match point.rank {
-            Rank::Hull => img.disc((x, y), radius, ink.accent),
+            Rank::Hull => img.disc((x, y), radius, ink.ink),
             Rank::Pareto => {
                 img.disc((x, y), radius, ink.ink);
                 img.disc((x, y), radius * 0.55, ink.bg);
@@ -1439,9 +1435,7 @@ pub(crate) mod tests {
         bg: Color::hex(0x101315),
         ink: Color::hex(0xE6ECEF),
         muted: Color::hex(0x8C9AA3),
-        accent: Color::hex(0x2DD4BF),
-        pass: Color::hex(0x34D399),
-        warn: Color::hex(0xFBBF24),
+        fail: Color::hex(0xf87171),
     };
 
     pub(crate) fn trial(model: &str, task: &str, passed: bool, cost: f64) -> TrialRecord {

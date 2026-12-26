@@ -59,6 +59,7 @@ async fn opencode_stream_reaches_subscribers_and_late_http_viewers() -> Result<(
     assert!(
         matches!(events.try_recv()?, DaemonEvent::TrialStarted(t) if t.status == RunningAgent && t.tokens_in == 0)
     );
+    live.start(tb_core::ModelContext::default().into_preamble_steps("test prompt\n", None));
     live.started = Some(Instant::now());
     live.push(&mut trial, false, STREAM).await?;
     assert!(!layout.trajectory_json().exists());
@@ -72,6 +73,9 @@ async fn opencode_stream_reaches_subscribers_and_late_http_viewers() -> Result<(
         }
     }
     assert!(steps.len() > 2);
+    assert_eq!(steps[0].step_id, 1);
+    assert_eq!(steps[1].step_id, 2);
+    assert!(steps[2..].iter().all(|s| s.step_id >= 3));
     assert_eq!(updates, [trial.clone()]);
     assert_eq!(trial.status, RunningAgent);
     assert!(trial.agent_ms > 0);
@@ -108,10 +112,14 @@ async fn opencode_stream_reaches_subscribers_and_late_http_viewers() -> Result<(
     let first = page(0).await?;
     assert_eq!(first.next_offset, Some(1));
     assert_eq!(first.steps.len(), 1);
-    assert_eq!(first.steps[0].message, "hello world");
+    assert_eq!(first.steps[0].source, tb_core::StepSource::System);
     let second = page(1).await?;
-    assert_eq!(second.next_offset, None);
-    assert_eq!(second.steps[0].message, "next");
+    assert_eq!(second.next_offset, Some(2));
+    assert_eq!(second.steps[0].message, "test prompt\n");
+    assert_eq!(page(2).await?.steps[0].message, "hello world");
+    let last = page(3).await?;
+    assert_eq!(last.next_offset, None);
+    assert_eq!(last.steps[0].message, "next");
     assert!(page(usize::MAX).await?.steps.is_empty());
     let final_steps = live.finish(&mut trial, &layout, temp.path()).await?;
     live.phase(&mut trial, Grading).await;

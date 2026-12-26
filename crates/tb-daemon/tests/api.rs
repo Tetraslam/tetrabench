@@ -177,6 +177,52 @@ async fn configured_benchmarks_list_and_launch_from_empty_cwd() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn historical_preamble_is_paginated_without_rewriting_the_file() -> Result<()> {
+    let f = Fixture::new().await?;
+    let run = RunRecord {
+        run_id: "old".into(),
+        ..Default::default()
+    };
+    f.state.db.upsert_run(&run)?;
+    let trial = TrialRecord {
+        run_id: run.run_id.clone(),
+        trial_id: "legacy".into(),
+        task_id: "alpha".into(),
+        harness: "opencode".into(),
+        engine_kind: "local-ns".into(),
+        ..Default::default()
+    };
+    f.state.db.upsert_trial(&trial)?;
+    let layout = RunLayout::new(f.state.config.runs_dir(), &run.run_id)?.trial(&trial.trial_id)?;
+    layout.write_record(&trial)?;
+    layout.write_trajectory(&AtifTrajectory {
+        steps: vec![AtifStep::new(17, StepKind::Assistant, "old output")],
+        ..Default::default()
+    })?;
+    let original = fs::read(layout.trajectory_json())?;
+    for (i, source) in [StepSource::System, StepSource::User, StepSource::Agent]
+        .into_iter()
+        .enumerate()
+    {
+        let page: TrajectoryResponse = f
+            .get(&format!("/trials/legacy/trajectory?offset={i}&limit=1"))
+            .await?;
+        assert_eq!(page.next_offset, (i < 2).then_some(i + 1));
+        let step = &page.steps[0];
+        assert_eq!(step.source, source);
+        assert_eq!(step.step_id, i as u64 + 1);
+        if i < 2 {
+            assert_eq!(step.fields["inferred_from_task"], true);
+        }
+        if i == 1 {
+            assert_eq!(step.message, "Repair the answer in answer.txt.");
+        }
+    }
+    assert_eq!(original, fs::read(layout.trajectory_json())?);
+    Ok(())
+}
+
 struct Events {
     response: Response,
     pending: Vec<u8>,
@@ -323,6 +369,10 @@ async fn oracle_sse_artifacts_and_reindex() -> Result<()> {
     );
     let trajectory: AtifTrajectory = read_json(&layout.trial(&trial.trial_id)?.trajectory_json())?;
     trajectory.validate()?;
+    for (term, id_expected) in [("Harness", 1), ("Repair", 2)] {
+        let hits: Vec<SearchHit> = f.get(&format!("/search?q={term}&run_id={id}")).await?;
+        assert!(hits.iter().any(|hit| hit.step_id == Some(id_expected)));
+    }
     let hits: Vec<SearchHit> = f.get(&format!("/search?q=solving&run_id={id}")).await?;
     assert!(
         hits.iter()

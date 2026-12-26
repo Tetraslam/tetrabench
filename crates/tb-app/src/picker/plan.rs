@@ -169,19 +169,32 @@ impl NewRun {
     }
 
     pub fn command_parts(&self) -> Vec<String> {
-        let spec = self.spec();
+        Self::format_command(&self.spec(), &self.targets(), &self.stacks(), self.params())
+    }
+
+    pub(crate) fn replay(spec: &RunSpec) -> String {
+        let stacks = spec.mods.iter().map(String::as_str).collect::<Vec<_>>();
+        Self::format_command(spec, &spec.tasks, &stacks, vec![]).join(" ")
+    }
+
+    fn format_command(
+        spec: &RunSpec,
+        targets: &[String],
+        stacks: &[&str],
+        params: Vec<(&str, &str)>,
+    ) -> Vec<String> {
         let mut parts = vec!["tb run".to_string()];
-        parts.extend(self.targets().iter().map(|s| shell(s)));
+        parts.extend(targets.iter().map(|s| shell(s)));
         let mut axes = vec![];
         match spec.harnesses.as_slice() {
             [one] if one == "oracle" => parts.push("--oracle".into()),
-            [one] => parts.push(format!("--harness {one}")),
+            [one] => parts.push(format!("--harness {}", shell(one))),
             many => axes.push(format!("agent={}", many.join(","))),
         }
         for model in &spec.models {
             parts.push(format!("--model {}", shell(model)));
         }
-        match self.stacks().as_slice() {
+        match stacks {
             [] => (),
             [one] => parts.push(format!("--mod {}", shell(one))),
             many => axes.push(format!("mod={}", many.join(","))),
@@ -189,14 +202,14 @@ impl NewRun {
         if !axes.is_empty() {
             parts.push(format!("--matrix {}", shell(&axes.join(";"))));
         }
-        for (key, v) in self.params() {
+        for (key, v) in params {
             parts.push(if key == "strip-missing-secrets" {
                 format!("--mod-{key}")
             } else {
                 format!("--mod-{key} {}", shell(v))
             });
         }
-        parts.push(format!("--engine {}", spec.engine));
+        parts.push(format!("--engine {}", shell(&spec.engine)));
         parts.push(format!("-k {}", spec.k));
         if let Some(j) = spec.concurrency {
             parts.push(format!("-j {j}"));
@@ -204,8 +217,8 @@ impl NewRun {
         if let Some(t) = spec.timeout_secs {
             parts.push(format!("--timeout {t}"));
         }
-        for tag in spec.tags {
-            parts.push(format!("--tag {}", shell(&tag)));
+        for tag in &spec.tags {
+            parts.push(format!("--tag {}", shell(tag)));
         }
         if spec.notify {
             parts.push("--notify".into());

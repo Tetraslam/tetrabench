@@ -160,7 +160,21 @@ async fn oracle_passes_and_leaves_a_full_record() -> Result<()> {
     assert!(fs::read_to_string(layout.diff_patch())?.contains("+42"));
     let trajectory: tb_core::AtifTrajectory = tb_core::read_json(&layout.trajectory_json())?;
     trajectory.validate()?;
-    assert_eq!(trajectory.steps[0].output(), Some("solving"));
+    assert_eq!(trajectory.steps[0].kind(), StepKind::System);
+    let ctx = &trajectory.steps[0].fields["model_context"];
+    assert_eq!(ctx["workspace_files"], serde_json::json!(["answer.txt"]));
+    assert_eq!(ctx["timeout_secs"], 20);
+    assert_eq!(trajectory.steps[1].kind(), StepKind::User);
+    assert_eq!(trajectory.steps[1].message, "Write 42 to answer.txt.\n");
+    assert_eq!(trajectory.steps[2].output(), Some("solving"));
+    let streamed: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            DaemonEvent::TrialStep { step, .. } => Some(step.step_id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(streamed, [1, 2, 3]);
     for name in ["trial.step", "trial.log"] {
         assert!(events.iter().any(|event| event.event_name() == name));
     }
@@ -170,6 +184,7 @@ async fn oracle_passes_and_leaves_a_full_record() -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 async fn secrets_reach_the_agent_and_nothing_else() -> Result<()> {
     let mut fixture = Fixture::new()?;
+    fixture.task.instruction.push_str(FILE_TOKEN);
     // Prints both credentials every way an agent might, and saves them in the workspace.
     fixture.custom(
         r#"set -eu
@@ -185,6 +200,7 @@ touch /run/tb-config/state"#,
     );
     let source = fixture.temp.path().join("mod");
     fs::create_dir(&source)?;
+    fs::write(source.join("AGENTS.md"), format!("Read {TOKEN}\n"))?;
     let file = fixture.temp.path().join("file-token");
     fs::write(&file, FILE_TOKEN)?;
     fs::set_permissions(&file, fs::Permissions::from_mode(0o600))?;
@@ -218,6 +234,14 @@ touch /run/tb-config/state"#,
     let text = persisted(layout.dir())?;
     assert_eq!(trial.status, TrialStatus::Passed, "{trial:?}\n{text}");
     assert!(text.contains("half [REDACTED] [REDACTED]"), "{text}");
+    let trajectory: tb_core::AtifTrajectory = tb_core::read_json(&layout.trajectory_json())?;
+    let context = &trajectory.steps[0].fields["model_context"];
+    assert_eq!(context["instructions_overlay"], "Read [REDACTED]\n");
+    assert_eq!(
+        trajectory.steps[1].message,
+        "Write 42 to answer.txt.\n[REDACTED]"
+    );
+    assert_eq!(context["mcp_servers"], serde_json::json!(["x"]));
     assert!(layout.artifacts_dir().join("report.txt").is_file());
     let events = serde_json::to_string(&events)?;
     let record = serde_json::to_string(&trial)?;
@@ -273,7 +297,7 @@ async fn cancelling_keeps_the_partial_trajectory() -> Result<()> {
     assert_eq!(trial.status, TrialStatus::Cancelled, "{trial:?}");
     assert!(trial.reward.is_none());
     let trajectory: tb_core::AtifTrajectory = tb_core::read_json(&layout.trajectory_json())?;
-    assert_eq!(trajectory.steps.len(), 1);
+    assert_eq!(trajectory.steps.len(), 3);
     assert!(!layout.verifier_log().exists());
     Ok(())
 }

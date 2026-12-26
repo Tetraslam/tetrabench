@@ -2,17 +2,16 @@
 //! engraved labels, tabular figures, hairline panels, code wells, diffs and unit formatting.
 
 use rune::tok::TextStyle;
-use rune::{Color, El, LoopSpec, Shape, Tx, canvas, col, el, row, text};
+use rune::{Color, El, LoopSpec, Tx, col, el, row, text};
 use rune_kit::{ScrollBar, ScrollBarStyle};
-use rune_ui::color::mix_srgb;
 use rune_ui::{Button, Paint, surface};
 use tb_core::GateResult;
 
 use crate::app::App;
-use crate::theme::{Verdict, verdict};
+use crate::theme::verdict;
 
 /// Inset shared by every pane's content.
-pub const PAD: f32 = 20.0;
+pub const PAD: f32 = 24.0;
 /// Height of a pane's toolbar row.
 pub const BAR_H: f32 = 44.0;
 /// Height of a dense table row.
@@ -257,7 +256,8 @@ pub fn code(p: Paint, key: &str, src: &str, max_lines: Option<usize>, ink: Color
             .key(format!("l{i}"))
             .font(f)
             .color(ink)
-            .truncate()
+            .w_full()
+            .wrap()
             .selectable(true),
         );
     }
@@ -267,51 +267,6 @@ pub fn code(p: Paint, key: &str, src: &str, max_lines: Option<usize>, ink: Color
                 .font(f)
                 .color(p.muted())
                 .nowrap(),
-        );
-    }
-    well(p, block)
-}
-
-/// A unified diff: additions and removals in the verdict inks over a faint wash, hunk headers
-/// in the accent, context quiet.
-pub fn diff(p: Paint, key: &str, patch: &str, max_lines: Option<usize>) -> El {
-    let v = verdict(p);
-    let f = fig(p, 12.0);
-    let total = patch.lines().count();
-    let shown = max_lines.map_or(total, |m| m.min(total));
-    let mut block = col().key(key.to_owned()).w_full().py(6.0);
-    for (i, line) in patch.lines().take(shown).enumerate() {
-        let (ink, wash) = match line.as_bytes().first() {
-            Some(b'+') if !line.starts_with("+++") => (v.pass, Some(v.pass.alpha(0.09))),
-            Some(b'-') if !line.starts_with("---") => (v.fail, Some(v.fail.alpha(0.09))),
-            Some(b'@') => (v.live, None),
-            Some(b'd' | b'+' | b'-' | b'i') => (p.faint(), None),
-            _ => (p.muted(), None),
-        };
-        let mut r = row().key(format!("d{i}")).w_full().px(12.0).child(
-            text(if line.is_empty() {
-                " ".to_owned()
-            } else {
-                line.to_owned()
-            })
-            .font(f)
-            .color(ink)
-            .truncate()
-            .selectable(true),
-        );
-        if let Some(w) = wash {
-            r = r.fill(w);
-        }
-        block = block.child(r);
-    }
-    if shown < total {
-        block = block.child(
-            row().px(12.0).child(
-                text(more_lines(total - shown))
-                    .font(f)
-                    .color(p.muted())
-                    .nowrap(),
-            ),
         );
     }
     well(p, block)
@@ -352,39 +307,6 @@ pub fn dotted(p: Paint, tags: &[String], ink: Color) -> El {
         r = r.child(tag);
     }
     r
-}
-
-/// The ink and well a pass rate is drawn in. Failures carry the weight; a clean pass is quiet.
-pub fn heat(p: Paint, rate: Option<f64>) -> (Color, Color) {
-    let v = verdict(p);
-    let ground = p.spec.bg_card;
-    match rate {
-        None => (p.faint(), ground),
-        Some(r) if r >= 0.999 => (v.pass, mix_srgb(ground, v.pass, 0.07)),
-        Some(r) if r <= 0.001 => (v.fail, mix_srgb(ground, v.fail, 0.24)),
-        Some(r) if r >= 0.5 => (v.warn, mix_srgb(ground, v.warn, 0.11)),
-        Some(_) => (v.warn, mix_srgb(ground, v.fail, 0.14)),
-    }
-}
-
-/// The ink for a verdict word.
-pub fn verdict_ink(p: Paint, v: Verdict, passed: Option<bool>) -> Color {
-    match passed {
-        Some(true) => v.pass,
-        Some(false) => v.fail,
-        None => p.faint(),
-    }
-}
-
-/// A horizontal measure: `frac` of `width` filled in `ink` over a hairline track.
-pub fn meter(p: Paint, frac: f64, width: f32, height: f32, ink: Color) -> El {
-    let w = (frac.clamp(0.0, 1.0) as f32 * width).round();
-    let shape = Shape::new()
-        .rect([0.0, 0.0, width, height], p.spec.border)
-        .rect([0.0, 0.0, w, height], ink);
-    canvas(shape.view_box(width, height))
-        .size(width, height)
-        .a11y_hidden()
 }
 
 /// A pane's first row: its title, a line of context, and whatever acts on it.

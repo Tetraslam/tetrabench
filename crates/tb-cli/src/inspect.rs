@@ -59,6 +59,9 @@ pub enum Inspect {
     Trace {
         /// Trial ID, unique prefix or directory.
         trial: String,
+        /// Show the full launch context and instruction.md only.
+        #[arg(long, conflicts_with_all = ["step", "diff", "logs"])]
+        prompt: bool,
         /// Show one step in full.
         #[arg(long)]
         step: Option<u64>,
@@ -203,6 +206,7 @@ pub async fn run(cmd: Inspect, ctx: &crate::Context) -> Result<Value> {
         Inspect::Show { run } => show(ctx, &run).await,
         Inspect::Trace {
             trial,
+            prompt,
             step,
             diff,
             logs,
@@ -210,6 +214,7 @@ pub async fn run(cmd: Inspect, ctx: &crate::Context) -> Result<Value> {
             full,
         } => {
             let view = TraceView {
+                prompt,
                 step,
                 diff,
                 logs,
@@ -429,6 +434,7 @@ fn show_run(
 }
 
 struct TraceView {
+    prompt: bool,
     step: Option<u64>,
     diff: bool,
     logs: Option<Log>,
@@ -438,6 +444,49 @@ struct TraceView {
 
 async fn trace(ctx: &crate::Context, name: &str, view: TraceView) -> Result<Value> {
     let found = source::find_trial(ctx, name).await?;
+    if view.prompt {
+        let steps = found.preamble(ctx).await?;
+        let system = steps
+            .first()
+            .filter(|s| s.source == tb_core::StepSource::System);
+        let context = system.and_then(|s| s.fields.get("model_context"));
+        let user = steps
+            .get(usize::from(system.is_some()))
+            .filter(|s| s.source == tb_core::StepSource::User)
+            .context("this trajectory has no initial prompt")?;
+        let inferred = user
+            .fields
+            .get("inferred_from_task")
+            .is_some_and(|v| v == true);
+        if !ctx.json {
+            if inferred {
+                say("From task definition (inferred)");
+            }
+            if let Some(context) = context {
+                let mut model: tb_core::ModelContext = serde_json::from_value(context.clone())?;
+                let overlay = model.instructions_overlay.take();
+                say("[system]");
+                say(&model.render_summary());
+                if let Some(digest) = model.mod_digest {
+                    say(&format!("Mod digest: {digest}"));
+                }
+                if !model.argv.is_empty() {
+                    say(&format!("Argv: {}", json!(model.argv)));
+                }
+                if let Some(text) = overlay {
+                    say("Instructions overlay:");
+                    say(&text);
+                }
+            } else if let Some(step) = system {
+                show_step(step, usize::MAX);
+            }
+            say("[prompt] instruction.md");
+            say(&text_of(&user.message));
+        }
+        return Ok(
+            json!({"model_context": context, "prompt": user.message, "inferred_from_task": inferred}),
+        );
+    }
     let detail = found.detail(ctx).await?;
     let mut value = serde_json::to_value(&detail)?;
     if !ctx.json {
@@ -525,7 +574,19 @@ fn show_trial(t: &TrialRecord) {
 }
 
 fn show_step(step: &AtifStep, lines: usize) {
-    let mut head = format!("\n#{} {}", step.step_id, wire(&step.kind()));
+    let label = match step.source {
+        tb_core::StepSource::System => "[system]".into(),
+        tb_core::StepSource::User => "[prompt]".into(),
+        tb_core::StepSource::Agent => wire(&step.kind()),
+    };
+    let mut head = format!("\n#{} {label}", step.step_id);
+    if step
+        .fields
+        .get("inferred_from_task")
+        .is_some_and(|v| v == true)
+    {
+        head += " (from task definition)";
+    }
     if let Some(ms) = step.extra.as_ref().and_then(|extra| extra.duration_ms) {
         head += &format!("  {}", duration(ms));
     }

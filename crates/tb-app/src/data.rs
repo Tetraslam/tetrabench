@@ -20,6 +20,11 @@ pub struct Dataset {
 
 #[derive(Clone, Debug, Default)]
 pub struct Run {
+    /// Pass evidence for older runs outside the initial trial fetch.
+    pub archived_passes: u64,
+    pub duration_ms: Option<u64>,
+    /// Derived from the full launch spec, before reducing axes for the rail.
+    pub command: Option<String>,
     pub id: String,
     pub name: String,
     pub model: String,

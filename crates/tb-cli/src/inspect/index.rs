@@ -333,6 +333,13 @@ fn insert_steps(conn: &Connection, trial: &TrialRecord, steps: &[AtifStep]) -> R
 /// Everything readable in a step, one part per line.
 fn step_text(step: &AtifStep) -> String {
     let mut parts = vec![super::text_of(&step.message)];
+    if let Some(context) = step.fields.get("model_context") {
+        for key in ["argv", "mod_digest"] {
+            if let Some(value) = context.get(key) {
+                parts.push(super::text_of(value));
+            }
+        }
+    }
     parts.extend(step.reasoning_content.clone());
     for call in &step.tool_calls {
         parts.push(format!("{} {}", call.function_name, call.arguments));

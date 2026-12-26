@@ -320,7 +320,7 @@ fn inspect_filter_patch_and_live_tail() {
     assert_eq!(snapshot(&app), first);
     app.press("/");
     app.type_text("subvolume");
-    expect(&app, &["/subvolume", "grep: subvolume"]);
+    expect(&app, &["/subvolume", "pattern: subvolume"]);
     app.press("enter");
     assert!(!ui.borrow().state.searching);
     app.press("escape");
@@ -360,6 +360,8 @@ fn inspect_filter_patch_and_live_tail() {
                 .collect::<String>(),
         )),
     }));
+    expect(&app, &["[Enter: show all 90 lines]"]);
+    app.press("enter");
     let start = snapshot(&app);
     app.press("l");
     assert_ne!(snapshot(&app), start);
@@ -625,7 +627,7 @@ fn view_shortcuts_change_the_visible_data_and_settings_cancel_cleanly() {
     for (screen, controls) in [
         ("1", &["m", "s"][..]),
         ("2", &["v", "t", "b", "p"]),
-        ("3", &["x", "y", "l", "c", "s"]),
+        ("3", &["x", "y", "shift+l", "c", "s"]),
         ("4", &["r", "i", "m", "s"]),
         ("5", &["tab"]),
     ] {
@@ -719,7 +721,7 @@ fn task_audit_and_draft_need_confirmation_and_keep_the_filtered_target() {
     assert!(req.oracle && req.noop && req.engine.is_some());
     app.press("tab");
     assert!(matches!(rx.try_recv(), Ok(Command::Mine(_))));
-    for (key, value) in [("s", "42"), ("l", "17")] {
+    for (key, value) in [("s", "42"), ("shift+l", "17")] {
         app.press(key);
         app.type_text(value);
         app.press("enter");
@@ -727,7 +729,7 @@ fn task_audit_and_draft_need_confirmation_and_keep_the_filtered_target() {
             panic!("expected query")
         };
         assert_eq!(query.min_score, Some(42.));
-        if key == "l" {
+        if key == "shift+l" {
             assert_eq!(query.limit, Some(17));
         }
     }

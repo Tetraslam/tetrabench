@@ -26,7 +26,15 @@ fn trial(harness: &str, model: &str) -> TrialRecord {
 }
 
 fn built(task: &TaskSpec, trial: &TrialRecord) -> Result<ModalTrial> {
-    let built = build(&TbConfig::default(), &RunSpec::default(), trial, task, None)?;
+    let (built, preamble) = build(&TbConfig::default(), &RunSpec::default(), trial, task, None)?;
+    assert_eq!(preamble[1].message, task.instruction);
+    if trial.harness == "codex" {
+        let argv = preamble[0].fields["model_context"]["argv"]
+            .as_array()
+            .unwrap();
+        assert!(argv.iter().any(|a| a == "<instruction.md>"));
+        assert!(!argv.iter().any(|a| a == &task.instruction));
+    }
     ModalBatch {
         run_id: "r".into(),
         trials: vec![built.clone()],
@@ -280,9 +288,21 @@ fn ledger(job: &Job) -> Ledger {
 async fn a_batch_is_imported_and_settled() {
     let dir = tempfile::tempdir().unwrap();
     let (state, job, pending) = open(dir.path());
+    let layout = job
+        .writer
+        .layout()
+        .trial(&pending[0].trial.trial_id)
+        .unwrap();
     let fake = Fake::default();
     let engine = ModalEngine::new(fake.clone());
     assert!(drive(&job, &engine, pending).await.unwrap() == Outcome::Settled);
+    let trajectory: tb_core::AtifTrajectory = read_json(&layout.trajectory_json()).unwrap();
+    trajectory.validate().unwrap();
+    let context = &trajectory.steps[0].fields["model_context"];
+    assert_eq!(context["engine"], "modal");
+    assert_eq!(context["workspace_files"], serde_json::json!(["a.py"]));
+    assert_eq!(trajectory.steps[1].message, "use token=abc and don't stop");
+    assert!(!layout.dir().join(PREAMBLE).exists());
     assert_eq!(job.close().unwrap().status, RunStatus::Completed);
     let summary = state.db.summary("r1").unwrap();
     assert_eq!((summary.finished, summary.passed), (3, 3));

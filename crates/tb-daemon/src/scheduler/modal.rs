@@ -20,8 +20,8 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tb_core::{
-    GateResult, GraderKind, NetworkMode, RunSpec, TaskSpec, TbConfig, TrialLayout, TrialRecord,
-    TrialStatus, atomic_write_json, read_json,
+    AtifStep, GateResult, GraderKind, NetworkMode, RunSpec, TaskSpec, TbConfig, TrialLayout,
+    TrialRecord, TrialStatus, atomic_write_json, read_json,
 };
 use tb_engines::{
     ModalBatch, ModalEngine, ModalHarness, ModalRunState, ModalStatus, ModalTrial, modal::MAX_BATCH,
@@ -48,6 +48,7 @@ const DEFAULT_AGENT_SECS: u64 = 900;
 const TIMEOUT_EXIT_CODE: i32 = 124;
 
 const LEDGER_FILE: &str = "modal.json";
+const PREAMBLE: &str = "modal-preamble.json";
 const POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 5000 });
 /// Every pull downloads the whole batch again, so partial ones are spaced out.
 const PULL_EVERY: Duration = Duration::from_secs(30);
@@ -207,8 +208,12 @@ impl Batches<'_> {
                 })
                 .await?
             };
-            specs.push(spec.with_context(|| format!("trial {id}"))?);
+            let (spec, preamble) = spec.with_context(|| format!("trial {id}"))?;
+            specs.push(spec);
             job.begin(&mut trial).await?;
+            // A detached batch may be imported by a different daemon after a restart.
+            let path = job.writer.layout().trial(id)?.dir().join(PREAMBLE);
+            spawn_blocking(move || atomic_write_json(&path, &preamble)).await??;
             // From here on the previous attempt's files are gone.
             let started = Pending {
                 trial,
@@ -416,7 +421,21 @@ fn import_trial(job: &Job, trial: &mut TrialRecord, task: &TaskSpec, dir: &Path)
     let log = String::from_utf8_lossy(&fs::read(layout.agent_log())?).into_owned();
     let (mut trajectory, usage) = lookup(&trial.harness)?.finalize_trajectory(&log, dir)?;
     trajectory.session_id = trial.trial_id.clone();
+    let verdict: Value = read_json(&dir.join("trial.json"))?;
+    let path = layout.dir().join(PREAMBLE);
+    if path.try_exists()? {
+        let mut preamble: Vec<AtifStep> = read_json(&path)?;
+        let started = verdict["started_at"]
+            .as_str()
+            .or(trial.started_at.as_deref());
+        for step in &mut preamble {
+            step.timestamp = started.map(str::to_owned);
+        }
+        trajectory.prepend_steps(preamble);
+    }
+    trajectory.validate()?;
     layout.write_trajectory(&trajectory)?;
+    apply_verdict(trial, task, verdict)?;
 
     trial.tokens_in = usage.tokens_in;
     trial.tokens_out = usage.tokens_out;
@@ -424,7 +443,6 @@ fn import_trial(job: &Job, trial: &mut TrialRecord, task: &TaskSpec, dir: &Path)
     trial.tokens_reasoning = usage.tokens_reasoning;
     trial.cost_usd = usage.cost_usd;
     trial.cost_source = usage.cost_source;
-    apply_verdict(trial, task, read_json(&dir.join("trial.json"))?)?;
     if trial.status == TrialStatus::Failed
         && trial.tokens_out == 0
         && lookup(&trial.harness)?.package().is_some()
@@ -447,6 +465,7 @@ fn import_trial(job: &Job, trial: &mut TrialRecord, task: &TaskSpec, dir: &Path)
     ] {
         db.index_text(trial, source, &String::from_utf8_lossy(&fs::read(path)?))?;
     }
+    let _ = fs::remove_file(path);
     Ok(())
 }
 
@@ -520,7 +539,8 @@ pub(super) fn check(
         let task = tasks.get(&trial.task_id).context("task is not loaded")?;
         let bundle = bundles.get(&trial.mod_name, &trial.harness);
         let context = || format!("{} with {} on Modal", trial.task_id, trial.harness);
-        let built = build(config, spec, trial, task, bundle.as_deref()).with_context(context)?;
+        let (built, _) =
+            build(config, spec, trial, task, bundle.as_deref()).with_context(context)?;
         ModalBatch {
             run_id: "check".into(),
             trials: vec![built],
@@ -537,7 +557,7 @@ fn build(
     trial: &TrialRecord,
     task: &TaskSpec,
     bundle: Option<&ResolvedModBundle>,
-) -> Result<ModalTrial> {
+) -> Result<(ModalTrial, Vec<AtifStep>)> {
     let harness = lookup(&trial.harness)?;
     let oracle = trial.harness == "oracle";
     ensure_supported(task, oracle)?;
@@ -623,6 +643,8 @@ fn build(
             }
         }
     }
+    let instructions = crate::preamble::overlay(&run.files, Path::new(CONFIG_ROOT), &trial.harness)
+        .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
     for (path, bytes) in run.files {
         let relative = path
             .strip_prefix(HOME)
@@ -651,6 +673,28 @@ fn build(
     run.env.retain(|name, _| !keys.contains(name));
     let script = script(&run.env, &late, &executable, agent_secs, &run.argv)?;
     overlay.insert(SCRIPT.into(), script);
+    let redactor = crate::trial::redact::Redactor::with_providers(
+        bundle
+            .into_iter()
+            .flat_map(|b| b.secrets.env.values())
+            .map(|v| v.expose()),
+    );
+    let mut files = crate::preamble::Workspace::default();
+    for name in workspace.files.keys() {
+        files.add(name.clone());
+    }
+    let preamble = crate::preamble::Capture {
+        trial,
+        task,
+        model: &ctx.model,
+        workdir: WORKDIR,
+        argv: &run.argv,
+        timeout_secs: Some(agent_secs),
+        bundle,
+        overlay: instructions.as_deref(),
+        workspace: files,
+    }
+    .steps(|s| redactor.text(s).into_owned())?;
 
     let mut out = ModalTrial::new(
         &trial.trial_id,
@@ -667,7 +711,7 @@ fn build(
     out.mod_name = trial.mod_name.clone();
     out.mod_digest = trial.mod_digest.clone();
     out.attempt = trial.attempt;
-    Ok(out)
+    Ok((out, preamble))
 }
 
 /// The worker has one image, no per-task setup and only the script grader. Running a task

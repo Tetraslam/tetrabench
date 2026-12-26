@@ -172,7 +172,9 @@ fn models(s: &App, p: Paint) -> El {
 }
 
 fn flag(p: Paint, key: &str, title: &str, on: bool, access: fn(&mut NewRun) -> &mut bool) -> El {
-    ui::tactile(row(), p)
+    interact::focus_ring(ui::tactile(row(), p), p, 0.)
+        .focusable(true)
+        .keyboard_focus_only()
         .key(key.to_owned())
         .role("checkbox")
         .checked(on)

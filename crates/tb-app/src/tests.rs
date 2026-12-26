@@ -11,6 +11,7 @@ use crate::theme::DEFAULT;
 use crate::views::runs::Pane;
 use crate::{commands, data, overlays, parse, spec};
 
+mod keyboard;
 mod mouse;
 
 fn key(k: Key) -> KeyEvent {
@@ -241,7 +242,9 @@ fn initial_selection_uses_evidence_once_and_never_steals_focus() {
     let (r, t) = app.traj.trial.unwrap();
     assert_eq!(app.runs.run, r);
     assert_eq!(selected.trials[t].rec.status, TrialStatus::Failed);
-    assert_eq!(hinted(&app)[0], "open failed attempt");
+    assert_eq!(hinted(&app)[0], "focus tasks");
+    app::on_key(&mut app, &key(Key::Enter), &mut Tx::default());
+    assert_eq!(app.runs.pane, Pane::Matrix);
     app::on_key(&mut app, &key(Key::Enter), &mut Tx::default());
     assert_eq!(app.view, View::Trajectory);
     let (r, t) = app.traj.trial.unwrap();
@@ -258,7 +261,7 @@ fn arrows_and_vi_keys_walk_the_rail_and_the_matrix() {
     assert_eq!(r.app.runs.run, 1);
     assert!(r.press(key(Key::Down)) && r.press(key(Key::Up)));
     assert_eq!(r.app.runs.run, 1);
-    // `l` crosses into the matrix; there `j`/`k` walk tasks and `h`/`l` walk runs.
+    // `l` crosses into the table; another `l` focuses a specific attempt.
     r.keys("l");
     assert_eq!(r.app.runs.pane, Pane::Matrix);
     let first = r.app.runs.task;
@@ -267,9 +270,9 @@ fn arrows_and_vi_keys_walk_the_rail_and_the_matrix() {
     r.keys("kkk");
     assert_eq!(r.app.runs.task, first);
     r.keys("l");
-    assert_eq!(r.app.runs.run, 2);
-    r.keys("hh");
-    assert_eq!(r.app.runs.run, 0);
+    assert_eq!(r.app.runs.pane, Pane::Attempt);
+    assert_eq!(r.app.runs.run, 1);
+    r.keys("h");
     assert_eq!(r.app.runs.pane, Pane::Matrix);
     r.keys("h");
     assert_eq!(r.app.runs.pane, Pane::Rail);
@@ -408,8 +411,9 @@ fn window_keys_toggle_theme_sidebar_palette_and_sheets() {
     r.keys("n");
     assert_eq!(r.app.dialog, Some(Dialog::NewRun));
     r.esc();
-    r.keys("R");
-    assert_eq!(r.app.dialog, Some(Dialog::NewRun));
+    r.keys("xxR");
+    assert!(r.app.resume.is_armed());
+    assert_eq!(r.app.dialog, None);
     r.esc();
 
     let toasts = r.app.ws.toasts.len();
@@ -581,6 +585,26 @@ fn every_key_on_the_sheet_does_something_where_the_sheet_says() {
                 ("Typing a search", _) => continue,
                 ("Diff Lab", caps) => sheet_key(caps, &on(View::Diff)),
                 ("Pareto", caps) => sheet_key(caps, &on(View::Pareto)),
+                ("Engines", caps) => sheet_key(caps, &on(View::Engines)),
+                ("Run info", caps) => sheet_key(caps, &|s| {
+                    crate::views::on_key(s, Press::Char('i'), &mut Tx::default());
+                }),
+                ("Matrix", caps) => sheet_key(caps, &|s| {
+                    for c in ['i', 'm'] {
+                        crate::views::on_key(s, Press::Char(c), &mut Tx::default());
+                    }
+                }),
+                ("Bench", ["Shift", "R"]) => {
+                    let mut r = Rig::new();
+                    r.keys("xxR");
+                    r.app.resume.is_armed()
+                }
+                (_, ["{", "}"]) => ["{", "}"].into_iter().all(|c| {
+                    sheet_key(&[c], &|s| {
+                        s.view = View::Trajectory;
+                        s.traj.tab = crate::views::trajectory::Tab::Diff;
+                    })
+                }),
                 (_, ["Ctrl", c]) => Rig::new().press(ctrl(c.to_ascii_lowercase().parse().unwrap())),
                 ("Go to", [g, v]) => {
                     let mut r = Rig::new();
@@ -591,7 +615,7 @@ fn every_key_on_the_sheet_does_something_where_the_sheet_says() {
                 (_, [a, b]) if *a != "Shift" => {
                     sheet_key(&[a], &on(View::Trajectory)) && sheet_key(&[b], &on(View::Trajectory))
                 }
-                ("Trajectory", caps) => sheet_key(caps, &live),
+                ("Trajectory" | "Reading" | "Trace controls", caps) => sheet_key(caps, &live),
                 ("With a search on", caps) => sheet_key(caps, &searched),
                 ("Tasks & Mine", caps) | (_, caps @ ["Tab"]) => sheet_key(caps, &on(View::Tasks)),
                 (_, caps @ (["Esc"] | ["H"])) => sheet_key(caps, &|s| s.runs.pane = Pane::Matrix),
@@ -613,9 +637,9 @@ fn hinted(s: &App) -> Vec<&'static str> {
 #[test]
 fn the_hint_bar_follows_the_pane_and_the_state() {
     let mut s = App::demo();
-    assert_eq!(hinted(&s), ["open active attempt", "compare", "new run"]);
+    assert_eq!(hinted(&s), ["focus tasks", "new run"]);
     s.runs.pane = Pane::Matrix;
-    assert_eq!(hinted(&s), ["inspect", "compare", "new run"]);
+    assert_eq!(hinted(&s), ["inspect", "attempts", "new run"]);
     s.data = data::Dataset::default();
     s.conn = Conn::Online {
         version: "2.0.0".into(),
@@ -652,7 +676,7 @@ fn offline_nothing_can_be_changed() {
     r.keys("n");
     assert_eq!(r.app.dialog, None);
     // Only actions available against the snapshot are offered.
-    assert_eq!(hinted(&r.app), ["open active attempt", "compare"]);
+    assert_eq!(hinted(&r.app), ["focus tasks"]);
     // Nor does the button answer, though the snapshot can still be read.
     let mut rt = runtime(r.app, WINDOW, true);
     rt.frame(0.0);
@@ -672,7 +696,7 @@ fn a_middling_window_keeps_the_runs_in_reach() {
     let mut rt = runtime(App::demo(), (960.0, 640.0), true);
     rt.frame(0.0);
     assert_eq!(rt.state.nav_form(), app::NavForm::Rail);
-    rt.click("run-next");
+    rt.click(&format!("run-{}", rt.state.data.runs[1].id));
     rt.frame(0.1);
     assert_eq!(rt.state.runs.run, 1);
     for v in View::ALL {
@@ -737,7 +761,12 @@ fn no_task_detail_opens_on_a_sliced_row() {
         app.view = View::Tasks;
         let mut rt = runtime(app, WINDOW, true);
         rt.frame(0.0);
-        rt.click(&format!("task-{id}"));
+        let target = format!("task-{id}");
+        rt.update(|_, tx| tx.scroll_into_view_in("task-rows", target.clone()));
+        rt.frame(0.1);
+        rt.settle_all();
+        rt.frame(0.1);
+        rt.click(&target);
         for i in 1..5 {
             rt.frame(f64::from(i) * 0.1);
         }
@@ -885,7 +914,7 @@ fn n_opens_the_sheet_on_the_selected_task_only_from_the_catalogue() {
             s.view = View::Tasks;
             s
         })
-        .contains(&"run task")
+        .contains(&"options")
     );
 }
 
@@ -971,6 +1000,10 @@ fn our_flags_become_runes_and_a_scene_implies_the_fixture() {
     assert_eq!(launch.daemon.as_deref(), Some("http://127.0.0.1:9"));
     assert_eq!(rest, argv("--scene diff"));
 
+    let (launch, rest) = parse(argv("--workspace trajectory"));
+    assert!(!launch.demo && rest.is_empty());
+    assert_eq!(App::with(launch).view, View::Trajectory);
+
     let (launch, rest) = parse(Vec::new());
     assert!(!launch.demo && launch.dark.is_none() && rest.is_empty());
 }
@@ -980,6 +1013,7 @@ fn every_scene_named_in_the_brief_exists_and_draws() {
     let scenes = spec().scenes;
     for name in [
         "runs",
+        "run-info",
         "messy",
         "resume",
         "cancel",

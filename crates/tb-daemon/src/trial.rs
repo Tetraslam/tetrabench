@@ -10,7 +10,7 @@
 
 mod launch;
 mod live;
-mod redact;
+pub(crate) mod redact;
 #[cfg(test)]
 mod tests;
 mod workspace;
@@ -314,8 +314,22 @@ impl Job<'_> {
 
         let mut exec = command.exec;
         exec.timeout_secs = limit;
+        let workspace = blocking(move || crate::preamble::Workspace::scan(&before)).await?;
+        let preamble = crate::preamble::Capture {
+            trial,
+            task: self.task,
+            model: &command.model,
+            workdir: &place.workdir,
+            argv: &exec.argv,
+            timeout_secs: limit,
+            bundle: self.bundle,
+            overlay: command.overlay.as_deref(),
+            workspace,
+        }
+        .steps(|s| live.redactor().text(s).into_owned())?;
         trial.setup_ms = (started.elapsed().as_millis() as u64).max(1);
         live.phase(trial, TrialStatus::RunningAgent).await;
+        live.start(preamble);
         let began = Instant::now();
         let output = live.run(sandbox, exec, trial, began).await;
         trial.agent_ms = (began.elapsed().as_millis() as u64).max(1);

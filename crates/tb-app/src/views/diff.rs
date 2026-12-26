@@ -9,22 +9,28 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, text};
-use rune_ui::{
-    EmptyState, Paint, Picker, PickerOption, PickerState, ScrubNumber, Segmented, icons, interact,
-    ornament,
-};
+use rune_ui::{EmptyState, Paint, ScrubNumber, Segmented, icons, interact, ornament};
 use tb_core::{GateResult, RunDiff, TaskDiff, TaskFlip, TaskOutcome, TrialStatus};
 
 use super::Hint;
 use crate::app::{App, Press};
 use crate::data::{Dataset, Run, Trial};
-use crate::theme::verdict;
+
 use crate::ui::{self, PAD};
 
 const SCRUB: &str = "diff-samples";
 const LEVELS: [usize; 3] = [90, 95, 99];
+const FILTERS: [&str; 6] = [
+    "All",
+    "Flips",
+    "Regressed",
+    "Improved",
+    "Rate changes",
+    "Unchanged",
+];
 struct Controls {
-    pickers: [PickerState; 2],
+    option: Option<usize>,
+    picker: Option<(bool, usize)>,
     samples: ScrubNumber,
     confidence: usize,
     metric: Metric,
@@ -33,7 +39,8 @@ struct Controls {
 impl Default for Controls {
     fn default() -> Self {
         Self {
-            pickers: Default::default(),
+            option: None,
+            picker: None,
             samples: ScrubNumber::new(10_000., 1_000., 50_000., 250.)
                 .expect("valid bootstrap range")
                 .decimals(0),
@@ -192,6 +199,7 @@ pub struct State {
     /// The task under the cursor; the first listed when unset or gone.
     cursor: Option<String>,
     open: Open,
+    trace: Option<bool>,
     unchanged: bool,
     excluded: bool,
     /// Heights as last laid out: the table with its head and foot, and the open comparison.
@@ -206,11 +214,13 @@ impl State {
     }
 
     pub fn set(&mut self, a: usize, b: usize) {
+        self.controls.picker = None;
         self.a = a;
         self.b = b;
         self.picked = true;
         self.cursor = None;
         self.open = Open::Auto;
+        self.trace = None;
         self.unchanged = false;
         self.excluded = false;
         self.cache.replace(None);
@@ -422,6 +432,7 @@ fn swap(s: &mut App) {
 fn toggle(s: &mut App, task: &str, tx: &mut Tx) {
     let Some(lab) = lab(s) else { return };
     let open = s.diff.opened(&lab) == Some(task);
+    s.diff.trace = None;
     s.diff.cursor = Some(task.to_owned());
     s.diff.open = if open {
         Open::None
@@ -437,6 +448,7 @@ fn toggle(s: &mut App, task: &str, tx: &mut Tx) {
 /// Lists the unchanged tasks, or folds them back into their summary row.
 fn toggle_unchanged(s: &mut App, tx: &mut Tx) {
     let Some(lab) = lab(s) else { return };
+    s.diff.trace = None;
     let open = !s.diff.unchanged;
     s.diff.unchanged = open;
     s.diff.cursor = Some(UNCHANGED.to_owned());
@@ -448,6 +460,7 @@ fn toggle_unchanged(s: &mut App, tx: &mut Tx) {
 }
 
 fn toggle_excluded(s: &mut App, tx: &mut Tx) {
+    s.diff.trace = None;
     s.diff.excluded = !s.diff.excluded;
     s.diff.cursor = Some(EXCLUDED.to_owned());
     tx.instant();
@@ -463,12 +476,106 @@ fn open_side(s: &mut App, task: &str, candidate: bool, tx: &mut Tx) {
     }
 }
 
+fn filter(s: &mut App, i: usize, tx: &mut Tx) {
+    s.diff.controls.filter = i;
+    s.diff.cursor = None;
+    s.diff.trace = None;
+    s.diff.open = Open::Auto;
+    s.diff.unchanged = i == 5;
+    tx.instant();
+}
+
+fn choose(s: &mut App, candidate: bool, index: usize) {
+    if candidate {
+        s.diff.set(s.diff.a, index);
+    } else {
+        s.diff.set(index, s.diff.b);
+    }
+}
+
+fn options_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
+    let c = &mut s.diff.controls;
+    if press == Press::Char('o') {
+        c.option = c.option.is_none().then_some(0);
+        c.picker = None;
+        s.diff.trace = None;
+        tx.blur();
+        return true;
+    }
+    let Some(i) = c.option else { return false };
+    if let Some((candidate, at)) = c.picker {
+        let n = s.data.runs.len();
+        let to = match press {
+            Press::Down | Press::Right | Press::Tab => (at + 1) % n,
+            Press::Up | Press::Left => (at + n - 1) % n,
+            Press::Home => 0,
+            Press::End => n - 1,
+            Press::Enter | Press::Esc => {
+                c.picker = None;
+                if press == Press::Enter && at < n {
+                    choose(s, candidate, at);
+                }
+                tx.blur();
+                return true;
+            }
+            _ => return false,
+        };
+        c.picker = Some((candidate, to));
+        tx.scroll_into_view_in(
+            "run-list",
+            format!("run-{}-option-{to}", usize::from(candidate)),
+        );
+        return true;
+    }
+    let step = |at: usize, n: usize| {
+        if press == Press::Left {
+            (at + n - 1) % n
+        } else {
+            (at + 1) % n
+        }
+    };
+    match press {
+        Press::Esc => {
+            c.option = None;
+            tx.blur();
+        }
+        Press::Down | Press::Tab => c.option = Some((i + 1) % 7),
+        Press::Up => c.option = Some((i + 6) % 7),
+        Press::Left | Press::Right | Press::Enter => match i {
+            0 | 2 if press == Press::Enter => {
+                let index = if i == 0 { s.diff.a } else { s.diff.b };
+                c.picker = Some((i == 2, index));
+                tx.scroll_into_view_in("run-list", format!("run-{}-option-{index}", i / 2));
+            }
+            0 | 2 => cycle(s, i == 2, if press == Press::Left { -1 } else { 1 }),
+            1 => swap(s),
+            3 => c.metric = Metric::ALL[step(c.metric as usize, Metric::ALL.len())],
+            4 => c
+                .samples
+                .set(c.samples.value() + if press == Press::Left { -250. } else { 250. }),
+            5 => c.confidence = step(c.confidence, LEVELS.len()),
+            _ => {
+                let next = step(c.filter, FILTERS.len());
+                filter(s, next, tx);
+            }
+        },
+        _ => return false,
+    }
+    tx.instant();
+    true
+}
+
 pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
-    if s.diff.controls.pickers.iter().any(PickerState::is_open) || s.diff.controls.samples.is_busy()
-    {
+    if s.diff.controls.samples.is_busy() || s.data.runs.len() < 2 {
         return false;
     }
-    let Some(lab) = lab(s).filter(|_| s.data.runs.len() > 1) else {
+    if press == Press::Char('o')
+        || (s.diff.controls.option.is_some()
+            && !matches!(press, Press::Char('[' | ']' | 'a' | 'b' | 'A' | 'B' | 's')))
+    {
+        return options_key(s, press, tx);
+    }
+    let Some(lab) = lab(s) else {
         return false;
     };
     let cursor = s.diff.cursor(&lab).map(str::to_owned);
@@ -484,6 +591,32 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         rows.get(to).map(|t| (*t).to_owned())
     };
     let moved = match press {
+        Press::Tab | Press::Left | Press::Right => {
+            if let Some(task) = cursor.filter(|t| !matches!(t.as_str(), UNCHANGED | EXCLUDED)) {
+                if s.diff.opened(&lab) != Some(&task) {
+                    toggle(s, &task, tx);
+                }
+                s.diff.trace = match press {
+                    Press::Left => Some(false),
+                    Press::Right => Some(true),
+                    _ => match s.diff.trace {
+                        None => Some(false),
+                        Some(false) => Some(true),
+                        Some(true) => None,
+                    },
+                };
+                tx.scroll_into_view_in(SCROLL, format!("panel-{task}"));
+            } else if press == Press::Tab {
+                return options_key(s, Press::Char('o'), tx);
+            }
+            return true;
+        }
+        Press::Enter if s.diff.trace.is_some() => {
+            if let (Some(task), Some(side)) = (cursor, s.diff.trace.take()) {
+                open_side(s, &task, side, tx);
+            }
+            return true;
+        }
         Press::Down => step(1),
         Press::Up => step(-1),
         Press::Home => step(isize::MIN),
@@ -498,6 +631,10 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
             return true;
         }
         Press::Esc => {
+            tx.blur();
+            if s.diff.trace.take().is_some() {
+                return true;
+            }
             if s.diff.opened(&lab).is_none() {
                 return false;
             }
@@ -505,9 +642,9 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
             tx.instant();
             return true;
         }
-        Press::Char(c @ ('o' | 'O')) => {
+        Press::Char(c @ ('[' | ']')) => {
             if let Some(task) = cursor {
-                open_side(s, &task, c == 'o', tx);
+                open_side(s, &task, c == ']', tx);
             }
             return true;
         }
@@ -532,6 +669,7 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
             _ => format!("row-{task}"),
         };
         tx.scroll_into_view_in(SCROLL, key);
+        s.diff.trace = None;
         s.diff.cursor = Some(task);
     }
     true
@@ -540,6 +678,28 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
 pub fn hints(s: &App) -> Vec<Hint> {
     if s.data.runs.len() < 2 {
         return vec![];
+    }
+    if s.diff.controls.picker.is_some() {
+        return vec![
+            (&["j", "k"], "run"),
+            (&["Enter"], "choose"),
+            (&["Esc"], "cancel"),
+        ];
+    }
+    if s.diff.trace.is_some() {
+        return vec![
+            (&["h", "l"], "side"),
+            (&["Enter"], "open trace"),
+            (&["Esc"], "rows"),
+        ];
+    }
+    if s.diff.controls.option.is_some() {
+        return vec![
+            (&["Tab"], "next option"),
+            (&["h", "l"], "adjust"),
+            (&["Enter"], "choose"),
+            (&["Esc"], "close"),
+        ];
     }
     let on_summary =
         lab(s).is_some_and(|l| matches!(s.diff.cursor(&l), Some(UNCHANGED | EXCLUDED)));
@@ -553,7 +713,8 @@ pub fn hints(s: &App) -> Vec<Hint> {
             },
         ),
         (&["a", "b"], "pick runs"),
-        (&["o"], "open trace"),
+        (&["o"], "options"),
+        (&["[", "]"], "trace A/B"),
     ]
 }
 
@@ -563,10 +724,19 @@ pub fn view(s: &App, p: Paint) -> El {
     let (Some((a, b)), Some(lab), true) = (pair(s), lab(s), two) else {
         return page.child(centred(needs_two(p)));
     };
-    let mut layer = Vec::new();
-    let pair = pair_bar(s, p, a, b, &mut layer);
+    let pair = col()
+        .w_full()
+        .child(pair_bar(s, p, a, b))
+        .children(s.diff.controls.option.map(|_| controls(s, p)))
+        .children(
+            s.diff
+                .controls
+                .picker
+                .map(|(candidate, at)| run_list(s, p, candidate, at)),
+        )
+        .child(ui::hrule(p));
     if lab.diff.tasks.is_empty() {
-        return page.child(pair).children(layer).child(centred(
+        return page.child(pair).child(centred(
             EmptyState::new(
                 "diff-disjoint",
                 &icons::LAYOUT_RIGHT,
@@ -582,36 +752,32 @@ pub fn view(s: &App, p: Paint) -> El {
             .build(p),
         ));
     }
+    let mut coverage = format!(
+        "{} weighted equally",
+        plural(lab.diff.tasks.len(), "shared task", "shared tasks")
+    );
+    if lab.excluded() > 0 {
+        coverage.push_str(&format!(
+            " · {} excluded (A only: {}, B only: {})",
+            lab.excluded(),
+            lab.diff.only_in_a.len(),
+            lab.diff.only_in_b.len()
+        ));
+    }
     page.child(
         col()
             .key("diff-header")
             .w_full()
             .px(PAD)
-            .py(12.0)
-            .gap(6.0)
+            .pt(PAD)
+            .pb(12.)
+            .gap(8.0)
             .child(finding(p, a, b, &lab))
-            .child(
-                ui::word(
-                    p,
-                    &format!(
-                        "{} weighted equally · {} excluded (scored only in A: {}, only in B: {})",
-                        plural(lab.diff.tasks.len(), "shared task", "shared tasks"),
-                        lab.excluded(),
-                        lab.diff.only_in_a.len(),
-                        lab.diff.only_in_b.len()
-                    ),
-                    p.muted(),
-                )
-                .truncate(),
-            )
+            .child(ui::word(p, &coverage, p.muted()).truncate())
             .child(deltas(s, p, a, b, &lab)),
     )
-    .child(ui::hrule(p))
     .child(pair)
-    .child(ui::hrule(p))
-    .child(controls(s, p))
     .child(table(s, p, a, b, &lab))
-    .children(layer)
 }
 
 fn centred(inner: El) -> El {
@@ -627,12 +793,27 @@ fn needs_two(p: Paint) -> El {
 
 // ---- the pair ----------------------------------------------------------------------------
 
+fn focus(p: Paint, c: &Controls, i: usize, control: El) -> El {
+    let ink = if c.option == Some(i) {
+        p.accent()
+    } else {
+        p.spec.border.alpha(0.)
+    };
+    row()
+        .pb(3.)
+        .border_sides([0., 0., 2., 0.], ink)
+        .child(control)
+}
+
 fn controls(s: &App, p: Paint) -> El {
     let c = &s.diff.controls;
     let values = row()
         .center_y()
-        .gap(10.)
-        .child(
+        .gap(12.)
+        .child(focus(
+            p,
+            c,
+            3,
             Segmented::new(
                 "diff-metric",
                 &["Rate", "Cost", "Wall"],
@@ -640,46 +821,47 @@ fn controls(s: &App, p: Paint) -> El {
             )
             .label("Bootstrap metric")
             .compact(true)
-            .on_pick(|s: &mut App, i, _| s.diff.controls.metric = Metric::ALL[i])
+            .on_pick(|s: &mut App, i, _| {
+                s.diff.controls.option = Some(3);
+                s.diff.controls.picker = None;
+                s.diff.controls.metric = Metric::ALL[i];
+            })
             .build(p),
-        )
+        ))
         .child(ui::word(p, "Samples", p.muted()))
-        .child(
+        .child(focus(
+            p,
+            c,
+            4,
             c.samples
                 .build(p, SCRUB, "Bootstrap samples", |s: &mut App| {
                     &mut s.diff.controls.samples
                 })
                 .w(92.),
-        )
-        .child(
+        ))
+        .child(focus(
+            p,
+            c,
+            5,
             Segmented::new("diff-ci", &["90%", "95%", "99%"], Some(c.confidence))
                 .label("Confidence level")
                 .compact(true)
-                .on_pick(|s: &mut App, i, _| s.diff.controls.confidence = i)
+                .on_pick(|s: &mut App, i, _| {
+                    s.diff.controls.option = Some(5);
+                    s.diff.controls.picker = None;
+                    s.diff.controls.confidence = i;
+                })
                 .build(p),
-        );
-    let filters = Segmented::new(
-        "diff-filter",
-        &[
-            "All",
-            "Flips",
-            "Regressed",
-            "Improved",
-            "Rate changes",
-            "Unchanged",
-        ],
-        Some(c.filter),
-    )
-    .compact(true)
-    .label("Show tasks")
-    .on_pick(|s: &mut App, i, tx| {
-        s.diff.controls.filter = i;
-        s.diff.cursor = None;
-        s.diff.open = Open::Auto;
-        s.diff.unchanged = i == 5;
-        tx.instant();
-    })
-    .build(p);
+        ));
+    let filters = Segmented::new("diff-filter", &FILTERS, Some(c.filter))
+        .compact(true)
+        .label("Show tasks")
+        .on_pick(|s: &mut App, i, tx| {
+            s.diff.controls.option = Some(6);
+            s.diff.controls.picker = None;
+            filter(s, i, tx);
+        })
+        .build(p);
     let bar = if s.pane_w() < 1080. {
         col().gap(5.)
     } else {
@@ -690,72 +872,134 @@ fn controls(s: &App, p: Paint) -> El {
         .px(PAD)
         .py(6.)
         .child(values)
-        .child(filters)
+        .child(focus(p, c, 6, filters))
 }
 
-fn pair_bar(s: &App, p: Paint, a: &Run, b: &Run, layer: &mut Vec<El>) -> El {
-    let options: Vec<_> = s
-        .data
-        .runs
-        .iter()
-        .map(|r| {
-            PickerOption::new(&r.id, ui::short_id(&r.id))
-                .detail(format!("{} · {}", r.name, r.status))
-        })
-        .collect();
-    let mut pick = |i: usize, r: &Run| {
-        Picker::new(
-            format!("run-{i}"),
-            &options,
-            Some(&r.id),
-            &s.diff.controls.pickers[i],
-            move |s: &mut App| &mut s.diff.controls.pickers[i],
-        )
-        .label(if i == 0 {
-            "Baseline run"
-        } else {
-            "Candidate run"
-        })
-        .width(if roomy(s) { 122. } else { 100. })
-        .min_width(300.)
-        .on_choose(move |s, id, _| {
-            if let Some(index) = s.data.run_index(id) {
-                if i == 0 {
-                    s.diff.set(index, s.diff.b);
+fn run_list(s: &App, p: Paint, candidate: bool, at: usize) -> El {
+    let mut list = col()
+        .key("run-list")
+        .w_full()
+        .max_h(128.)
+        .px(PAD)
+        .scroll(ScrollSpec::default());
+    for (i, r) in s.data.runs.iter().enumerate() {
+        let ink = if at == i { p.accent() } else { p.text() };
+        list = list.child(
+            ui::tactile(row(), p)
+                .key(format!("run-{}-option-{i}", usize::from(candidate)))
+                .role("option")
+                .label(r.id.clone())
+                .a11y_selected(at == i)
+                .h(32.)
+                .w_full()
+                .gap(12.)
+                .center_y()
+                .on_press(move |s: &mut App| choose(s, candidate, i))
+                .child(ui::word(p, &r.id, ink))
+                .child(
+                    ui::word(
+                        p,
+                        &format!("{} · {} · {}", r.name, r.model, r.status),
+                        p.muted(),
+                    )
+                    .truncate(),
+                ),
+        );
+    }
+    ui::scroller(p, list)
+}
+
+fn pair_bar(s: &App, p: Paint, a: &Run, b: &Run) -> El {
+    let c = &s.diff.controls;
+    let pick = |i: usize, r: &Run| {
+        focus(
+            p,
+            c,
+            i * 2,
+            ui::tactile(row(), p)
+                .key(format!("run-{i}-trigger"))
+                .role("button")
+                .label(if i == 0 {
+                    "Baseline run"
                 } else {
-                    s.diff.set(s.diff.a, index);
-                }
-            }
-        })
-        .build(p, layer)
-    };
-    let picker = |trigger: El| {
-        row()
-            .center_y()
-            .pl(PAD - 10.)
-            .shrink()
-            .min_w(0.)
-            .child(trigger.shrink().min_w(0.))
+                    "Candidate run"
+                })
+                .h(30.)
+                .center_y()
+                .pr(6.)
+                .gap(8.)
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    let close = s
+                        .diff
+                        .controls
+                        .picker
+                        .is_some_and(|(side, _)| side == (i == 1));
+                    s.diff.controls.option = Some(i * 2);
+                    s.diff.controls.picker = None;
+                    s.diff.trace = None;
+                    if !close {
+                        options_key(s, Press::Enter, tx);
+                    }
+                })
+                .child(ui::word(p, ui::short_id(&r.id), p.text()))
+                .child(ui::word(p, "⌄", p.muted())),
+        )
     };
     let mid = ui::tactile(row(), p)
         .key("swap")
         .role("button")
         .label("Swap A and B")
-        .w(64.0)
-        .h_full()
+        .w(52.)
+        .h(30.)
         .center()
         .on_press(swap)
         .child(ui::word(p, "swap", p.muted()));
+    let options = ui::tactile(row(), p)
+        .key("diff-options")
+        .role("button")
+        .label("Comparison options")
+        .expanded(c.option.is_some())
+        .h(30.)
+        .gap(8.)
+        .pl(6.)
+        .center_y()
+        .on_press(|s: &mut App, tx: &mut Tx| {
+            options_key(s, Press::Char('o'), tx);
+        })
+        .child(ui::word(
+            p,
+            if c.filter == 0 {
+                "Options"
+            } else {
+                FILTERS[c.filter]
+            },
+            if c.option.is_some() {
+                p.accent()
+            } else {
+                p.text()
+            },
+        ))
+        .child(ui::keys(p, "option-key", &["o"]));
+    let side = |i, r: &Run, action| {
+        row()
+            .w(0.)
+            .grow(1.)
+            .min_w(0.)
+            .h_full()
+            .center_y()
+            .child(pick(i, r))
+            .child(slot(s, p, r, i == 1))
+            .child(action)
+    };
     row()
         .key("pair")
         .w_full()
-        .h(54.0)
+        .h(54.)
+        .px(PAD)
         .items_stretch()
-        .child(picker(pick(0, a)))
-        .child(slot(s, p, a, false))
-        .child(mid)
-        .child(picker(pick(1, b)))
-        .child(slot(s, p, b, true))
+        .child(side(0, a, focus(p, c, 1, mid)).pr(16.))
+        .child(ui::vrule(p))
+        .child(side(1, b, options).pl(16.))
 }
 
 fn slot(s: &App, p: Paint, run: &Run, candidate: bool) -> El {
@@ -765,11 +1009,6 @@ fn slot(s: &App, p: Paint, run: &Run, candidate: bool) -> El {
         ("slot-a", "baseline", "a")
     };
     let st = run.stats();
-    let rate = if st.scored == 0 {
-        run.status.to_string()
-    } else {
-        format!("{:.1}%", st.pass_at_1 * 100.0)
-    };
     let mut slot = ui::tactile(row(), p)
         .key(key)
         .role("button")
@@ -781,7 +1020,7 @@ fn slot(s: &App, p: Paint, run: &Run, candidate: bool) -> El {
         .w(0.0)
         .min_w(0.0)
         .h_full()
-        .px(if roomy(s) { PAD } else { 8. })
+        .px(8.)
         .gap(8.0)
         .center_y()
         .on_press(move |s: &mut App| cycle(s, candidate, 1))
@@ -791,40 +1030,21 @@ fn slot(s: &App, p: Paint, run: &Run, candidate: bool) -> El {
     }
     let model = ui::short_model(&run.model);
     let title = if model.is_empty() { &run.name } else { model };
-    let tasks = plural(st.tasks as usize, "task", "tasks");
-    let cancelled = run
-        .trials
-        .iter()
-        .filter(|t| t.rec.status == TrialStatus::Cancelled)
-        .count();
-    let detail = if cancelled > 0 {
-        format!("{}/{} passed · {cancelled} cancelled", st.passed, st.scored)
-    } else if st.scored == 0 {
-        "No scored tasks".to_owned()
-    } else if run.status != tb_core::RunStatus::Completed {
-        format!("{tasks} · {}", run.status)
+    let detail = if st.scored == 0 {
+        run.status.to_string()
     } else {
-        format!("{tasks} · {}/{} passed", st.passed, st.scored)
+        format!("{}/{} passed", st.passed, st.scored)
     };
-    let name = col()
-        .grow(1.0)
-        .w(0.0)
-        .min_w(0.0)
-        .child(
-            text(title.to_owned())
-                .font(p.strong())
-                .color(p.text())
-                .truncate()
-                .min_w(0.0),
-        )
-        .child(ui::word(p, &detail, p.muted()).truncate());
-    let mut score = col()
-        .items_end()
-        .child(text(rate).font(ui::fig(p, 14.0)).color(p.text()).nowrap());
-    if st.scored > 0 {
-        score = score.child(ui::word(p, "overall", p.muted()));
-    }
-    slot.child(name).child(score)
+    slot.child(
+        text(title.to_owned())
+            .font(p.strong())
+            .color(p.text())
+            .truncate()
+            .min_w(0.)
+            .grow(1.)
+            .shrink(),
+    )
+    .children(roomy(s).then(|| ui::word(p, &detail, p.muted())))
 }
 
 // ---- the finding -------------------------------------------------------------------------
@@ -940,14 +1160,16 @@ fn costs(a: &Run, b: &Run, d: &RunDiff) -> (f64, f64) {
 
 fn deltas(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
     let d = &lab.diff;
-    let v = verdict(p);
+
     let e = &lab.estimate;
-    let ink = if d.tasks.len() < 2 || !e.significant() {
-        p.text()
-    } else if (e.delta > 0.) == (e.metric == Metric::Rate) {
-        v.pass
+    let ink = if d.tasks.len() > 1
+        && e.significant()
+        && ((e.delta < 0. && e.metric == Metric::Rate)
+            || (e.delta > 0. && e.metric != Metric::Rate))
+    {
+        p.danger()
     } else {
-        v.fail
+        p.text()
     };
     let (cost_a, cost_b) = costs(a, b, d);
     let rate = format!("pass rate {}", Metric::Rate.format(d.pass_rate.delta));
@@ -1003,25 +1225,36 @@ fn deltas(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
 
 // ---- the flip table ----------------------------------------------------------------------
 
-fn figure_cell(w: f32, child: El) -> El {
-    row().w(w).justify_end().child(child)
+// One grid for the header, paired rows and single-run rows. Only the failed gate flexes.
+fn grid_row(base: El, [task, gate, a, b, cost, wall]: [El; 6]) -> El {
+    let number =
+        |key: &'static str, width, child| row().key(key).w(width).justify_end().child(child);
+    base.w_full()
+        .px(PAD)
+        .gap(COL_GAP)
+        .center_y()
+        .child(row().key("task-cell").w(COL_TASK).child(task))
+        .child(row().key("gate-cell").grow(1.).w(0.).min_w(0.).child(gate))
+        .child(number("a-cell", COL_PASS, a))
+        .child(number("b-cell", COL_PASS, b))
+        .child(number("cost-cell", COL_COST, cost))
+        .child(number("wall-cell", COL_WALL, wall))
 }
 
 fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
     let d = &lab.diff;
-    let head = row()
-        .key("diff-head")
-        .w_full()
-        .h(HEAD_H)
-        .px(PAD)
-        .gap(COL_GAP)
-        .center_y()
-        .child(row().w(COL_TASK).child(ui::eyebrow(p, "task")))
-        .child(evidence(ui::eyebrow(p, "failed gate")))
-        .child(figure_cell(COL_PASS, ui::eyebrow(p, "A pass")))
-        .child(figure_cell(COL_PASS, ui::eyebrow(p, "B pass")))
-        .child(figure_cell(COL_COST, ui::eyebrow(p, "\u{394} cost")))
-        .child(figure_cell(COL_WALL, ui::eyebrow(p, "\u{394} wall")));
+    let head = grid_row(
+        row().key("diff-head").h(HEAD_H),
+        [
+            "task",
+            "failed gate",
+            "A pass",
+            "B pass",
+            "Δ cost",
+            "Δ wall",
+        ]
+        .map(|name| ui::eyebrow(p, name)),
+    );
 
     let mut list = col()
         .key(SCROLL)
@@ -1219,12 +1452,7 @@ fn failed_gates(run: &Run, task: &str) -> String {
     names.join(", ")
 }
 
-fn passes(p: Paint, o: &TaskOutcome, quiet: Color) -> El {
-    let ink = if o.passes < o.trials {
-        ui::heat(p, Some(o.pass_rate())).0
-    } else {
-        quiet
-    };
+fn passes(p: Paint, o: &TaskOutcome, ink: Color) -> El {
     text(format!("{}/{}", o.passes, o.trials))
         .font(ui::fig(p, 12.5))
         .color(ink)
@@ -1244,13 +1472,7 @@ fn flip_row(p: Paint, a: &Run, b: &Run, t: &TaskDiff, here: bool, open: bool) ->
         g if g.is_empty() => failed_gates(a, &t.task_id),
         g => g,
     };
-    let base = row()
-        .key(format!("row-{}", t.task_id))
-        .w_full()
-        .h(FLIP_H)
-        .px(PAD)
-        .gap(COL_GAP)
-        .center_y();
+    let base = row().key(format!("row-{}", t.task_id)).h(FLIP_H);
     let base = if here {
         ornament::selected(base, p, p.m.radii.md)
     } else {
@@ -1265,7 +1487,8 @@ fn flip_row(p: Paint, a: &Run, b: &Run, t: &TaskDiff, here: bool, open: bool) ->
     };
     let cost = task_cost(b, &t.task_id) - task_cost(a, &t.task_id);
     let wall = t.b.mean_wall_ms - t.a.mean_wall_ms;
-    base.press(p.k.c.pressed)
+    let base = base
+        .press(p.k.c.pressed)
         .role("row")
         .label(format!(
             "{}: A {}/{}, B {}/{}",
@@ -1273,36 +1496,33 @@ fn flip_row(p: Paint, a: &Run, b: &Run, t: &TaskDiff, here: bool, open: bool) ->
         ))
         .a11y_selected(here)
         .expanded(open)
-        .on_press(move |s: &mut App, tx: &mut Tx| toggle(s, &id, tx))
-        .child(
-            row().w(COL_TASK).child(
-                text(t.task_id.clone())
-                    .font(if here || !quiet {
-                        p.strong()
-                    } else {
-                        p.row_title()
-                    })
-                    .color(ink)
-                    .truncate(),
-            ),
-        )
-        .child(evidence(
+        .on_press(move |s: &mut App, tx: &mut Tx| toggle(s, &id, tx));
+    grid_row(
+        base,
+        [
+            text(t.task_id.clone())
+                .font(if here || !quiet {
+                    p.strong()
+                } else {
+                    p.row_title()
+                })
+                .color(ink)
+                .truncate(),
             text(gate).font(ui::fig(p, 12.5)).color(muted).truncate(),
-        ))
-        .child(figure_cell(COL_PASS, passes(p, &t.a, muted)))
-        .child(figure_cell(COL_PASS, passes(p, &t.b, muted)))
-        .child(figure_cell(
-            COL_COST,
+            passes(p, &t.a, muted),
+            passes(
+                p,
+                &t.b,
+                if t.flip == TaskFlip::Regression {
+                    p.danger()
+                } else {
+                    muted
+                },
+            ),
             delta(signed_usd(cost), cost.abs() < 0.0005),
-        ))
-        .child(figure_cell(
-            COL_WALL,
             delta(signed_dur(wall), wall.abs() < 0.5),
-        ))
-}
-
-fn evidence(gate: El) -> El {
-    row().grow(1.0).w(0.0).min_w(0.0).child(gate)
+        ],
+    )
 }
 
 /// A task only one run scored: listed, but no part of any figure above.
@@ -1320,31 +1540,23 @@ fn lone_row(p: Paint, run: &Run, task: &str, candidate: bool) -> El {
     } else {
         (got, none())
     };
-    row()
-        .key(format!("lone-{task}"))
-        .w_full()
-        .h(FLIP_H)
-        .px(PAD)
-        .gap(COL_GAP)
-        .center_y()
-        .child(
-            row().w(COL_TASK).child(
-                text(task.to_owned())
-                    .font(p.row_title())
-                    .color(p.muted())
-                    .truncate(),
-            ),
-        )
-        .child(evidence(
+    grid_row(
+        row().key(format!("lone-{task}")).h(FLIP_H),
+        [
+            text(task.to_owned())
+                .font(p.row_title())
+                .color(p.muted())
+                .truncate(),
             text(failed_gates(run, task))
                 .font(ui::fig(p, 12.5))
                 .color(p.muted())
                 .truncate(),
-        ))
-        .child(figure_cell(COL_PASS, left))
-        .child(figure_cell(COL_PASS, right))
-        .child(row().w(COL_COST))
-        .child(row().w(COL_WALL))
+            left,
+            right,
+            el(),
+            el(),
+        ],
+    )
 }
 
 // ---- inline inspection -------------------------------------------------------------------
@@ -1491,11 +1703,11 @@ fn side(
         let none = ui::word(p, &format!("{} has no attempt here", run.id), p.muted());
         return (body.child(none), col());
     };
-    let v = verdict(p);
-    let ink = if t.live() {
-        if s.offline() { p.muted() } else { v.live }
+
+    let ink = if t.live() && !s.offline() {
+        p.accent()
     } else {
-        ui::verdict_ink(p, v, t.scored().then(|| t.passed()))
+        p.text()
     };
     let total = run.trials_for(task).count();
     let nth = run
@@ -1546,11 +1758,19 @@ fn side(
                 .gap(6.0)
                 .center_y()
                 .on_press(move |s: &mut App, tx: &mut Tx| open_side(s, &id, candidate, tx))
-                .child(ui::word(p, "trace", p.muted()))
+                .child(ui::word(
+                    p,
+                    "trace",
+                    if s.diff.trace == Some(candidate) {
+                        p.accent()
+                    } else {
+                        p.muted()
+                    },
+                ))
                 .child(ui::keys(
                     p,
                     "trace-key",
-                    if candidate { &["o"] } else { &["Shift", "o"] },
+                    if candidate { &["]"] } else { &["["] },
                 )),
         );
     let head = if wrap {
@@ -1616,20 +1836,19 @@ fn side(
                     .center_y()
                     .child(ui::word(p, file, p.muted()).truncate().shrink().min_w(0.0))
                     .child(ui::word(p, "total", p.muted()))
-                    .child(ui::word(p, &format!("+{plus}"), v.pass))
-                    .child(ui::word(p, &format!("{MINUS}{minus}"), v.fail)),
+                    .child(ui::word(p, &format!("+{plus}"), p.muted()))
+                    .child(ui::word(p, &format!("{MINUS}{minus}"), p.text())),
             )
-            .child(ui::diff(p, "patch", patch, Some(lines)))
+            .child(ui::code(p, "patch", patch, Some(lines), p.text()))
     };
     (body.child(head).child(list), changes)
 }
 
 fn gate_row(p: Paint, name: &str, g: Option<&GateResult>) -> El {
-    let v = verdict(p);
     let failed = g.is_some_and(|g| !g.passed);
     // A pass is the expected state and stays quiet; the failure is what the eye is here for.
     let (word, ink) = match g {
-        Some(_) if failed => ("fail", v.fail),
+        Some(_) if failed => ("fail", p.text()),
         Some(_) => ("pass", p.muted()),
         None => ("\u{2013}", p.faint()),
     };
@@ -1658,7 +1877,7 @@ fn gate_row(p: Paint, name: &str, g: Option<&GateResult>) -> El {
         c = c.child(
             text(why.to_owned())
                 .font(ui::fig(p, 11.5))
-                .color(v.fail)
+                .color(p.text())
                 .wrap()
                 .pl(42.0)
                 .pb(3.0)
@@ -1705,6 +1924,63 @@ mod tests {
     }
 
     #[test]
+    fn header_and_all_rows_share_the_same_six_tracks() {
+        for size in [(720., 540.), (960., 640.), (1440., 900.)] {
+            let mut app = App::demo();
+            app.view = crate::app::View::Diff;
+            app.diff.unchanged = true;
+            app.diff.excluded = true;
+            let mut rt = rune::Runtime::new(app, crate::app::view, size, rune::Env::new(true, 1.));
+            rt.frame(0.);
+            rt.frame(0.2);
+            let els = rt.elements();
+            let rect = |key: &str| {
+                els.iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect
+            };
+            let head = rect("diff-head");
+            for key in [
+                "task-cell",
+                "gate-cell",
+                "a-cell",
+                "b-cell",
+                "cost-cell",
+                "wall-cell",
+            ] {
+                let cells = els.iter().filter(|e| e.key.as_deref() == Some(key));
+                let header = cells
+                    .clone()
+                    .find(|e| e.path.contains("/diff-head/"))
+                    .unwrap()
+                    .rect;
+                assert!(cells.clone().count() > 1);
+                for cell in cells {
+                    assert_eq!(
+                        (cell.rect[0], cell.rect[2]),
+                        (header[0], header[2]),
+                        "{} at {size:?}",
+                        cell.path
+                    );
+                }
+            }
+            assert_eq!(rect("task-cell")[0], head[0] + PAD);
+            let wall = rect("wall-cell");
+            assert_eq!(wall[0] + wall[2], head[0] + head[2] - PAD);
+            for (trigger, side) in [("run-0-trigger", "side-A"), ("run-1-trigger", "side-B")] {
+                let title = els
+                    .iter()
+                    .find(|e| {
+                        e.path.contains(&format!("/{side}/")) && e.path.ends_with("/side-head")
+                    })
+                    .unwrap();
+                assert_eq!(rect(trigger)[0], title.rect[0]);
+            }
+        }
+    }
+
+    #[test]
     fn compact_summary_keeps_a_gutter_from_first_layout() {
         let mut app = App::demo();
         app.view = crate::app::View::Diff;
@@ -1726,6 +2002,49 @@ mod tests {
             let list = rect(SCROLL);
             assert!(list[1] + list[3] + 7.5 <= rect("unchanged")[1]);
         }
+    }
+
+    #[test]
+    fn options_and_both_traces_are_keyboard_reachable() {
+        use Press::*;
+        let mut s = App::demo();
+        let mut tx = Tx::default();
+        let pair = (s.diff.a, s.diff.b);
+        for key in [
+            Char('o'),
+            Enter,
+            Down,
+            Esc,
+            Tab,
+            Enter,
+            Tab,
+            Enter,
+            End,
+            Enter,
+            Down,
+            Right,
+            Tab,
+            Left,
+            Tab,
+            Right,
+            Tab,
+            Enter,
+            Esc,
+        ] {
+            assert!(on_key(&mut s, key, &mut tx), "{key:?}");
+        }
+        assert_eq!((s.diff.a, s.diff.b), (pair.1, s.data.runs.len() - 1));
+        let c = &s.diff.controls;
+        assert!(c.option.is_none() && c.picker.is_none());
+        assert_eq!(c.metric, Metric::Cost);
+        assert_eq!((c.samples.value(), c.confidence, c.filter), (9750., 2, 1));
+        s.diff.set(pair.0, pair.1);
+        assert!(on_key(&mut s, Tab, &mut tx));
+        assert_eq!(s.diff.trace, Some(false));
+        assert!(on_key(&mut s, Right, &mut tx));
+        assert_eq!(s.diff.trace, Some(true));
+        assert!(on_key(&mut s, Enter, &mut tx));
+        assert_eq!(s.traj.trial.map(|t| t.0), Some(pair.1));
     }
 
     #[test]
@@ -1804,9 +2123,9 @@ mod tests {
         on_key(&mut s, Press::Char('s'), &mut tx);
         assert_eq!((s.diff.b, s.diff.a), start);
         assert_eq!(lab(&s).unwrap().diff.regressions, 1);
-        on_key(&mut s, Press::Char('o'), &mut tx);
+        on_key(&mut s, Press::Char(']'), &mut tx);
         assert_eq!(s.traj.trial.map(|t| t.0), Some(s.diff.b));
-        on_key(&mut s, Press::Char('O'), &mut tx);
+        on_key(&mut s, Press::Char('['), &mut tx);
         assert_eq!(s.traj.trial.map(|t| t.0), Some(s.diff.a));
     }
 

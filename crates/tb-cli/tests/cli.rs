@@ -127,6 +127,29 @@ fn local_namespace_round_trip() {
     let reward: Value =
         serde_json::from_slice(&fs::read(trial.join("reward.json")).unwrap()).unwrap();
     assert_eq!(reward["reward"].as_f64(), Some(1.0));
+    let trial_path = trial.to_str().unwrap();
+    let instruction = fs::read_to_string(root.join("sample/instruction.md")).unwrap();
+    let launch = json(tb(root).args(["trace", trial_path, "--offline", "--prompt", "--json"]));
+    assert_eq!(launch["prompt"], instruction);
+    assert_eq!(launch["model_context"]["engine"], "local-ns");
+    assert_eq!(launch["model_context"]["harness"], "oracle");
+    for prompt in [true, false] {
+        let mut cmd = tb(root);
+        cmd.args(["trace", trial_path, "--offline"]);
+        if prompt {
+            cmd.arg("--prompt");
+        }
+        let out = cmd.output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains("[system]") && text.contains("[prompt]"),
+            "{text}"
+        );
+        if prompt {
+            assert!(text.contains(&instruction), "{text}");
+        }
+    }
     let show = json(tb(root).args(["show", id, "--offline", "--json"]));
     assert_eq!(show["stats"]["passed"], 1, "{show}");
     let diff = json(tb(root).args([

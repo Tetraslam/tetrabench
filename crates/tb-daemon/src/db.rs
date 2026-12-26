@@ -1175,6 +1175,13 @@ fn chunks(text: &str) -> impl Iterator<Item = &str> {
 fn step_text(step: &AtifStep) -> String {
     let mut out = String::new();
     push_text(&mut out, &step.message);
+    if let Some(context) = step.fields.get("model_context") {
+        for key in ["argv", "mod_digest"] {
+            if let Some(value) = context.get(key) {
+                push_text(&mut out, value);
+            }
+        }
+    }
     if let Some(reasoning) = &step.reasoning_content {
         push_line(&mut out, reasoning);
     }

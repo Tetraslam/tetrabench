@@ -8,9 +8,9 @@ pub use messy::messy;
 
 use serde_json::json;
 use tb_core::{
-    AtifStep, DbStats, GateResult, MineSessionSummary, Observation, ObservationResult,
-    RewardRecord, RunStatus, StepExtra, StepKind, StepMetrics, StepSource, ToolCall, TrialRecord,
-    TrialStatus,
+    AtifStep, DbStats, GateResult, MineSessionSummary, ModelContext, Observation,
+    ObservationResult, RewardRecord, RunStatus, StepExtra, StepKind, StepMetrics, StepSource,
+    ToolCall, TrialRecord, TrialStatus,
 };
 
 use crate::data::{
@@ -1014,6 +1014,48 @@ fn test_output(def: &Def, pass: bool, seed: u64) -> String {
     }
 }
 
+fn mod_digest(cast: &Cast) -> String {
+    format!("{:012x}", hash(cast.mod_name, 7, 7) & 0xffff_ffff_ffff)
+}
+
+fn context(def: &Def, cast: &Cast) -> ModelContext {
+    let (bin, action) = match cast.harness {
+        "claude-code" => ("claude", "-p"),
+        "codex" => ("codex", "exec"),
+        _ => ("opencode", "run"),
+    };
+    let mut ctx = ModelContext {
+        harness: cast.harness.into(),
+        harness_version: cast.harness_version.into(),
+        model: cast.model.into(),
+        engine: cast.engine.into(),
+        workdir: "/workspace".into(),
+        network: "none".into(),
+        timeout_secs: Some(def.timeout),
+        argv: vec![
+            bin.into(),
+            action.into(),
+            "--model".into(),
+            cast.model.into(),
+            "<instruction.md>".into(),
+        ],
+        workspace_files: vec!["README.md".into(), def.file.into(), "smoke.py".into()],
+        ..Default::default()
+    };
+    if cast.mod_name == "dotagents" {
+        ctx.mod_spec = Some(cast.mod_name.into());
+        ctx.mod_digest = Some(mod_digest(cast));
+        ctx.plugins = vec!["code-review".into(), "rust-analyzer".into()];
+        ctx.mcp_servers = vec!["context7".into()];
+        ctx.skills = vec!["debug".into(), "review".into(), "test".into()];
+        ctx.agents = vec!["explore".into(), "reviewer".into()];
+        ctx.instructions_overlay = Some("# AGENTS.md\n\nRead the task contract before editing. Reproduce failures locally and add a regression test for each fix.\n\nRun the relevant checks before reporting success.".into());
+        ctx.workspace_files.insert(0, "AGENTS.md".into());
+    }
+    ctx.workspace_files_total = Some(ctx.workspace_files.len());
+    ctx
+}
+
 fn script(def: &Def, cast: &Cast, attempt: u32, fate: Fate, start: i64) -> Vec<AtifStep> {
     let seed = hash(def.id, hash(cast.id, 0, 0), u64::from(attempt));
     let mut s = Script {
@@ -1042,15 +1084,7 @@ fn script(def: &Def, cast: &Cast, attempt: u32, fate: Fate, start: i64) -> Vec<A
         return s.steps;
     }
     let pass = fate == Fate::Pass;
-    s.note(
-        StepSource::System,
-        StepKind::System,
-        &format!(
-            "You are {} {} working in /workspace on a {} sandbox. Tools: bash, read, grep, edit. The verifier runs after you stop; it has no network.",
-            cast.harness, cast.harness_version, cast.engine
-        ),
-    );
-    s.note(StepSource::User, StepKind::User, def.instruction);
+    s.steps = context(def, cast).into_preamble_steps(def.instruction, Some(iso(start)));
     s.call(
         Some("Run it first. I want the failure in front of me before reading any code."),
         "bash",
@@ -1330,7 +1364,7 @@ fn build_run(cast: &Cast) -> Run {
                 model: cast.model.into(),
                 harness: cast.harness.into(),
                 mod_name: cast.mod_name.into(),
-                mod_digest: format!("{:012x}", hash(cast.mod_name, 7, 7) & 0xffff_ffff_ffff),
+                mod_digest: mod_digest(cast),
                 engine_kind: cast.engine.into(),
                 attempt: attempt + 1,
                 status: match fate {
@@ -1411,6 +1445,7 @@ fn build_run(cast: &Cast) -> Run {
         started_unix: started,
         git_sha: cast.sha.into(),
         trials,
+        ..Default::default()
     }
 }
 

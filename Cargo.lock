@@ -2287,6 +2287,7 @@ dependencies = [
  "rune",
  "rune-core",
  "rune-headless",
+ "rune-markdown",
  "rune-motion",
  "rune-unicode",
 ]
@@ -2294,6 +2295,11 @@ dependencies = [
 [[package]]
 name = "rune-layout"
 version = "0.0.1"
+source = "git+https://github.com/anomalyco/rune?rev=080b6271e3f0d3e15b2d7c0a718265217a6a8084#080b6271e3f0d3e15b2d7c0a718265217a6a8084"
+
+[[package]]
+name = "rune-markdown"
+version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=080b6271e3f0d3e15b2d7c0a718265217a6a8084#080b6271e3f0d3e15b2d7c0a718265217a6a8084"
 
 [[package]]

@@ -4,9 +4,9 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fmt::Write};
 use tb_core::{
-    AtifStep, EngineStatus, GateResult, MineSessionSummary, Observation, ObservationResult,
-    PoolStats, RewardRecord, RunRecord, RunSpec, RunStatus, StepKind, StepMetrics, ToolCall,
-    TrialRecord, TrialStatus,
+    AtifStep, EngineStatus, GateResult, MineSessionSummary, ModelContext, Observation,
+    ObservationResult, PoolStats, RewardRecord, RunRecord, RunSpec, RunStatus, StepKind,
+    StepMetrics, ToolCall, TrialRecord, TrialStatus,
 };
 
 /// A bug to fix: where it is, the right fix, and a plausible fix the verifier rejects.
@@ -620,13 +620,36 @@ pub(crate) fn demo_trace(t: &TrialRecord) -> Trace {
     if t.agent_ms == 0 {
         return Trace::default();
     }
+    let mut context = ModelContext {
+        harness: t.harness.clone(),
+        harness_version: "1.0-demo".into(),
+        model: t.model.clone(),
+        engine: t.engine_kind.clone(),
+        workdir: "/workspace".into(),
+        network: "disabled".into(),
+        timeout_secs: Some(TIMEOUT_SECS),
+        argv: vec![t.harness.clone(), "--model".into(), t.model.clone()],
+        workspace_files: vec!["README.md".into(), story.file.into()],
+        ..Default::default()
+    };
+    if !t.mod_name.is_empty() {
+        context.mod_spec = Some(t.mod_name.clone());
+        context.mod_digest = Some(t.mod_digest.clone());
+        context.plugins.push("review".into());
+        context.mcp_servers.push("docs".into());
+        context.skills.push("critique".into());
+        context.agents.push("reviewer".into());
+        context.instructions_overlay =
+            Some("Keep changes focused.\nRun the relevant tests before reporting success.".into());
+    }
+    let mut steps = context.into_preamble_steps(story.prompt, None);
     if t.harness == "oracle" {
-        let mut steps = vec![call(
+        steps.push(call(
             "running the reference solution",
             "bash",
             json!({"command": "bash /solution/solve.sh"}),
             format!("patching file {}", story.file),
-        )];
+        ));
         finish(&mut steps, t);
         return Trace {
             steps,
@@ -654,8 +677,7 @@ pub(crate) fn demo_trace(t: &TrialRecord) -> Trace {
         call(message, "bash", json!({"command": story.test_cmd}), output)
     };
     let original = [story.before, story.old, story.after].join("\n");
-    let mut steps = vec![
-        AtifStep::new(0, StepKind::User, story.prompt),
+    steps.extend([
         AtifStep::new(
             0,
             StepKind::Thinking,
@@ -682,7 +704,7 @@ pub(crate) fn demo_trace(t: &TrialRecord) -> Trace {
             numbered(&original),
         ),
         AtifStep::new(0, StepKind::Thinking, story.diagnosis),
-    ];
+    ]);
     let mut patch = story.fix;
     match t.status {
         TrialStatus::Passed | TrialStatus::Grading if jitter(t) % 2 == 1 => {
@@ -788,7 +810,7 @@ fn finish(steps: &mut [AtifStep], t: &TrialRecord) {
     let weights: Vec<u64> = steps
         .iter()
         .map(|step| match step.kind() {
-            StepKind::User => 0,
+            StepKind::System | StepKind::User => 0,
             StepKind::Thinking => 4,
             StepKind::ToolCall if step.tool_name() == Some("bash") => 7,
             StepKind::ToolCall => 2,

@@ -34,7 +34,7 @@ pub fn pick_key(task: &str) -> String {
 pub fn mount(s: &App, p: Paint, layer: &mut Vec<El>) {
     let Some(dialog) = s.dialog else { return };
     let panel = match dialog {
-        Dialog::Shortcuts => shortcuts(p, s.win.get().0),
+        Dialog::Shortcuts => shortcuts(p, s.win.get().0, s.keys_page),
         Dialog::NewRun => new_run(s, p),
         Dialog::Settings => crate::settings::panel(s, p),
     };
@@ -51,6 +51,29 @@ pub fn mount(s: &App, p: Paint, layer: &mut Vec<El>) {
     }
     let mut panel = panel;
     mark_scroll(p, &mut panel);
+    // Editors (notably tags and scrub numbers) otherwise consume Enter or
+    // Escape before the window's shortcut handler sees the chord.
+    let panel = panel.on_key_preview(|s: &mut App, ev, tx| {
+        if ev.key == Key::Escape {
+            s.close_dialog(tx);
+            return true;
+        }
+        if s.dialog == Some(Dialog::NewRun) && ev.key == Key::Enter && (ev.mods.ctrl || ev.mods.cmd)
+        {
+            if matches!(
+                tx.focused(),
+                Some("run-k-input" | "run-j-input" | "run-timeout-input")
+            ) {
+                // Commit the numeric draft before reading the launch spec.
+                tx.send_key(Key::Enter.into());
+                tx.send_key(ev.clone());
+            } else {
+                s.launch(tx);
+            }
+            return true;
+        }
+        false
+    });
     ModalSheet::new("dialog", panel)
         .bounds(ScrimBounds::Window)
         // Closing a sheet always gives the keyboard back to the workspace.
@@ -61,16 +84,15 @@ pub fn mount(s: &App, p: Paint, layer: &mut Vec<El>) {
 /// A key or chord, and what it does.
 type Binding = (&'static [&'static str], &'static str);
 
-/// Every key the cockpit answers to, in the three columns the sheet sets them in. The key
-/// tests walk this table, so it cannot drift from what the keys do.
+/// Three pages, shared with the dispatch tests.
 pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
     &[
         (
             "Workspaces",
             &[
-                (&["1"], "Runs & Matrix"),
+                (&["1"], "Runs"),
                 (&["2"], "Trajectory"),
-                (&["3"], "Pareto & Analytics"),
+                (&["3"], "Pareto"),
                 (&["4"], "Diff Lab"),
                 (&["5"], "Tasks & Mine"),
                 (&["6"], "Engines"),
@@ -88,32 +110,12 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
             ],
         ),
         (
-            "Tasks & Mine",
-            &[
-                (&["N"], "Run this task"),
-                (&["O"], "Oracle check"),
-                (&["S"], "Copy shell command"),
-            ],
-        ),
-        (
-            "Diff Lab",
-            &[
-                (&["A"], "Cycle baseline"),
-                (&["B"], "Cycle candidate"),
-                (&["S"], "Swap runs"),
-                (&["O"], "Candidate trace"),
-                (&["Shift", "O"], "Baseline trace"),
-            ],
-        ),
-    ],
-    &[
-        (
             "Move",
             &[
                 (&["J"], "Down"),
                 (&["K"], "Up"),
-                (&["H"], "Left: run or pane"),
-                (&["L"], "Right: run or pane"),
+                (&["H"], "Left pane or attempt"),
+                (&["L"], "Right pane or attempt"),
                 (&["\u{21b5}"], "Open selection"),
                 (&["Esc"], "Back or close"),
                 (&["Tab"], "Next tab"),
@@ -127,9 +129,19 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
                 (&["Ctrl", "B"], "Toggle sidebar"),
                 (&[","], "Settings"),
                 (&["T"], "Dark or light"),
-                (&["["], "Prev theme outside trace"),
-                (&["]"], "Next theme outside trace"),
+                (&["["], "Prev theme outside 2 / 4"),
+                (&["]"], "Next theme outside 2 / 4"),
                 (&["?"], "This sheet"),
+            ],
+        ),
+        (
+            "Bench",
+            &[
+                (&["D"], "Compare on shared tasks"),
+                (&["R"], "Refresh"),
+                (&["N"], "New run"),
+                (&["X"], "Cancel run, twice"),
+                (&["Shift", "R"], "Resume stopped run, twice"),
             ],
         ),
         (
@@ -141,18 +153,8 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
                 (&["Ctrl", "\u{21b5}"], "Launch run"),
             ],
         ),
-        ("Pareto", &[(&["S"], "Log or linear cost")]),
     ],
     &[
-        (
-            "Bench",
-            &[
-                (&["D"], "Compare on shared tasks"),
-                (&["R"], "Refresh"),
-                (&["N"], "New run"),
-                (&["X"], "Cancel run, twice"),
-            ],
-        ),
         (
             "Trajectory",
             &[
@@ -162,6 +164,33 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
                 (&["-", "="], "Prev, next attempt"),
                 (&["<", ">"], "Newer, older run"),
                 (&["B"], "Rollouts rail"),
+                (&["Tab"], "Next tab"),
+                (&["O"], "Timeline options"),
+            ],
+        ),
+        (
+            "Reading",
+            &[
+                (&["P"], "Prompt"),
+                (&["Shift", "C"], "Copy prompt"),
+                (&["Shift", "V"], "Verifier"),
+                (&["!"], "First error"),
+                (&["E"], "Fold or expand all"),
+                (&["↵"], "Step, diff or log detail"),
+                (&["V"], "Trace filter or log → step"),
+            ],
+        ),
+        (
+            "Trace controls",
+            &[
+                (&["Z"], "Tool output threshold"),
+                (&["W"], "Wrap lines"),
+                (&["Y"], "Timestamps"),
+                (&["Shift", "J"], "Page down"),
+                (&["Shift", "K"], "Page up"),
+                (&["{", "}"], "Diff files or log steps"),
+                (&["U"], "Search rollouts"),
+                (&["Shift", "F"], "Filter rollouts"),
             ],
         ),
         (
@@ -183,65 +212,129 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
             ],
         ),
     ],
+    &[
+        (
+            "Tasks & Mine",
+            &[
+                (&["N"], "Run this task"),
+                (&["O"], "Oracle check"),
+                (&["I"], "Options"),
+                (&["L"], "Focus actions"),
+                (&["S"], "Copy command or draft path"),
+                (&["Tab"], "Tasks or Mine"),
+                (&["↵"], "Open failure or draft task"),
+            ],
+        ),
+        (
+            "Diff Lab",
+            &[
+                (&["A"], "Cycle baseline"),
+                (&["B"], "Cycle candidate"),
+                (&["Shift", "A"], "Previous baseline"),
+                (&["Shift", "B"], "Previous candidate"),
+                (&["Tab"], "Focus trace"),
+                (&["S"], "Swap runs"),
+                (&["O"], "Options"),
+                (&["["], "Baseline trace"),
+                (&["]"], "Candidate trace"),
+            ],
+        ),
+        (
+            "Pareto",
+            &[
+                (&["S"], "Log or linear cost"),
+                (&["O"], "Options"),
+                (&["Tab"], "Next chart"),
+            ],
+        ),
+        (
+            "Engines",
+            &[
+                (&["I"], "Options"),
+                (&["O"], "Options"),
+                (&["Tab"], "Next action"),
+                (&["↵"], "Copy smoke test"),
+            ],
+        ),
+        (
+            "Runs",
+            &[
+                (&["I"], "Run info"),
+                (&["Shift", "H"], "Include incomplete runs"),
+            ],
+        ),
+        (
+            "Run info",
+            &[
+                (&["C"], "Copy CLI"),
+                (&["Y"], "Copy ID"),
+                (&["M"], "Toggle matrix"),
+            ],
+        ),
+        ("Matrix", &[(&["M"], "Cycle metric")]),
+    ],
 ];
 
-fn shortcuts(p: Paint, width: f32) -> El {
+fn shortcuts(p: Paint, width: f32, page: usize) -> El {
     let mut sheet = ShortcutSheet::new("shortcuts-dialog", "Keyboard shortcuts")
         .close_button_tx(App::close_dialog);
-    for groups in SHORTCUTS {
-        for &(title, bindings) in groups {
-            sheet = sheet.section(title, bindings);
-        }
+    for &(title, bindings) in SHORTCUTS[page] {
+        sheet = sheet.section(title, bindings);
     }
-    // ShortcutSheet's zero minimum shrinks all twelve groups onto one line.
-    // Give its wrapping row a readable column width, keeping native keycaps.
-    fn fit(el: &mut El, width: f32, p: Paint) {
+    fn fit(el: &mut El, width: f32, p: Paint, page: usize) {
+        if el.key_ref() == Some("modal-body") {
+            el.children.insert(
+                0,
+                row()
+                    .center_y()
+                    .gap(14.)
+                    .px(p.m.row_px)
+                    .child(
+                        Segmented::new(
+                            "keys-page",
+                            &["General", "Trajectory", "Workspaces"],
+                            Some(page),
+                        )
+                        .compact(true)
+                        .label("Shortcut pages")
+                        .on_pick(|s: &mut App, i, _| s.keys_page = i)
+                        .build(p),
+                    )
+                    .child(ui::word(p, "h / l   change page", p.muted())),
+            );
+        }
         if el.key_ref() == Some("shortcut-columns") {
-            // Keep related groups together instead of padding every row to the
-            // height of its tallest group.
-            if width >= 1060. {
-                let mut groups = std::mem::take(&mut el.children).into_iter();
-                for column in SHORTCUTS {
-                    el.children.push(
-                        col()
-                            .grow(1.)
-                            .flex_basis(0.)
-                            .min_w(280.)
-                            .gap(20.)
-                            .children(groups.by_ref().take(column.len()).map(El::w_full)),
-                    );
-                }
-                return;
-            }
-            *el = std::mem::replace(el, row()).gap(8.);
-            for group in &mut el.children {
-                *group = std::mem::replace(group, col()).min_w(((width - 128.) / 2.).max(224.));
-                if width >= 960. {
-                    let mut rows = std::mem::take(&mut group.children).into_iter();
-                    if let Some(title) = rows.next() {
-                        group.children.push(title.mb(2.));
-                    }
-                    while let Some(first) = rows.next() {
-                        let mut pair = row().w_full().gap(16.);
-                        for mut item in std::iter::once(first).chain(rows.next()) {
-                            if let Some(description) = item.children.first_mut() {
-                                *description = std::mem::replace(description, col())
-                                    .font(ui::sans(p, 12., 400.));
-                            }
-                            pair = pair.child(item.min_h(19.).flex_basis(0.).grow(1.));
-                        }
-                        group.children.push(pair);
+            let n = if width >= 1060. { 3 } else { 2 };
+            let mut columns: Vec<_> = (0..n)
+                .map(|_| {
+                    col()
+                        .grow(1.)
+                        .flex_basis(0.)
+                        .min_w(220.)
+                        .gap(if n == 2 { 8. } else { 14. })
+                })
+                .collect();
+            let mut heights = vec![0; n];
+            for mut group in std::mem::take(&mut el.children) {
+                let i = (0..n).min_by_key(|&i| heights[i]).unwrap();
+                heights[i] += group.children.len() + 1;
+                if n == 2 {
+                    group = group.gap(0.);
+                    for item in group.children.iter_mut().skip(1) {
+                        *item = std::mem::replace(item, row()).min_h(19.);
                     }
                 }
+                columns[i].children.push(group.w_full());
             }
+            el.children = columns;
         } else {
             for child in &mut el.children {
-                fit(child, width, p);
+                fit(child, width, p, page);
             }
         }
     }
     let mut panel = sheet.build(p).max_w(SHEET_W);
-    fit(&mut panel, width, p);
+    fit(&mut panel, width, p, page);
     panel
 }
 
@@ -291,7 +384,10 @@ fn chip(p: Paint, key: String, name: &str, note: Option<String>, on: bool) -> El
         Some(note) => format!("{name}, {note}"),
         None => name.to_owned(),
     };
-    let c = ui::tactile(row(), p)
+    let c = interact::focus_ring(ui::tactile(row(), p), p, 0.)
+        .focusable(true)
+        .keyboard_focus_only()
+        .focus_selected(on)
         .key(key)
         .role("button")
         .label(label)
@@ -331,6 +427,8 @@ fn chip(p: Paint, key: String, name: &str, note: Option<String>, on: bool) -> El
 fn chips(key: &str, chips: Vec<El>) -> El {
     row()
         .key(key.to_owned())
+        .focus_group()
+        .no_focus_follows()
         .w_full()
         .flex_wrap()
         .gap(8.0)
@@ -433,7 +531,7 @@ fn filter_field(s: &App, p: Paint) -> El {
         false,
     )
     .child(icon(&icons::SEARCH, 13.0).color(p.muted()).a11y_hidden())
-    .child(input)
+    .child(interact::focus_ring(input, p, 0.))
 }
 
 /// The tick at the head of a task's row.
@@ -540,8 +638,11 @@ fn pick_list(s: &App, p: Paint) -> El {
             .map(|(i, t)| pick_row(p, n, t, i == at));
         ui::scroller(
             p,
-            col()
+            interact::focus_ring(col(), p, -2.)
                 .key(PICK_ROWS)
+                .focusable(true)
+                .keyboard_focus_only()
+                .on_key(|s: &mut App, ev, tx| on_list_key(s, ev, tx, false))
                 .role("list")
                 .label("Tasks")
                 .w_full()
@@ -805,6 +906,133 @@ mod tests {
     use super::*;
     use rune::{Env, Runtime};
 
+    fn press(rt: &mut Runtime<App>, key: Key) {
+        rt.key(key.into());
+        rt.frame(0.1);
+    }
+
+    fn tab_to(rt: &mut Runtime<App>, prefix: &str) {
+        let mut seen = Vec::new();
+        for _ in 0..36 {
+            press(rt, Key::Tab);
+            let key = rt.presented_focus_key().unwrap_or_default();
+            if key.starts_with(prefix) {
+                return;
+            }
+            seen.push(key.to_string());
+        }
+        panic!("missing {prefix} in {seen:?}");
+    }
+
+    #[test]
+    fn keyboard_walks_the_run_sheet_and_launches_from_an_editor() {
+        let mut rt = Runtime::new(
+            App::demo(),
+            crate::app::view,
+            (960., 640.),
+            Env::new(true, 1.),
+        );
+        rt.on_key = Some(crate::app::on_key);
+        rt.frame(0.);
+        press(&mut rt, Key::Text("n".into()));
+        rt.frame(0.1);
+        rt.settle_all();
+        rt.frame(0.1);
+        assert_eq!(rt.presented_focus_key(), Some(FILTER_INPUT));
+        let mut back: KeyEvent = Key::Tab.into();
+        back.mods.shift = true;
+        rt.key(back);
+        rt.frame(0.1);
+        assert!(rt.presented_focus_key().unwrap().starts_with("suite-chip-"));
+        press(&mut rt, Key::Home);
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.new_run.all);
+        press(&mut rt, Key::Tab);
+        assert_eq!(rt.presented_focus_key(), Some(FILTER_INPUT));
+        press(&mut rt, Key::Tab);
+        assert_eq!(rt.presented_focus_key(), Some(PICK_ROWS));
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(!rt.state.new_run.all);
+        tab_to(&mut rt, "new-run-model-input");
+        tab_to(&mut rt, "model-chip-");
+        tab_to(&mut rt, "harness-");
+        tab_to(&mut rt, "engine-");
+        tab_to(&mut rt, "run-mode-0");
+        press(&mut rt, Key::Right);
+        assert!(rt.state.new_run.advanced);
+        tab_to(&mut rt, "auto-j");
+        press(&mut rt, Key::Enter);
+        assert!(rt.state.new_run.auto);
+        tab_to(&mut rt, "run-name-input");
+        tab_to(&mut rt, "run-k");
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Text("7".into()));
+        let mut launch: KeyEvent = Key::Enter.into();
+        launch.mods.ctrl = true;
+        rt.key(launch);
+        rt.frame(0.1);
+        assert_eq!(rt.state.new_run.spec().k, 7);
+        assert!(rt.state.dialog.is_none());
+        rt.settle_all();
+        rt.frame(0.1);
+        press(&mut rt, Key::Text(",".into()));
+        assert_eq!(rt.state.dialog, Some(Dialog::Settings));
+    }
+
+    #[test]
+    fn keyboard_walks_settings_including_conditional_controls() {
+        let mut app = App::demo();
+        app.fixture = false;
+        app.conn = crate::app::Conn::Online {
+            version: "test".into(),
+        };
+        let mut rt = Runtime::new(app, crate::app::view, (960., 640.), Env::new(true, 1.));
+        rt.on_key = Some(crate::app::on_key);
+        rt.frame(0.);
+        press(&mut rt, Key::Text(",".into()));
+        rt.settle_all();
+        rt.frame(0.1);
+        tab_to(&mut rt, "settings-direction");
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Home);
+        press(&mut rt, Key::Right);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.ws.theme, rune_ui::DirectionTheme::WarmPaper);
+        tab_to(&mut rt, "switch");
+        tab_to(&mut rt, "switch");
+        tab_to(&mut rt, "settings-density-");
+        tab_to(&mut rt, "settings-lines");
+        for (key, n) in [(Key::End, 200), (Key::Home, 40)] {
+            press(&mut rt, key);
+            assert_eq!(rt.state.settings.defaults.preview_lines, n);
+            assert_eq!(rt.state.traj.preview_lines, n);
+        }
+        tab_to(&mut rt, "switch");
+        tab_to(&mut rt, "settings-axis-");
+        tab_to(&mut rt, "settings-scale-");
+        tab_to(&mut rt, "settings-engine-");
+        tab_to(&mut rt, "settings-harness-");
+        tab_to(&mut rt, "settings-model-input");
+        tab_to(&mut rt, "settings-attempts");
+        tab_to(&mut rt, "settings-concurrency");
+        tab_to(&mut rt, "switch");
+        press(&mut rt, Key::Text(" ".into()));
+        assert!(rt.state.settings.defaults.timeout.is_some());
+        tab_to(&mut rt, "settings-timeout");
+        tab_to(&mut rt, "switch");
+        tab_to(&mut rt, "settings-endpoint-input");
+        tab_to(&mut rt, "settings-reconnect");
+        tab_to(&mut rt, "settings-poll");
+        press(&mut rt, Key::Enter);
+        press(&mut rt, Key::Escape);
+        assert!(rt.state.dialog.is_none());
+        rt.settle_all();
+        rt.frame(0.1);
+        press(&mut rt, Key::Text("n".into()));
+        assert_eq!(rt.state.dialog, Some(Dialog::NewRun));
+    }
+
     #[test]
     fn opening_and_switching_suites_reveal_the_first_checked_task() {
         let mut app = App::demo();
@@ -915,28 +1143,38 @@ mod tests {
             rt.update(|s, _| {
                 s.open_dialog(Dialog::Shortcuts);
             });
-            rt.frame(0.1);
-            rt.settle_all();
-            rt.frame(0.1);
-            let groups: Vec<_> = rt
-                .elements()
-                .into_iter()
-                .filter(|e| {
-                    e.key
-                        .as_deref()
-                        .is_some_and(|k| k.starts_with("shortcut-group-"))
-                })
-                .collect();
-            assert_eq!(
-                groups
-                    .iter()
-                    .filter(|e| e.rect[1] == groups[0].rect[1])
-                    .count(),
-                columns
-            );
-            assert!(groups.iter().all(|e| e.rect[2] >= 220.
-                && e.rect[0] + e.rect[2] <= size.0
-                && e.rect[1] + e.rect[3] <= size.1));
+            for page in 0..SHORTCUTS.len() {
+                rt.update(move |s, _| s.keys_page = page);
+                rt.frame(0.1);
+                rt.settle_all();
+                rt.frame(0.1);
+                let groups: Vec<_> = rt
+                    .elements()
+                    .into_iter()
+                    .filter(|e| {
+                        !e.exiting
+                            && e.key
+                                .as_deref()
+                                .is_some_and(|k| k.starts_with("shortcut-group-"))
+                    })
+                    .collect();
+                assert_eq!(
+                    groups
+                        .iter()
+                        .filter(|e| e.rect[1] == groups[0].rect[1])
+                        .count(),
+                    columns
+                );
+                for group in groups {
+                    let [x, y, w, h] = group.rect;
+                    assert!(
+                        w >= 220. && x + w <= size.0 && y + h <= size.1 - 32.,
+                        "page {page}: {:?} at {:?} does not fit {size:?}",
+                        group.key,
+                        group.rect
+                    );
+                }
+            }
             rt.update(|s, tx| {
                 s.close_dialog(tx);
                 s.open_new_run(tx);

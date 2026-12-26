@@ -42,6 +42,7 @@ mod inspect;
 mod launch;
 mod offline;
 mod ops;
+mod preamble;
 mod task;
 
 use anyhow::Result;

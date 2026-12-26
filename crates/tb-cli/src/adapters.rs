@@ -2,7 +2,6 @@
 //!
 //! These run in-process, so they work without the daemon.
 
-use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -15,7 +14,6 @@ use serde_json::{Value, json};
 use tb_core::{BaseDirs, MineSessionDetail, MineSessionSummary, TbConfig, expand_tilde};
 use tb_harnesses::{
     AgentHarness, HarnessLayerCache, LayerStatus, ModResolveOptions, ModSource, ModStack,
-    ResolvedModBundle,
 };
 use tb_mine::{DraftOptions, MineScanFilter};
 
@@ -158,9 +156,6 @@ async fn blocking<T: Send + 'static>(
 
 // --- mods ------------------------------------------------------------------
 
-/// Component kind to name to whether it is enabled.
-type Components = BTreeMap<&'static str, BTreeMap<String, bool>>;
-
 fn inspect_mods(sources: &[String], harness: &str, opts: &ModResolveOptions) -> Result<Value> {
     let stack = ModStack::parse(sources)?;
     let bundle = stack.resolve(harness, opts)?;
@@ -186,7 +181,7 @@ fn inspect_mods(sources: &[String], harness: &str, opts: &ModResolveOptions) -> 
         "enable": opts.enable,
         "set": set_paths(&opts.set),
         "strip_missing_secrets": opts.strip_missing_secrets,
-        "components": components(&bundle)?,
+        "components": crate::preamble::components(&bundle)?,
         "files": files,
         "env": bundle.env.keys().collect::<Vec<_>>(),
         "secret_env": bundle.secrets.env.keys().collect::<Vec<_>>(),
@@ -216,94 +211,6 @@ fn set_paths(ops: &[String]) -> Vec<&str> {
     ops.iter()
         .map(|op| op.split_once('=').map_or(op.as_str(), |(path, _)| path))
         .collect()
-}
-
-fn components(bundle: &ResolvedModBundle) -> Result<Components> {
-    let mut found = Components::new();
-    for (path, bytes) in &bundle.files {
-        let config: Value = match path.to_str() {
-            Some("opencode.json" | "cli.json" | "settings.json" | "models.json") => {
-                serde_json::from_slice(bytes).context("resolved config is not valid JSON")?
-            }
-            Some("config.toml") => toml::from_str(std::str::from_utf8(bytes)?)
-                .map_err(|_| anyhow::anyhow!("resolved config is not valid TOML"))?,
-            _ => {
-                if let Some((kind, name)) = file_component(path) {
-                    found.entry(kind).or_default().insert(name, true);
-                }
-                continue;
-            }
-        };
-        for (kind, pointer) in [
-            ("mcp", "/mcp/servers"),
-            ("mcp", "/mcpServers"),
-            ("mcp", "/mcp_servers"),
-            ("provider", "/providers"),
-            ("provider", "/provider"),
-            ("agent", "/agents"),
-            ("agent", "/agent"),
-            ("command", "/commands"),
-            ("command", "/command"),
-            ("plugin", "/enabledPlugins"),
-        ] {
-            let entries = config.pointer(pointer).and_then(Value::as_object);
-            for (name, entry) in entries.into_iter().flatten() {
-                found
-                    .entry(kind)
-                    .or_default()
-                    .insert(redact_url(name), enabled(entry));
-            }
-        }
-        for key in ["plugins", "plugin"] {
-            for entry in config[key].as_array().into_iter().flatten() {
-                let package = entry
-                    .as_str()
-                    .or_else(|| entry["package"].as_str())
-                    .or_else(|| entry.get(0)?.as_str());
-                if let Some(package) = package {
-                    found
-                        .entry("plugin")
-                        .or_default()
-                        .insert(redact_url(package), enabled(entry));
-                }
-            }
-        }
-    }
-    Ok(found)
-}
-
-fn enabled(entry: &Value) -> bool {
-    entry.as_bool() != Some(false)
-        && entry["enabled"].as_bool() != Some(false)
-        && entry["disabled"].as_bool() != Some(true)
-        && entry["disable"].as_bool() != Some(true)
-}
-
-/// `skills/x/SKILL.md`, `agents/x.md` and `commands/x.md`.
-fn file_component(path: &Path) -> Option<(&'static str, String)> {
-    let (dir, rest) = path.to_str()?.split_once('/')?;
-    match dir {
-        "skills" => Some(("skill", rest.strip_suffix("/SKILL.md")?.to_owned())),
-        "agents" => Some(("agent", rest.strip_suffix(".md")?.to_owned())),
-        "commands" => Some(("command", rest.strip_suffix(".md")?.to_owned())),
-        _ => None,
-    }
-}
-
-/// Drops the userinfo and query of a URL. Other text is returned unchanged.
-fn redact_url(text: &str) -> String {
-    let Some((scheme, rest)) = text.split_once("://") else {
-        return text.to_owned();
-    };
-    let rest = rest.split_once(['?', '#']).map_or(rest, |(head, _)| head);
-    let (authority, path) = match rest.find('/') {
-        Some(slash) => rest.split_at(slash),
-        None => (rest, ""),
-    };
-    let host = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, host)| host);
-    format!("{scheme}://{host}{path}")
 }
 
 fn print_mods(report: &Value) {

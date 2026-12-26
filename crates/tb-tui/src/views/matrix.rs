@@ -1,6 +1,7 @@
 //! Focused run inspector and opt-in cross-run comparison.
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, BTreeSet},
     ops::Range,
 };
@@ -21,18 +22,35 @@ pub(crate) struct Options {
     sort: usize,
     hide_oracle: bool,
     compare: bool,
+    pub info: Option<usize>,
+    info_max: Cell<usize>,
+    pub copied: Option<bool>,
 }
 
 pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
-    if key.matches("m") {
-        s.grid.metric = (s.grid.metric + 1) % METRICS.len();
-        if s.grid.compare {
-            s.col = 0;
-            s.attempt = 0;
+    if let Some(offset) = &mut s.grid.info {
+        if key.matches("i") || key.matches("escape") || key.matches("enter") {
+            s.grid.info = None;
+        } else if key.matches("j") || key.matches("down") {
+            *offset = offset.saturating_add(1).min(s.grid.info_max.get());
+        } else if key.matches("k") || key.matches("up") {
+            *offset = offset.saturating_sub(1);
         }
         return true;
     }
-    if key.matches("shift+c") {
+    if key.matches("i") && s.run_visible(s.run) {
+        s.grid.info = Some(0);
+        s.grid.copied = None;
+        return true;
+    }
+    if key.matches("m") {
+        s.grid.metric = (s.grid.metric + 1) % METRICS.len();
+        s.grid.compare = true;
+        s.col = 0;
+        s.attempt = 0;
+        return true;
+    }
+    if key.matches("shift+c") || (key.matches("escape") && s.grid.compare && s.query.is_empty()) {
         s.grid.compare = !s.grid.compare;
         s.col = 0;
     } else if key.matches("s") {
@@ -431,73 +449,62 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     let runs: Vec<_> = (0..s.data.runs.len())
         .filter(|&i| s.run_visible(i))
         .collect();
+    let hidden = (0..s.data.runs.len()).filter(|&i| s.incomplete(i)).count();
+    let toggle = format!(
+        "H {} incomplete ({hidden})",
+        if s.show_incomplete { "Hide" } else { "Show" }
+    );
     if runs.is_empty() {
-        return vec![
-            Row::new(width, p.ink)
-                .put("No scored runs · H show all", p.muted)
-                .done();
-            height.min(1)
-        ];
+        return vec![Row::new(width, p.ink).put(&toggle, p.muted).done()];
     }
-    if width < 116 || s.grid.compare {
+    if let Some(offset) = s.grid.info {
+        return info(s, width, height, offset);
+    }
+    if width < 90 || s.grid.compare {
         return main_pane(s, width, height);
     }
-    // Reserve 89 for the inspector: 31 task, 18 attempts/pass/gaps, 24 gate, 16 cost/wall.
-    let rail = (width / 4).min(38).min(width - 92);
+    let rail = (width / 4).clamp(23, 38);
     let current = runs.iter().position(|&i| i == s.run).unwrap_or_default();
     let mut left = vec![
         Row::new(rail, p.ink)
             .put("Runs", p.ink)
-            .right(
-                if s.hide_unscored {
-                    "H show all"
-                } else {
-                    "H hide empty"
-                },
-                p.muted,
-            )
+            .right("[ ]", p.muted)
             .done(),
-        vec![],
     ];
-    for pos in window(current, runs.len(), height.saturating_sub(2) / 2) {
+    for pos in window(current, runs.len(), height.saturating_sub(2)) {
         let i = runs[pos];
         let run = &s.data.runs[i];
-        let tail = age(run.started_at.as_deref());
-        let mut row = Row::new(rail, p.ink);
-        let color = if i == s.run { p.ink } else { p.muted };
-        row.put(if i == s.run { "› " } else { "  " }, p.accent);
-        let name = labels::title(s, i);
-        let name = if run.name == "all" {
-            name.split_once(" · ")
-                .map_or(name.as_str(), |(model, _)| model)
+        let active = !run.status.is_terminal() && !snapshot(s);
+        let score = if active {
+            format!("{}/{}", run.finished, run.total)
         } else {
-            &name
+            percent(run.passed, denominator(s, i))
         };
-        left.push(row.put(name, color).done());
-        let mut detail = Row::new(rail, p.ink);
-        detail.to(2);
-        let status = match run.status {
-            RunStatus::Running if snapshot(s) => {
-                format!("last known {}/{}", run.finished, run.total)
-            }
-            RunStatus::Running => format!("{} {}/{} done", pulse(s), run.finished, run.total),
-            RunStatus::Completed => format!("{}/{} passed", run.passed, run.total),
-            RunStatus::Cancelled => format!("⊘ {}/{} scored", labels::scored(s, i), run.total),
-            _ => run.status.to_string(),
+        let color = if run.status == RunStatus::Completed || active {
+            p.ink
+        } else {
+            p.muted
+        };
+        let title = labels::title(s, i);
+        let name = if run.name == "all" {
+            title.split(" · ").next().unwrap_or(&title)
+        } else if !run.name.is_empty() && !run.name.starts_with("run-") && run.name != run.run_id {
+            &run.name
+        } else {
+            title
+                .split_once(" · ")
+                .map_or(title.as_str(), |(_, scope)| scope)
         };
         left.push(
-            detail
-                .put(
-                    &status,
-                    if run.status == RunStatus::Running {
-                        p.accent
-                    } else {
-                        p.muted
-                    },
-                )
-                .right(&tail, p.muted)
+            Row::new(rail, p.ink)
+                .put(if i == s.run { "› " } else { "  " }, p.accent)
+                .put(&fit(name, rail.saturating_sub(cols(&score) + 3)), color)
+                .right(&score, if active { p.accent } else { color })
                 .done(),
         );
+    }
+    if hidden > 0 {
+        left.push(Row::new(rail, p.ink).put(&toggle, p.muted).done());
     }
     beside(
         left,
@@ -508,161 +515,237 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     )
 }
 
-fn overview(s: &State, index: usize, width: usize, depth: Option<u64>) -> Vec<Line> {
+fn denominator(s: &State, index: usize) -> u64 {
+    let run = &s.data.runs[index];
+    if run.status == RunStatus::Completed
+        && run.total > 0
+        && s.records(index).len() < run.total as usize
+    {
+        run.total
+    } else {
+        labels::scored(s, index) as u64
+    }
+}
+
+fn percent(c: u64, n: u64) -> String {
+    if n == 0 {
+        "—".into()
+    } else {
+        format!("{:.0}%", 100.0 * c as f64 / n as f64)
+    }
+}
+
+fn tick(s: &State, t: &TrialRecord) -> (&'static str, Color) {
+    let p = s.palette();
+    match t.status {
+        TrialStatus::Passed => ("│", p.muted),
+        TrialStatus::Cancelled | TrialStatus::Queued => ("╵", p.muted),
+        _ if live(t) && snapshot(s) => ("╵", p.muted),
+        _ if live(t) => (if s.pulse { "╽" } else { "┃" }, p.accent),
+        _ => ("┃", p.fail),
+    }
+}
+
+fn overview(s: &State, index: usize, width: usize, grid: &Grid<'_>) -> Vec<Line> {
     let p = s.palette();
     let run = &s.data.runs[index];
     let trials = s.records(index);
-    let color = match run.status {
-        RunStatus::Running => p.accent,
-        RunStatus::Completed => p.pass,
-        RunStatus::Failed => p.fail,
-        RunStatus::Cancelled => p.warn,
-        RunStatus::Queued => p.muted,
+    let tasks = trials
+        .iter()
+        .map(|t| &t.task_id)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let n = denominator(s, index);
+    let stale = !run.status.is_terminal() && snapshot(s);
+    let result = if !run.status.is_terminal() {
+        format!(
+            "{}{}/{}",
+            if stale { "last known " } else { "" },
+            run.finished,
+            run.total
+        )
+    } else if n == 0 {
+        "unscored".into()
+    } else {
+        format!("{}/{} ({})", run.passed, n, percent(run.passed, n))
+    };
+    let tail = format!("{result} · {}", money(run.cost_usd));
+    let title = if grid.variants.len() > 1 && !s.grid.compare {
+        let col = grid.cursor(s).1;
+        let labels = grid.labels(s);
+        let (model, _) = &labels[col];
+        format!(
+            "{} tasks · h/l {}/{}  {model}",
+            tasks,
+            col + 1,
+            labels.len()
+        )
+    } else if let Some(v) = grid
+        .variants
+        .get(grid.cursor(s).1)
+        .filter(|_| !s.grid.compare)
+    {
+        let model = if v.model.is_empty() {
+            v.harness
+        } else {
+            labels::model(v.model)
+        };
+        format!(
+            "{model} · {tasks} task{}",
+            if tasks == 1 { "" } else { "s" }
+        )
+    } else {
+        labels::title(s, index)
     };
     let mut head = Row::new(width, p.ink);
-    let position = format!("[ ] run {}/{}", index + 1, s.data.runs.len());
-    let stale = !run.status.is_terminal() && snapshot(s);
-    let badge = if stale {
-        format!("[last known: {}]  ", run.status)
+    head.put(&fit(&title, width.saturating_sub(cols(&tail) + 2)), p.ink)
+        .right(&tail, p.ink);
+    let mut strip = Row::new(width, p.ink);
+    let total = trials.len().max(run.total as usize);
+    let clipped = total > width;
+    let room = width.saturating_sub(2 * usize::from(clipped));
+    let selected = if clipped {
+        let (row, col) = grid.cursor(s);
+        let cell = grid.cell(row, col);
+        cell.get(attempt_index(cell, s.attempt))
+            .and_then(|t| trials.iter().position(|x| std::ptr::eq(*t, x)))
+            .unwrap_or_default()
     } else {
-        format!("[{}]  ", run.status.to_string().to_uppercase())
+        0
     };
-    head.put(&badge, if stale { p.warn } else { color });
-    let room = width.saturating_sub(head.used + cols(&position) + 2);
-    head.put(&fit(&labels::title(s, index), room.max(16)), p.ink);
-    if head.used + cols(&position) < width {
-        head.right(&position, p.muted);
+    let range = window(selected, total, room);
+    if range.start > 0 {
+        strip.put("…", p.muted);
     }
-    let mut lines = vec![head.done()];
-    let mut active = Vec::new();
-    let mut failed = 0;
-    let mut cancelled = 0;
+    for i in range.clone() {
+        let (mark, color) = trials.get(i).map_or(("╵", p.muted), |t| tick(s, t));
+        strip.put(mark, color);
+    }
+    if range.end < total {
+        strip.put("…", p.muted);
+    }
+    vec![head.done(), strip.done()]
+}
+
+pub(crate) fn command(s: &State) -> Option<String> {
+    let id = &s.data.runs.get(selected_run(s))?.run_id;
+    Some(format!("tb show -- {}", crate::launch::quote(id)))
+}
+
+fn info(s: &State, width: usize, height: usize, offset: usize) -> Vec<Line> {
+    let p = s.palette();
+    let index = selected_run(s);
+    let run = &s.data.runs[index];
+    let trials = s.records(index);
+    let mut cells = BTreeMap::<_, Vec<_>>::new();
+    let mut k = 1;
     for t in trials {
-        if live(t) {
-            active.push(t);
-        } else if t.status == TrialStatus::Cancelled {
-            cancelled += 1;
-        } else if scored(t) && !passed(t) {
-            failed += 1;
-        }
+        let cell = cells
+            .entry((&t.task_id, Variant::of(index, t)))
+            .or_default();
+        cell.push(t);
+        k = k.max(u64::from(t.attempt)).max(cell.len() as u64);
     }
-    let k = depth.map_or_else(|| "–".into(), |k| k.to_string());
-    let distinct = |field: fn(&TrialRecord) -> &str| {
+    let stats = |metric| summarize(cells.values().map(Vec::as_slice), metric, k);
+    let x = stats(0);
+    let tasks = trials
+        .iter()
+        .map(|t| &t.task_id)
+        .collect::<BTreeSet<_>>()
+        .len();
+    let mut lines = vec![
+        Row::new(width, p.ink)
+            .put("Run info", p.ink)
+            .right(&run.status.to_string(), p.muted)
+            .done(),
+        vec![],
+    ];
+    let mut field = |key: &str, value: String| {
+        let mut label = key;
+        let mut rest = value.as_str();
+        loop {
+            let mut row = Row::new(width, p.ink);
+            row.put(label, p.muted).to(18);
+            let room = width.saturating_sub(row.used()).max(2);
+            let mut used = 0;
+            let end = rest
+                .char_indices()
+                .find(|(_, c)| {
+                    used += char_cols(*c);
+                    used > room
+                })
+                .map_or(rest.len(), |(i, _)| i);
+            lines.push(row.put(&rest[..end], p.ink).done());
+            if end == rest.len() {
+                break;
+            }
+            rest = &rest[end..];
+            label = "";
+        }
+    };
+    field("Run ID", run.run_id.clone());
+    let distinct = |get: fn(&TrialRecord) -> &str| {
         trials
             .iter()
-            .map(field)
-            .filter(|v| !v.is_empty())
+            .map(get)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect::<Vec<_>>()
             .join(", ")
     };
-    let harness = distinct(|t| &t.harness);
-    let engine = distinct(|t| &t.engine_kind);
-    let mut meta = Row::new(width, p.ink);
-    let age = age(run.started_at.as_deref());
-    let age = if age == "-" {
-        String::new()
-    } else {
-        format!("{age} ago  ·  ")
-    };
-    let tail = format!("k={k}  ·  {age}{}", money(run.cost_usd));
-    let config = [harness, engine]
-        .into_iter()
-        .filter(|v| !v.is_empty())
-        .collect::<Vec<_>>()
-        .join("  ·  ");
-    meta.put(
-        &fit(&config, width.saturating_sub(cols(&tail) + 2)),
-        p.muted,
-    )
-    .right(&tail, p.ink);
-    lines.push(meta.done());
-
-    let total = run.total;
-    let done = run.finished;
-    let running = !run.status.is_terminal();
-    let partial = !running && (cancelled > 0 || run.status == RunStatus::Cancelled);
-    let progress_count = if running { done } else { run.passed };
-    let denominator = if partial {
-        labels::scored(s, index) as u64
-    } else {
-        total
-    };
-    let percent = if denominator == 0 {
-        "—".into()
-    } else {
-        format!("{:.0}%", 100.0 * progress_count as f64 / denominator as f64)
-    };
-    let text = if running {
-        format!("{done}/{total} done  {percent}")
-    } else if partial {
-        let result = if denominator == 0 {
-            "— passed".into()
-        } else {
-            format!("{}/{denominator} passed ({percent})", run.passed)
-        };
-        format!("{denominator}/{total} scored · {result} · {cancelled} cancelled")
-    } else {
-        format!(
-            "{}/{total} passed  {percent}  ·  {failed} failed",
-            run.passed
-        )
-    };
-    let bars = width.saturating_sub(cols(&text) + 2).min(56);
-    let bar_count = if partial { denominator } else { done };
-    let filled = (bar_count.min(total) * bars as u64 / total.max(1)) as usize;
-    let passed = (run.passed.min(bar_count).min(total) * bars as u64 / total.max(1)) as usize;
-    let mut progress = Row::new(width, p.ink);
-    progress
-        .put(&"█".repeat(passed), p.pass)
-        .put(&"▓".repeat(filled - passed), p.fail)
-        .put(&"░".repeat(bars - filled), p.muted)
-        .to(if bars == 0 { 0 } else { bars + 2 })
-        .put(&text, p.ink);
-    lines.push(progress.done());
-    if running {
-        let left = total.saturating_sub(done);
-        let queued = left.saturating_sub(active.len() as u64);
-        let mut counts = Row::new(width, p.ink);
-        counts
-            .put(&format!("{} pass", run.passed), p.pass)
-            .put(&format!("   {failed} fail"), p.fail)
-            .put(&format!("   {} active", active.len()), p.accent)
-            .put(&format!("   {queued} queued"), p.muted);
-        if !stale {
-            let eta = elapsed(run.started_at.as_deref())
-                .filter(|_| done > 0)
-                .map_or_else(
-                    || "–".into(),
-                    |secs| crate::charts::duration(secs as f64 * left as f64 / done as f64),
-                );
-            counts.right(&format!("ETA {eta}"), p.ink);
-        }
-        lines.push(counts.done());
-        if !active.is_empty() && !stale {
-            let mut strip = Row::new(width, p.ink);
-            strip.put("Active now  ", p.accent);
-            for (i, t) in active.iter().enumerate() {
-                let item = format!(
-                    "{} #{}  {}",
-                    fit(&t.task_id, width / 3),
-                    t.attempt,
-                    activity(s, t)
-                );
-                if i > 0 && strip.used + cols(&item) + 10 > width {
-                    strip.right(&format!(" +{}", active.len() - i), p.muted);
-                    break;
-                }
-                if i > 0 {
-                    strip.put("  ·  ", p.muted);
-                }
-                strip.put(&item, p.ink);
-            }
-            lines.push(strip.done());
-        }
+    field("Model", distinct(|t| &t.model));
+    field("Harness", distinct(|t| &t.harness));
+    field("Engine", distinct(|t| &t.engine_kind));
+    field("k", k.to_string());
+    field("Age", age(run.started_at.as_deref()));
+    field("Scored", format!("{}/{}", x.scored, run.total));
+    for (label, rate) in [
+        ("pass@1", x.rate),
+        ("pass@k", stats(1).rate),
+        ("pass^k", stats(2).rate),
+    ] {
+        field(
+            label,
+            rate.map_or("—".into(), |v| format!("{:.1}%", 100. * v)),
+        );
     }
-    lines
+    field(
+        "Wilson 95% CI",
+        if x.scored == 0 {
+            "—".into()
+        } else {
+            let ci = tb_core::wilson_ci_95(x.passed, x.scored);
+            format!(
+                "{:.1}–{:.1}% (scored trials)",
+                100. * ci.low,
+                100. * ci.high
+            )
+        },
+    );
+    field(
+        "$/task",
+        if tasks == 0 {
+            "—".into()
+        } else {
+            money(run.cost_usd / tasks as f64)
+        },
+    );
+    field("Median wall", x.median_ms.map_or("—".into(), duration));
+    field("Command", command(s).unwrap_or_default());
+    if let Some(ok) = s.grid.copied {
+        field(
+            "",
+            if ok {
+                "Command copied"
+            } else {
+                "Clipboard unavailable"
+            }
+            .into(),
+        );
+    }
+    s.grid.info_max.set(lines.len().saturating_sub(height));
+    let start = offset.min(s.grid.info_max.get());
+    lines.into_iter().skip(start).take(height).collect()
 }
 
 /// Both frames are drawn, so the live state never relies on color alone.
@@ -675,7 +758,7 @@ fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
     let grid = Grid::new(s);
     let run_index = s.run.min(s.data.runs.len() - 1);
     let run = &s.data.runs[run_index];
-    let mut lines = overview(s, run_index, width, grid.depth.get(&run_index).copied());
+    let mut lines = overview(s, run_index, width, &grid);
     let mut controls = Row::new(width, p.ink);
     let multi = grid.variants.len() > 1;
     controls.put("s ", p.muted).put(SORTS[s.grid.sort], p.ink);
@@ -698,12 +781,14 @@ fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
     };
     let finish_controls = |mut controls: Row| {
         if s.grid.hide_oracle {
-            controls.put("   o oracle off", p.warn);
+            controls.put("   o oracle off", p.muted);
         }
         controls.right(note, p.muted).done()
     };
-    if !multi {
-        lines.push(finish_controls(controls));
+    if !multi || !s.grid.compare {
+        if s.grid.compare {
+            lines.push(finish_controls(controls));
+        }
         if !grid.tasks.is_empty() {
             let room = height.saturating_sub(lines.len());
             lines.extend(single(s, &grid, width, room));
@@ -720,18 +805,13 @@ fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
         lines.truncate(height);
         return lines;
     }
-    let summary = !s.grid.compare && height >= 16;
 
     let (row, col) = grid.cursor(s);
     let labels = grid.labels(s);
     let detailed = labels.iter().any(|l| !l.1.is_empty());
     // Drop secondary evidence before the grid itself on short terminals.
     let show_cell = height >= 12;
-    let reserved = lines.len()
-        + 3
-        + usize::from(detailed)
-        + usize::from(summary)
-        + if show_cell { 4 } else { 0 };
+    let reserved = lines.len() + 3 + usize::from(detailed) + if show_cell { 4 } else { 0 };
     let body = height.saturating_sub(reserved).max(1);
     let visible_rows = window(row, grid.tasks.len(), body);
 
@@ -800,9 +880,7 @@ fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
         controls.put("columns", p.muted);
     }
     lines.push(finish_controls(controls));
-    if summary {
-        lines.push(summary_line(s, &grid, width));
-    }
+
     head.put("  ", p.ink)
         .put(&fit(&corner, task_width), p.muted);
     for (slot, c) in shown.clone().enumerate() {
@@ -865,110 +943,67 @@ fn main_pane(s: &State, width: usize, height: usize) -> Vec<Line> {
 
 fn single(s: &State, grid: &Grid<'_>, width: usize, height: usize) -> Vec<Line> {
     let p = s.palette();
-    let (row, _) = grid.cursor(s);
-    let show_cost = width >= 65;
-    let end = width.saturating_sub(if show_cost { 16 } else { 0 });
+    let (row, col) = grid.cursor(s);
+    let mut lines = Vec::new();
     let task = grid
         .tasks
         .iter()
         .map(|name| cols(name))
         .max()
-        .unwrap_or(0)
-        .clamp(8, end.saturating_sub(42).max(end * 2 / 5).clamp(8, 48));
-    let attempts = task + 3;
+        .unwrap_or_default()
+        .clamp(8, (width / 2).clamp(8, 48));
     let glyphs = grid
         .cells
         .values()
         .map(Vec::len)
         .max()
-        .unwrap_or(0)
-        .clamp(8, (end / 5).max(8));
-    let pass = attempts + glyphs + 1;
-    let reason = pass + 6;
-    let mut head = Row::new(width, p.ink);
-    let caption = if snapshot(s) && !s.data.runs[s.run].status.is_terminal() {
-        "Gate / last known"
-    } else if end.saturating_sub(reason) >= 26 {
-        "Failing Gate / Live Status"
-    } else {
-        "Gate / Live"
-    };
-    head.put("  Task", p.muted)
-        .to(attempts)
-        .put("Attempts", p.muted)
-        .to(pass)
-        .put("Pass", p.muted)
-        .to(reason)
-        .put(&fit(caption, end.saturating_sub(reason)), p.muted);
-    if show_cost {
-        head.right("Cost    Wall", p.muted);
-    }
-    let mut lines = vec![head.done(), rule(width, p.muted)];
-    for r in window(row, grid.tasks.len(), height.saturating_sub(2)) {
-        let cell = grid.cell(r, 0);
+        .unwrap_or_default()
+        .min((width / 8).max(1));
+    let reason = task + 4 + glyphs * 2;
+    for r in window(row, grid.tasks.len(), height) {
+        let cell = grid.cell(r, col);
         let on = r == row;
-        let current = attempt_index(cell, if on { s.attempt } else { 0 });
         let mut line = Row::new(width, p.ink);
         line.put(if on { "› " } else { "  " }, p.accent)
             .put(&fit(grid.tasks[r], task), p.ink)
-            .to(attempts);
-        for i in window(current, cell.len(), glyphs.saturating_sub(2)) {
-            let t = cell[i];
-            let mark = match t.status {
-                TrialStatus::Passed => "✓",
-                TrialStatus::Failed => "✗",
-                TrialStatus::Cancelled => "⊘",
-                TrialStatus::Queued => "·",
-                TrialStatus::Errored => "!",
-                TrialStatus::TimedOut => "⏱",
-                _ => "●",
-            };
-            let selected = on && i == current && cell.len() > 1;
-            if selected {
-                line.put("[", p.ink);
-            }
-            line.put(mark, status_color(s, t.status));
-            if selected {
-                line.put("]", p.ink);
-            }
+            .to(task + 3);
+        if cell.is_empty() {
+            lines.push(line.put("—", p.muted).done());
+            continue;
         }
-        let n = cell.iter().filter(|t| scored(t)).count();
-        let c = cell.iter().filter(|t| passed(t)).count();
-        let value = if n == 0 {
-            "–".into()
-        } else {
-            format!("{c}/{n}")
-        };
-        line.to(pass).put(
-            &fit(&value, 7),
-            if c < n {
-                p.fail
-            } else if n > 0 {
-                p.pass
-            } else {
-                p.muted
-            },
-        );
+        let current = attempt_index(cell, if on { s.attempt } else { 0 });
+        for i in window(current, cell.len(), glyphs) {
+            let (mark, color) = tick(s, cell[i]);
+            line.put(
+                if on && current == i && cell.len() > 1 {
+                    "›"
+                } else {
+                    " "
+                },
+                p.accent,
+            )
+            .put(mark, color);
+        }
         let t = cell[current];
-        let what = if priority(t) == 0 {
-            labels::reason(t).unwrap_or_else(|| t.status.as_str().into())
-        } else if passed(t) {
-            "ok".into()
-        } else {
-            activity(s, t)
-        };
-        line.to(reason).put(
-            &fit(&what, end.saturating_sub(reason)),
-            status_color(s, t.status),
-        );
-        if show_cost && !cell.iter().all(|t| t.status == TrialStatus::Queued) {
-            let wall = cell
+        if priority(t) == 0 {
+            let mut cause = labels::reason(t).unwrap_or_else(|| t.status.as_str().into());
+            if let Some(msg) = t
+                .reward
                 .iter()
-                .fold(0u64, |sum, t| sum.saturating_add(wall_ms(t)));
-            let cost = money(cell.iter().map(|t| t.cost_usd).sum());
-            line.to(width.saturating_sub(8 + cols(&cost)))
-                .put(&cost, p.muted)
-                .right(&duration(wall), p.muted);
+                .flat_map(|r| r.gates.values())
+                .find(|g| !g.passed)
+                .and_then(|g| g.message.as_deref())
+            {
+                cause.push_str(": ");
+                cause.push_str(first_line(msg));
+            }
+            line.to(reason).put(&cause, p.fail);
+        } else if live(t) {
+            if snapshot(s) {
+                line.to(reason).put("last known", p.muted);
+            } else {
+                line.to(reason).put(&activity(s, t), p.accent);
+            }
         }
         lines.push(line.done());
     }
@@ -1007,50 +1042,6 @@ fn visible(at: usize, widths: &[usize], room: usize) -> Range<usize> {
             return start..end;
         }
     }
-}
-
-fn summary_line(s: &State, grid: &Grid<'_>, width: usize) -> Line {
-    let p = s.palette();
-    let metric = if s.grid.metric < 3 { s.grid.metric } else { 0 };
-    let k = grid.depth[&s.run];
-    let x = summarize(grid.cells.values().map(Vec::as_slice), metric, k);
-    let mut row = Row::new(width, p.ink);
-    let Some(rate) = x.rate else {
-        if matches!(metric, 1 | 2) {
-            return row
-                .put(
-                    &format!("{} — no cells with {k} scored attempts", METRICS[metric]),
-                    p.muted,
-                )
-                .done();
-        }
-        return row.put("no scored trials yet", p.muted).done();
-    };
-    let mut estimate = format!("{:.0}%", rate * 100.0);
-    if matches!(metric, 1 | 2) && x.eligible < grid.cells.len() {
-        estimate.push_str(&format!(" ({}/{} cells)", x.eligible, grid.cells.len()));
-    }
-    let items = [
-        (METRICS[metric], estimate),
-        ("passed", format!("{}/{}", x.passed, x.scored)),
-        (
-            "cost",
-            money(grid.cells.values().flatten().map(|t| t.cost_usd).sum()),
-        ),
-        ("median", x.median_ms.map_or("-".into(), duration)),
-    ];
-    for (label, value) in items {
-        let lead = if row.used == 0 { 0 } else { 3 };
-        if row.used + lead + cols(label) + 1 + cols(&value) > width {
-            break;
-        }
-        let at = row.used + lead;
-        row.to(at)
-            .put(label, p.muted)
-            .put(" ", p.ink)
-            .put(&value, p.ink);
-    }
-    row.done()
 }
 
 /// Agent steps of a running trial, known only while its trace is loaded.
@@ -1095,7 +1086,7 @@ fn cell_text(s: &State, cell: &[&TrialRecord], k: u64) -> (String, Color) {
     };
     let color = match value {
         0.0 => p.fail,
-        1.0 => p.pass,
+        1.0 => p.muted,
         _ => p.ink,
     };
     (format!("{:.0}%", 100.0 * value), color)
@@ -1104,9 +1095,9 @@ fn cell_text(s: &State, cell: &[&TrialRecord], k: u64) -> (String, Color) {
 pub(super) fn status_color(s: &State, status: TrialStatus) -> Color {
     let p = s.palette();
     match status {
-        TrialStatus::Passed => p.pass,
+        TrialStatus::Passed => p.muted,
         TrialStatus::Failed | TrialStatus::Errored => p.fail,
-        TrialStatus::TimedOut => p.warn,
+        TrialStatus::TimedOut => p.fail,
         TrialStatus::Queued | TrialStatus::Cancelled => p.muted,
         TrialStatus::Preparing | TrialStatus::RunningAgent | TrialStatus::Grading => p.accent,
     }
@@ -1446,6 +1437,36 @@ mod tests {
     }
 
     #[test]
+    fn only_failure_and_live_ticks_use_signal_colors() {
+        use TrialStatus::*;
+        let mut s = State::default();
+        s.connected = true;
+        let p = s.palette();
+        for (status, mark, color) in [
+            (Passed, "│", p.muted),
+            (Cancelled, "╵", p.muted),
+            (Queued, "╵", p.muted),
+            (RunningAgent, "┃", p.accent),
+            (Failed, "┃", p.fail),
+            (TimedOut, "┃", p.fail),
+            (Errored, "┃", p.fail),
+        ] {
+            assert_eq!(tick(&s, &trial("a", "", 1, status)), (mark, color));
+        }
+        let records = [
+            trial("a", "", 1, Passed),
+            trial("a", "", 2, Failed),
+            trial("a", "", 3, Passed),
+        ];
+        assert_eq!(
+            cell_text(&s, &records.iter().collect::<Vec<_>>(), 3),
+            ("67%".into(), p.ink)
+        );
+        s.offline = true;
+        assert_eq!(tick(&s, &trial("a", "", 1, RunningAgent)), ("╵", p.muted));
+    }
+
+    #[test]
     fn cancellations_count_only_toward_cost() {
         let mut s = State::default();
         let trials = [
@@ -1581,9 +1602,8 @@ mod tests {
             for expected in [
                 "check, correct_solutions",
                 "speculative-kv-cache-divergence",
-                "ok",
-                "█▓",
-                "47/51 passed  92%",
+                "┃││",
+                "47/51 (92%)",
             ] {
                 assert!(completed.contains(expected), "{completed}");
             }
@@ -1598,10 +1618,10 @@ mod tests {
         s.connected = true;
         for width in [92, 116] {
             let running = frame(&s, width);
-            assert!(running.contains("19/51 done  37%"), "{running}");
+            assert!(running.contains("19/51"), "{running}");
             assert_eq!(
                 running.matches("step 14 · shell: pytest").count(),
-                2,
+                1,
                 "{running}"
             );
         }

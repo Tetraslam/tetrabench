@@ -133,7 +133,7 @@ impl RunForm {
 }
 
 /// Quote literal arguments, including leading tildes in model identifiers.
-fn quote(s: &str) -> String {
+pub(crate) fn quote(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"@_./:-,+=".contains(&b))

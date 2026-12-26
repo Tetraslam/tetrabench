@@ -3,20 +3,21 @@ use super::Hint;
 use crate::app::{App, Press};
 use crate::data::Run;
 use crate::ui;
-use rune::{El, Tx, col, row, text};
+use rune::{El, Tx, col, row};
 use rune_ui::{Button, Paint};
 
 mod controls;
 pub(crate) mod summary;
 mod table;
-use controls::{Filters, Projection};
+use controls::Projection;
 
-/// Which half of the workspace the arrows move in.
+/// Keyboard focus, from run to task to individual attempt.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Pane {
     #[default]
     Rail,
     Matrix,
+    Attempt,
 }
 
 #[derive(Default)]
@@ -28,23 +29,20 @@ pub struct State {
     pub pane: Pane,
     /// pass@1, pass@k, pass^k, cost, wall.
     pub metric: usize,
-    rail: summary::RailState,
+    search: rune_ui::SearchBarState,
+    show_all: bool,
+    info: bool,
     compare: bool,
     column: usize,
-    filters: Filters,
-    sort: usize,
-    sort_picker: rune_ui::PickerState,
+    attempt: usize,
 }
 
-const RAIL_W: f32 = 296.0;
-const NARROW: f32 = 1020.0;
-
-fn narrow(s: &App) -> bool {
-    s.pane_w() < NARROW
+fn rail_w(s: &App) -> f32 {
+    (s.pane_w() * 0.28).clamp(214., 288.)
 }
 
 fn main_w(s: &App) -> f32 {
-    s.pane_w() - if narrow(s) { 0.0 } else { RAIL_W + 1.0 }
+    s.pane_w() - rail_w(s) - 1.
 }
 
 /// Whether another run goes by the same name, so a name alone does not say which is meant.
@@ -78,12 +76,58 @@ pub fn id_mark(s: &App, p: Paint, run: &Run) -> Option<El> {
 
 pub fn view(s: &App, p: Paint) -> El {
     let grid = Projection::new(s);
-    let mut layer = Vec::new();
-    let mut r = row().key("runs").w_full().h_full().min_h(0.0);
-    if !narrow(s) {
-        r = r.child(summary::rail(s, p, &grid)).child(ui::vrule(p));
+    let mut main = col().key("runs-main").grow(1.).min_w(0.).h_full().min_h(0.);
+    if grid.columns.is_empty() {
+        let searching = !s.runs.search.query().is_empty();
+        main = main
+            .center()
+            .gap(10.)
+            .child(ui::word(
+                p,
+                if searching {
+                    "No matching runs"
+                } else {
+                    "No live or passing runs"
+                },
+                p.muted(),
+            ))
+            .child(
+                Button::new(if searching {
+                    "Clear search"
+                } else {
+                    "Show incomplete"
+                })
+                .key("empty-reset")
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    if searching {
+                        s.runs.search.clear_and_close(tx);
+                    } else {
+                        s.runs.show_all = true;
+                    }
+                    reconcile(s);
+                })
+                .build(p),
+            );
+    } else if grid.columns.contains(&s.runs.run) {
+        main = main.child(summary::header(s, p, main_w(s)));
+        if s.runs.info {
+            main = main.child(summary::info(s, p));
+        } else {
+            main = main.child(table::strip(s, p, &grid)).child(ui::hrule(p));
+            if s.runs.compare {
+                main = main.child(controls::toolbar(s, p, &grid));
+            }
+            main = main.child(table::view(s, p, &grid));
+        }
     }
-    r.child(main(s, p, &grid, &mut layer)).children(layer)
+    row()
+        .key("runs")
+        .w_full()
+        .h_full()
+        .min_h(0.)
+        .child(summary::rail(s, p, &grid))
+        .child(ui::vrule(p))
+        .child(main)
 }
 
 fn run_help(s: &App, run: &Run) -> String {
@@ -93,104 +137,6 @@ fn run_help(s: &App, run: &Run) -> String {
         run.id,
         ui::age(s.data.now_unix, run.started_unix)
     )
-}
-
-fn main(s: &App, p: Paint, grid: &Projection, layer: &mut Vec<El>) -> El {
-    let toolbar = controls::toolbar(s, p, grid, layer);
-    let main = col()
-        .key("runs-main")
-        .grow(1.0)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0);
-    if !grid.columns.contains(&s.runs.run) {
-        // Keep the search field in place when a keystroke removes the last match.
-        let (message, action) = match grid.columns.first() {
-            None => (
-                "No runs match these filters",
-                controls::reset(p).key("empty-reset"),
-            ),
-            Some(&first) => (
-                "Selected run no longer matches",
-                Button::new("Select first match")
-                    .on_press(move |s: &mut App| s.select_run(first))
-                    .build(p),
-            ),
-        };
-        return main
-            .child(ui::header(p, "run-head", "Runs", "", vec![]))
-            .child(ui::hrule(p))
-            .child(
-                row()
-                    .h(88.0)
-                    .px(ui::PAD)
-                    .gap(12.0)
-                    .center_y()
-                    .child(ui::word(p, message, p.muted()))
-                    .child(action),
-            )
-            .child(ui::hrule(p))
-            .child(toolbar);
-    }
-    main.child(summary::header(s, p, main_w(s)))
-        .child(ui::hrule(p))
-        .child(toolbar)
-        .child(ui::hrule(p))
-        .child(table::view(s, p, grid))
-}
-
-/// Steps through the runs by hand where there is no room for the rail that lists them.
-fn switcher(s: &App, p: Paint, columns: &[usize]) -> El {
-    let n = columns.len();
-    let at = columns
-        .iter()
-        .position(|&i| i == s.runs.run)
-        .unwrap_or_default();
-    let arrow = |key: &str, glyph: &str, said: &str, to: Option<usize>| {
-        let b = row()
-            .key(key.to_owned())
-            .role("button")
-            .label(said.to_owned())
-            .size(24.0, 24.0)
-            .center()
-            .child(
-                text(glyph.to_owned())
-                    .font(ui::fig(p, 13.0))
-                    .color(if to.is_some() { p.text() } else { p.faint() })
-                    .nowrap(),
-            );
-        match to {
-            Some(to) => ui::tactile(b, p).on_press(move |s: &mut App| s.select_run(to)),
-            None => b.disabled(true),
-        }
-    };
-    row()
-        .key("run-switcher")
-        .role("group")
-        .label("Pick a run")
-        .h(28.0)
-        .px(2.0)
-        .center_y()
-        .border(p.hair.max(0.5), p.spec.border_strong)
-        .radius(p.m.radii.sm)
-        .child(arrow(
-            "run-prev",
-            "\u{2190}",
-            "Newer run",
-            at.checked_sub(1).map(|i| columns[i]),
-        ))
-        .child(
-            text(format!("run {}/{n}", at + 1))
-                .font(ui::fig(p, 11.5))
-                .color(p.muted())
-                .nowrap(),
-        )
-        .child(arrow(
-            "run-next",
-            "\u{2192}",
-            "Older run",
-            columns.get(at + 1).copied(),
-        ))
 }
 
 /// A harness in few enough letters to stand under its model.
@@ -239,128 +185,267 @@ fn reveal_column(tx: &mut Tx, index: usize) {
     tx.scroll_into_view_in("matrix-horizontal", target);
 }
 
-pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
-    if controls::on_key(s, press, tx) {
-        return true;
-    }
+/// An explicit jump (palette, notification, newly launched run) outranks filters.
+pub fn reveal(s: &mut App) {
+    s.runs.search = Default::default();
+    s.runs.show_all |= s
+        .data
+        .runs
+        .get(s.runs.run)
+        .is_some_and(controls::incomplete);
+    s.runs.pane = Pane::Rail;
+    s.runs.info = false;
+    reconcile(s);
+}
+
+pub fn reconcile(s: &mut App) {
     let grid = Projection::new(s);
-    let n_runs = grid.columns.len();
-    if n_runs == 0 {
-        return false;
+    if !grid.columns.contains(&s.runs.run) {
+        s.runs.pane = Pane::Rail;
+        s.runs.info = false;
+        let Some(&next) = grid
+            .columns
+            .iter()
+            .find(|&&i| s.data.runs[i].live())
+            .or(grid.columns.first())
+        else {
+            return;
+        };
+        s.select_run(next);
+        return reconcile(s);
     }
-    let tasks = &grid.rows;
-    let col = grid
-        .columns
-        .iter()
-        .position(|&i| i == s.runs.run)
-        .unwrap_or_default();
-    if narrow(s) && s.runs.pane == Pane::Rail {
-        // No rail to be in: the arrows belong to the matrix.
+    s.runs.column = grid.cursor(s);
+    if s.runs.pane == Pane::Rail || !grid.rows.iter().any(|r| r.0 == s.runs.task) {
+        s.runs.task = grid.rows.first().map_or(0, |r| r.0);
+        s.runs.column = 0;
+    }
+    if s.runs.pane == Pane::Attempt
+        && !grid.rows.iter().any(|(ti, name)| {
+            *ti == s.runs.task && grid.cells[0].attempts[name].contains(&s.runs.attempt)
+        })
+    {
         s.runs.pane = Pane::Matrix;
-        if let Some(first) = tasks.first() {
-            s.runs.task = first.0;
-        }
     }
-    let row = tasks
-        .iter()
-        .position(|r| r.0 == s.runs.task)
-        .unwrap_or_default();
-    let index = grid.cursor(s);
-    let mut selected = s.runs.run;
-    match (s.runs.pane, press) {
-        (Pane::Rail, Press::Down) => selected = grid.columns[step(col, 1, n_runs)],
-        (Pane::Rail, Press::Up) => selected = grid.columns[step(col, -1, n_runs)],
-        (Pane::Rail, Press::Home) => selected = grid.columns[0],
-        (Pane::Rail, Press::End) => selected = grid.columns[n_runs - 1],
-        (Pane::Rail, Press::Enter) => {
-            let top = grid.attention(s);
-            s.runs.pane = Pane::Matrix;
-            if let Some((ti, j, i)) = top {
-                s.runs.task = ti;
-                s.runs.column = j;
-                s.open_trial(s.runs.run, i, tx);
-            }
+}
+
+fn select(s: &mut App, i: usize, tx: &mut Tx) {
+    s.select_run(i);
+    s.runs.pane = Pane::Rail;
+    s.runs.info = false;
+    reconcile(s);
+    tx.scroll_into_view_in("rail-scroll", format!("run-{}", s.data.runs[i].id));
+    if let Some(t) = s.data.matrix_tasks().get(s.runs.task) {
+        tx.scroll_into_view_in("matrix-scroll", format!("mrow-{t}"));
+    }
+    tx.instant();
+}
+
+fn toggle(s: &mut App) {
+    s.runs.show_all = !s.runs.show_all;
+    reconcile(s);
+}
+
+fn search(s: &mut App, tx: &mut Tx) {
+    s.runs.pane = Pane::Rail;
+    s.runs.info = false;
+    s.runs.search.open_and_focus("run-search-input", tx);
+}
+
+fn open(s: &mut App, tx: &mut Tx, ri: usize, ti: usize, i: usize, pane: Pane) {
+    if pane == Pane::Attempt {
+        s.runs.compare = false;
+        s.runs.column = 0;
+    }
+    s.runs.task = ti;
+    s.runs.attempt = i;
+    s.runs.pane = pane;
+    s.open_trial(ri, i, tx);
+}
+
+pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
+    match press {
+        Press::Char('/') => {
+            search(s, tx);
             return true;
         }
-        (Pane::Rail, Press::Right) => {
-            s.runs.pane = Pane::Matrix;
-            if let Some(first) = tasks.first() {
-                s.runs.task = first.0;
+        Press::Char('H') => {
+            toggle(s);
+            return true;
+        }
+        Press::Esc if s.runs.info => {
+            s.runs.info = false;
+            return true;
+        }
+        Press::Esc if s.runs.search.is_active() && s.runs.pane == Pane::Rail => {
+            s.runs.search.clear_and_close(tx);
+            reconcile(s);
+            return true;
+        }
+        _ => {}
+    }
+    let grid = Projection::new(s);
+    let Some(col) = grid.columns.iter().position(|&i| i == s.runs.run) else {
+        return false;
+    };
+    let cursor = grid.cursor(s);
+    let row = grid
+        .rows
+        .iter()
+        .position(|r| r.0 == s.runs.task)
+        .unwrap_or(0);
+    let advance = |at, n| match press {
+        Press::Down => step(at, 1, n),
+        Press::Up => step(at, -1, n),
+        Press::Home => 0,
+        _ => n - 1,
+    };
+    match (s.runs.pane, press) {
+        (_, Press::Char('i')) => s.runs.info = !s.runs.info,
+        (_, Press::Left) if s.runs.info => s.runs.info = false,
+        (_, Press::Char('c' | 'y')) if s.runs.info => {
+            summary::copy(s, tx, press == Press::Char('c'));
+            return true;
+        }
+        (_, Press::Char('m')) if s.runs.info => {
+            summary::toggle_matrix(s);
+            return true;
+        }
+        (_, Press::Down | Press::Up) if s.runs.info => {
+            tx.scroll_by_f64(
+                "run-info-sheet",
+                None,
+                Some(if press == Press::Down { 96. } else { -96. }),
+            );
+            return true;
+        }
+        (_, Press::Home) if s.runs.info => {
+            tx.scroll_to_instant("run-info-sheet", 0., 0.);
+            return true;
+        }
+        (_, Press::End) if s.runs.info => {
+            tx.scroll_to_bottom_instant("run-info-sheet");
+            return true;
+        }
+        _ if s.runs.info => return false,
+        (_, Press::Char('m')) if grid.matrix() => {
+            s.runs.metric = (s.runs.metric + 1) % controls::METRICS.len()
+        }
+        (Pane::Rail, Press::Down | Press::Up | Press::Home | Press::End) => {
+            select(s, grid.columns[advance(col, grid.columns.len())], tx);
+            return true;
+        }
+        (Pane::Rail, Press::Right | Press::Enter) => {
+            if let Some(&(ti, _)) = grid.rows.first() {
+                s.runs.pane = Pane::Matrix;
+                s.runs.task = ti;
+                s.runs.column = 0;
+                reveal_column(tx, 0);
             }
         }
-        (Pane::Matrix, Press::Down | Press::Up | Press::Home | Press::End) => {
-            let next = match press {
-                Press::Down => step(row, 1, tasks.len()),
-                Press::Up => step(row, -1, tasks.len()),
-                Press::Home => 0,
-                _ => tasks.len().saturating_sub(1),
-            };
-            if let Some((ti, _)) = tasks.get(next) {
-                s.runs.task = *ti;
+        (Pane::Attempt, Press::Esc) => s.runs.pane = Pane::Matrix,
+        (Pane::Matrix, Press::Esc | Press::Left) if cursor == 0 || press == Press::Esc => {
+            s.runs.pane = Pane::Rail;
+            tx.scroll_into_view_in("rail-scroll", format!("run-{}", s.data.runs[s.runs.run].id));
+        }
+        _ if grid.rows.is_empty() => return false,
+        (_, Press::Down | Press::Up | Press::Home | Press::End) => {
+            let (ti, name) = &grid.rows[advance(row, grid.rows.len())];
+            if s.runs.pane == Pane::Attempt {
+                let cell = &grid.cells[0];
+                let at = cell.attempts[&grid.rows[row].1]
+                    .iter()
+                    .position(|&i| i == s.runs.attempt)
+                    .unwrap_or(0);
+                let ids = &cell.attempts[name];
+                s.runs.attempt = ids[at.min(ids.len() - 1)];
             }
+            s.runs.task = *ti;
         }
-        (Pane::Matrix, Press::Left) if index == 0 && (grid.matrix() || col == 0) && !narrow(s) => {
-            s.runs.pane = Pane::Rail
+        (Pane::Matrix, Press::Left | Press::Right) if grid.matrix() => {
+            s.runs.column = step(
+                cursor,
+                if press == Press::Left { -1 } else { 1 },
+                grid.cells.len(),
+            );
+            reveal_column(tx, s.runs.column);
         }
-        (Pane::Matrix, Press::Left | Press::Right) => {
-            let by = if matches!(press, Press::Left) { -1 } else { 1 };
-            if grid.matrix() {
-                s.runs.column = step(index, by, grid.cells.len());
-                reveal_column(tx, s.runs.column);
+        (Pane::Matrix, Press::Right) => {
+            s.runs.attempt = grid.cells[0].attempts[&grid.rows[row].1][0];
+            s.runs.pane = Pane::Attempt;
+        }
+        (Pane::Attempt, Press::Left | Press::Right) => {
+            let ids = &grid.cells[0].attempts[&grid.rows[row].1];
+            let at = ids.iter().position(|&i| i == s.runs.attempt).unwrap_or(0);
+            if press == Press::Left && at == 0 {
+                s.runs.pane = Pane::Matrix;
             } else {
-                selected = grid.columns[step(col, by, n_runs)];
+                s.runs.attempt =
+                    ids[step(at, if press == Press::Left { -1 } else { 1 }, ids.len())];
             }
         }
-        (Pane::Matrix, Press::Esc) if !narrow(s) => s.runs.pane = Pane::Rail,
-        (Pane::Matrix, Press::Enter) => {
-            if let (Some(cell), Some((ti, task))) = (grid.cells.get(index), tasks.get(row)) {
-                if let Some(trial) = cell.representative(s, task) {
-                    s.runs.task = *ti;
-                    s.open_trial(cell.run, trial, tx);
-                } else {
-                    s.toast(
-                        rune_ui::Toast::new(format!("No attempt at {task} in this column")),
-                        tx,
-                    );
-                }
+        (pane, Press::Enter) => {
+            let (ti, task) = &grid.rows[row];
+            let cell = &grid.cells[cursor];
+            let target = if pane == Pane::Attempt {
+                Some(s.runs.attempt)
+            } else {
+                cell.representative(s, task)
+            };
+            if let Some(i) = target {
+                open(s, tx, cell.run, *ti, i, pane);
+            } else {
+                s.toast(
+                    rune_ui::Toast::new(format!("No attempt at {task} in this column")),
+                    tx,
+                );
             }
             return true;
         }
         _ => return false,
     }
-    if selected != s.runs.run {
-        s.select_run(selected);
-        s.runs.column = 0;
-        controls::reselect(s);
-        tx.scroll_into_view_in("rail-scroll", format!("run-{}", s.data.runs[selected].id));
-    }
-    if s.runs.pane == Pane::Matrix
+    if s.runs.pane != Pane::Rail
         && let Some(t) = s.data.matrix_tasks().get(s.runs.task)
     {
         tx.scroll_into_view_in("matrix-scroll", format!("mrow-{t}"));
+        if s.runs.pane == Pane::Attempt {
+            tx.scroll_into_view_in(
+                "matrix-horizontal",
+                format!("attempt-{}-{}", s.runs.run, s.runs.attempt),
+            );
+        }
     }
     tx.instant();
     true
 }
 
 pub fn hints(s: &App) -> Vec<Hint> {
-    let mut out: Vec<Hint> = if s.runs.pane == Pane::Matrix || narrow(s) {
-        vec![(&["\u{21b5}"], "inspect")]
-    } else {
-        let action = match s
-            .data
-            .runs
-            .get(s.runs.run)
-            .and_then(|run| run.trials.iter().map(controls::priority).min())
-        {
-            Some(0) => "open active attempt",
-            Some(1) => "open failed attempt",
-            Some(_) => "open attempt",
-            None => "focus tasks",
-        };
-        vec![(&["↵"], action)]
-    };
-    out.push((&["D"], "compare"));
+    if s.runs.info {
+        return vec![
+            (&["J", "K"], "scroll"),
+            (&["C"], "copy CLI"),
+            (&["Y"], "copy ID"),
+            (&["M"], "matrix"),
+            (&["Esc"], "close"),
+        ];
+    }
+    let mut out: Vec<Hint> = vec![(
+        &["↵"],
+        if s.runs.pane == Pane::Rail {
+            "focus tasks"
+        } else {
+            "inspect"
+        },
+    )];
+    if s.runs.pane == Pane::Matrix {
+        out.push((
+            &["L"],
+            if s.runs.compare {
+                "next column"
+            } else {
+                "attempts"
+            },
+        ));
+    }
     if !s.offline() {
         out.push((&["N"], "new run"));
     }
@@ -370,21 +455,167 @@ pub fn hints(s: &App) -> Vec<Hint> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tb_core::RunStatus;
+    #[test]
+    fn hidden_runs_stay_reachable_and_live_and_archived_are_kept() {
+        let mut s = App::demo();
+        s.load_fixture(crate::demo::messy());
+        s.select_run(0);
+        reconcile(&mut s);
+        assert!(s.data.runs[s.runs.run].live());
+        assert!(!Projection::new(&s).columns.contains(&0));
+        s.select_run(0);
+        reveal(&mut s);
+        assert_eq!(s.runs.run, 0);
+        assert!(Projection::new(&s).columns.contains(&0));
+        assert!(on_key(&mut s, Press::Char('H'), &mut Tx::default()));
+        assert_ne!(s.runs.run, 0);
+        s.data.runs[0].trials.clear();
+        s.data.runs[0].archived_passes = 1;
+        assert!(Projection::new(&s).columns.contains(&0));
+    }
 
     #[test]
-    fn rail_enter_prioritizes_live_then_failed_even_under_name_sort() {
-        for (run, priority) in [(0, 0), (1, 1)] {
-            let mut s = App::demo();
-            s.select_run(run);
-            s.runs.sort = 3;
-            assert!(on_key(&mut s, Press::Enter, &mut Tx::default()));
-            let (ri, ti) = s.traj.trial.unwrap();
-            assert_eq!(ri, run);
-            assert_eq!(controls::priority(&s.data.runs[ri].trials[ti]), priority);
+    fn entering_a_task_uses_attention_but_a_tick_opens_exactly() {
+        let mut s = App::demo();
+        s.select_run(1);
+        let grid = Projection::new(&s);
+        let (ti, name) = &grid.rows[0];
+        let ids = &grid.cells[0].attempts[name];
+        let mut tx = Tx::default();
+        assert!(on_key(&mut s, Press::Enter, &mut tx));
+        assert_eq!((s.runs.pane, s.runs.task), (Pane::Matrix, *ti));
+        for &i in ids {
+            assert!(on_key(&mut s, Press::Right, &mut tx));
+            assert_eq!((s.runs.pane, s.runs.attempt), (Pane::Attempt, i));
+        }
+        assert!(on_key(&mut s, Press::Enter, &mut tx));
+        assert_eq!(s.traj.trial, Some((1, *ids.last().unwrap())));
+        for pane in [Pane::Matrix, Pane::Rail] {
+            assert!(on_key(&mut s, Press::Esc, &mut tx));
+            assert_eq!(s.runs.pane, pane);
         }
     }
 
+    #[test]
+    fn task_columns_keep_the_header_geometry_at_both_widths() {
+        for size in [crate::app::MIN, crate::app::WINDOW] {
+            let mut rt = rune::Runtime::new(
+                App::demo(),
+                crate::app::view,
+                size,
+                rune::Env::new(true, 2.),
+            );
+            rt.frame(0.);
+            let nodes = rt.elements();
+            let columns = |index| {
+                nodes
+                    .iter()
+                    .filter(|e| e.parent == Some(index))
+                    .map(|e| (e.rect[0], e.rect[2]))
+                    .collect::<Vec<_>>()
+            };
+            let head = nodes
+                .iter()
+                .position(|e| e.key.as_deref() == Some("matrix-head"))
+                .unwrap();
+            let expected = columns(head);
+            assert!(expected.len() >= 3);
+            let mut count = 0;
+            for (i, node) in nodes.iter().enumerate() {
+                if node.key.as_deref().is_some_and(|k| k.starts_with("mrow-")) {
+                    assert_eq!(columns(i), expected);
+                    count += 1;
+                }
+            }
+            assert!(count > 0);
+        }
+    }
+
+    #[test]
+    fn info_keyboard_scroll_copy_and_compare() {
+        use rune::{Key, KeyEvent};
+        let mut rt = rune::Runtime::new(
+            App::demo(),
+            crate::app::view,
+            crate::app::MIN,
+            rune::Env::new(true, 2.),
+        );
+        rt.on_key = Some(crate::app::on_key);
+        rt.frame(0.);
+        let send = |rt: &mut rune::Runtime<App>, c: &str| {
+            rt.key(KeyEvent {
+                key: Key::Text(c.into()),
+                mods: Default::default(),
+            });
+            rt.frame(0.1);
+            rt.frame(0.3);
+        };
+        send(&mut rt, "i");
+        let elements = rt.elements();
+        let cli = elements
+            .iter()
+            .find(|e| e.text.as_deref().is_some_and(|x| x.starts_with("tb run ")))
+            .unwrap();
+        let copy = elements
+            .iter()
+            .find(|e| e.key.as_deref() == Some("run-copy-cli"))
+            .unwrap();
+        assert!(cli.wrap && cli.rect[0] + cli.rect[2] <= copy.rect[0]);
+        for c in ["c", "y", "j"] {
+            send(&mut rt, c);
+        }
+        assert_eq!(rt.state.ws.toasts.len(), 2);
+        let copy_y = |rt: &rune::Runtime<App>| {
+            rt.elements()
+                .iter()
+                .find(|e| e.key.as_deref() == Some("run-copy-cli"))
+                .unwrap()
+                .rect[1]
+        };
+        assert!(
+            copy_y(&rt) < copy.rect[1],
+            "{} vs {}",
+            copy_y(&rt),
+            copy.rect[1]
+        );
+        send(&mut rt, "k");
+        assert_eq!(copy_y(&rt), copy.rect[1]);
+        send(&mut rt, "m");
+        assert!(!rt.state.runs.info && rt.state.runs.compare);
+    }
+
+    #[test]
+    fn info_and_ticks_work_at_minimum_window_size() {
+        let mut s = App::demo();
+        s.select_run(1);
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::app::view,
+            crate::app::MIN,
+            rune::Env::new(true, 2.),
+        );
+        rt.frame(0.);
+        rt.click("run-info");
+        rt.frame(0.1);
+        assert!(rt.state.runs.info);
+        rt.click("run-info-close");
+        rt.frame(0.2);
+        assert!(!rt.state.runs.info);
+        let tick = rt
+            .elements()
+            .into_iter()
+            .find(|e| {
+                e.key
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("tick-1-"))
+                    && e.visible[2] > 4.
+            })
+            .unwrap();
+        let key = tick.key.unwrap();
+        rt.click(&key);
+        rt.frame(0.3);
+        assert_eq!(rt.state.traj.trial, Some((1, key[7..].parse().unwrap())));
+    }
     #[test]
     fn narrow_attempt_click_opens_the_exact_attempt_instead_of_the_row_default() {
         let mut s = App::demo();
@@ -406,6 +637,7 @@ mod tests {
     fn config_columns_never_mix_attempts_or_other_runs() {
         let mut s = App::demo();
         s.select_run(1);
+        s.runs.compare = true;
         s.data.runs[1].trials[0].rec.mod_digest = "alternate".into();
         let task = &s.data.runs[1].trials[0].rec.task_id;
         let grid = Projection::new(&s);
@@ -445,6 +677,17 @@ mod tests {
             let mut rt = rune::Runtime::new(app, crate::app::view, size, rune::Env::new(true, 2.));
             rt.frame(0.);
             rt.frame(0.1);
+            for t in [0.2, 0.6] {
+                if rt
+                    .elements()
+                    .iter()
+                    .any(|e| e.key.as_deref() == Some("matrix-next"))
+                {
+                    rt.click("matrix-next");
+                    rt.frame(t);
+                    rt.frame(t + 0.3);
+                }
+            }
             let last = rt
                 .elements()
                 .into_iter()
@@ -485,83 +728,6 @@ mod tests {
         for i in 0..5 {
             assert_eq!(table::measure(i, run.k, &[]), None);
         }
-    }
-
-    #[test]
-    fn ten_attempts_scroll_instead_of_crushing_the_columns() {
-        let mut s = App::demo();
-        let run = &mut s.data.runs[0];
-        run.k = 10;
-        let first = run.trials[0].clone();
-        run.trials = (1..=10)
-            .map(|i| {
-                let mut t = first.clone();
-                t.rec.attempt = i;
-                t
-            })
-            .collect();
-        let mut rt =
-            rune::Runtime::new(s, crate::app::view, (960., 640.), rune::Env::new(true, 2.));
-        rt.frame(0.);
-        let elements = rt.elements();
-        let width = |key: &str| {
-            elements
-                .iter()
-                .find(|e| e.key.as_deref() == Some(key))
-                .unwrap()
-                .rect[2]
-        };
-        assert!(width("matrix-head") > width("matrix-horizontal"));
-        assert!(width("attempt-0-9") >= 38.);
-    }
-
-    #[test]
-    fn toolbar_changes_the_matrix_through_real_clicks() {
-        use crate::app::{WINDOW, view};
-        let mut rt = rune::Runtime::new(App::demo(), view, WINDOW, rune::Env::new(true, 2.0));
-        rt.frame(0.0);
-        let mut click = |key: &str| {
-            rt.click(key);
-            rt.frame(0.1);
-            rt.frame(0.3);
-        };
-        click("matrix-compare");
-        click("matrix-metric-4");
-        click("matrix-sort-trigger");
-        click("matrix-sort-option-2");
-        click("matrix-filters");
-        click("include-Oracle");
-        click("matrix-Status-trigger");
-        click("matrix-Status-option-1");
-        assert_eq!(rt.state.runs.metric, 4);
-        assert_eq!(rt.state.runs.sort, 2);
-        let grid = Projection::new(&rt.state);
-        assert!(!grid.columns.is_empty());
-        assert!(grid.columns.iter().all(|&i| {
-            let r = &rt.state.data.runs[i];
-            r.status == RunStatus::Completed && r.harness != "oracle"
-        }));
-    }
-
-    #[test]
-    fn sorting_and_filtering_keep_the_original_cell_address() {
-        let mut s = App::demo();
-        let mut tx = Tx::default();
-        s.runs.pane = Pane::Matrix;
-        s.runs.sort = 3;
-        let grid = Projection::new(&s);
-        assert!(grid.rows.windows(2).all(|w| w[0].1 <= w[1].1));
-        assert!(on_key(&mut s, Press::Home, &mut tx));
-        assert_eq!(s.runs.task, grid.rows[0].0);
-        let id = s.data.runs.last().unwrap().id.clone();
-        s.runs.filters.search.edit = rune::TextEdit::new(&id);
-        controls::reselect(&mut s);
-        assert_eq!(s.data.runs[s.runs.run].id, id);
-        assert!(on_key(&mut s, Press::Left, &mut tx));
-        assert_eq!(s.data.runs[s.runs.run].id, id);
-        s.runs.filters.search.edit = rune::TextEdit::new("missing-run");
-        assert!(Projection::new(&s).columns.is_empty());
-        assert!(!on_key(&mut s, Press::Enter, &mut tx));
     }
 
     #[test]

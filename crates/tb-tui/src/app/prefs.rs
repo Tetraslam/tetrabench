@@ -464,7 +464,7 @@ impl Settings {
             lines.push(vec![]);
         }
         let (note, color) = if let Some(error) = &self.error {
-            (error.as_str(), colors.warn)
+            (error.as_str(), colors.muted)
         } else {
             let note = match FIELDS[self.row].0 {
                 Theme => "Theme changes take effect when you save.",
@@ -476,7 +476,7 @@ impl Settings {
                 Harness | Engine => "Applies to new runs only.",
                 Metric => "Starting metric for the run matrix.",
                 Scale => "Starting axis scale for the Pareto chart.",
-                Preview => "Number of lines shown in each trace preview.",
+                Preview => "Preview lines for manually folded steps.",
             };
             (note, colors.muted)
         };

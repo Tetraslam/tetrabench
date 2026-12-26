@@ -13,7 +13,7 @@ use super::{Tab, current, narrow, open_attempt, select, status_word};
 use crate::app::{App, Conn, GHOST_DELAY, Press, View};
 use crate::client::{Req, SEARCH_LIMIT, locate_any};
 use crate::data::{self, Trial};
-use crate::theme::verdict;
+
 use crate::ui;
 
 const LIST: &str = "find-list";
@@ -615,8 +615,8 @@ pub fn strip(s: &App, p: Paint) -> Option<El> {
             .child(ui::live_dot(p.faint(), 6.0))
             .child(ui::word(p, "searching", p.muted()));
     } else {
-        let (copy, warn) = status(s);
-        let ink = if warn { verdict(p).warn } else { p.muted() };
+        let (copy, _) = status(s);
+        let ink = p.muted();
         head = head.child(ui::word(p, &copy, ink).truncate().shrink().min_w(0.0));
     }
     head = head.child(row().grow(1.0).min_w(12.0).child(ui::hrule(p)));
@@ -685,23 +685,14 @@ fn scope(s: &App, p: Paint) -> El {
     for (all, copy) in [(false, "this run"), (true, "all runs")] {
         let on = s.traj.find.everywhere == all;
         let tab = p.corner(row().key(format!("scope-{all}")), p.m.radii.sm);
-        let mut cell = ui::tactile(tab, p)
+        let cell = ui::tactile(tab, p)
             .role("button")
             .label(format!("Search {copy}"))
             .h(24.0)
             .px(7.0)
             .center_y()
             .on_press(move |s: &mut App| set_scope(s, all))
-            .child(ui::word(p, copy, if on { p.text() } else { p.muted() }));
-        if on {
-            cell = cell.child(
-                el().pin(Some(7.0), None, Some(7.0), Some(0.0))
-                    .h(1.5)
-                    .fill(p.accent())
-                    .inert()
-                    .a11y_hidden(),
-            );
-        }
+            .child(ui::word(p, copy, if on { p.accent() } else { p.muted() }));
         pair = pair.child(cell);
     }
     pair
@@ -754,7 +745,7 @@ fn found(s: &App, p: Paint, i: usize, cols: Cols) -> El {
         .gap(12.0)
         .center_y();
     let line = if on {
-        ornament::selected(base, p, 0.0)
+        base.fill(p.k.c.hover)
     } else {
         interact::hover_row(base, p, 0.0)
     };
@@ -803,7 +794,7 @@ fn found(s: &App, p: Paint, i: usize, cols: Cols) -> El {
 
     let snippet = &r.hit.snippet;
     let spans = (Terms::parse(s.traj.query()).ranges(snippet).into_iter())
-        .map(|m| Span::new(m.start, m.end).color(p.accent()))
+        .map(|m| Span::new(m.start, m.end).color(p.text()))
         .collect();
     line = line.child(
         rich(snippet.clone(), spans)

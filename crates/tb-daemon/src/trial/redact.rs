@@ -13,9 +13,28 @@ const MIN_VALUE: usize = 6;
 const MIN_PART: usize = 16;
 
 #[derive(Clone, Default)]
-pub(super) struct Redactor(Arc<[String]>);
+pub(crate) struct Redactor(Arc<[String]>);
 
 impl Redactor {
+    /// A prompt or custom command can mention a provider key even when this
+    /// particular trial uses a different provider. Never resolve a login for a read.
+    pub fn with_providers<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
+        use tb_harnesses::Provider;
+        let keys = [
+            Provider::OpenRouter,
+            Provider::Anthropic,
+            Provider::OpenAi,
+            Provider::LiteLlm,
+        ]
+        .into_iter()
+        .filter_map(Provider::key_env)
+        .filter_map(|key| std::env::var(key).ok())
+        .collect::<Vec<_>>();
+        let mut all = values.into_iter().collect::<Vec<_>>();
+        all.extend(keys.iter().map(String::as_str));
+        Self::new(all)
+    }
+
     pub fn new<'a>(values: impl IntoIterator<Item = &'a str>) -> Self {
         let mut patterns = Vec::new();
         for value in values {

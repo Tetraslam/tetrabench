@@ -357,6 +357,20 @@ impl Trial {
         .await
     }
 
+    pub(super) async fn preamble(&self, ctx: &crate::Context) -> Result<Vec<AtifStep>> {
+        let page = self
+            .load(ctx, &self.path("/trajectory?offset=0&limit=2"), |layout| {
+                let mut steps = read_steps(layout)?;
+                steps.truncate(2);
+                Ok(TrajectoryResponse {
+                    steps,
+                    next_offset: None,
+                })
+            })
+            .await?;
+        Ok(page.steps)
+    }
+
     pub(super) async fn steps(&self, ctx: &crate::Context) -> Result<Vec<AtifStep>> {
         let mut steps = vec![];
         let mut offset = 0;

@@ -20,7 +20,6 @@ pub fn step(ws: &mut WorkspaceState, by: isize) {
 
 #[derive(Clone, Copy, Debug)]
 pub struct Verdict {
-    pub pass: Color,
     pub fail: Color,
     pub warn: Color,
     pub live: Color,
@@ -43,18 +42,10 @@ pub fn verdict(p: Paint) -> Verdict {
             rune_ui::color::mix_srgb(color, p.text(), 0.2)
         }
     };
-    let live = p.data_ramp()[0];
-    // An accent close to the failure ink cannot also communicate live status.
-    let live = if rune_ui::color::delta_e(live, p.danger()) < 0.16 {
-        p.spec.status.info.ink
-    } else {
-        live
-    };
     Verdict {
-        pass: ink(p.success()),
         fail: ink(p.danger()),
-        warn: ink(p.warning()),
-        live: ink(live),
+        warn: p.faint(),
+        live: ink(p.accent()),
     }
 }
 
@@ -84,7 +75,6 @@ mod tests {
                     ("text", p.text()),
                     ("muted", p.muted()),
                     ("faint", p.faint()),
-                    ("pass", v.pass),
                     ("fail", v.fail),
                     ("warn", v.warn),
                     ("live", v.live),

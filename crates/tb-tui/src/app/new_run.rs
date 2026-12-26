@@ -555,23 +555,23 @@ impl NewRun {
         }
         match (self.field(), self.preview_only) {
             (K | Concurrency | Timeout, true) => {
-                "↑↓ field   ←→ ±1   H/L ±5   Enter edit   Tab options   y copy   Esc cancel"
+                "↑↓ field   ←→ ±1   H/L ±5   Enter edit   a options   y copy   Esc cancel"
             }
             (K | Concurrency | Timeout, false) => {
-                "↑↓ field   ←→ ±1   H/L ±5   Enter edit   Tab options   Ctrl+Enter launch"
+                "↑↓ field   ←→ ±1   H/L ±5   Enter edit   a options   Ctrl+Enter launch"
             }
             (Name | Tags | Profile | Notify, true) => {
-                "↑↓ field   Enter edit   Tab simple   y copy   Esc cancel"
+                "↑↓ field   Enter edit   a simple   y copy   Esc cancel"
             }
             (Name | Tags | Profile | Notify, false) => {
-                "↑↓ field   Enter edit   Tab simple   Ctrl+Enter launch   Esc cancel"
+                "↑↓ field   Enter edit   a simple   Ctrl+Enter launch   Esc cancel"
             }
             (row, _) if self.disabled(row) => {
                 "↑↓ field   Change Harness to enable this field   Esc cancel"
             }
-            (_, true) => "↑↓ field   ←→ cycle   Space pick   Tab options   y copy   Esc cancel",
+            (_, true) => "↑↓ field   ←→ cycle   Space pick   a options   y copy   Esc cancel",
             (_, false) => {
-                "↑↓ field   ←→ cycle   Space pick   Tab options   y copy   Enter launch   Esc cancel"
+                "↑↓ field   ←→ cycle   Space pick   a options   y copy   Enter launch   Esc cancel"
             }
         }
     }
@@ -582,15 +582,15 @@ impl NewRun {
         let notice = if self.sending {
             Some(("Submitting…", p.accent))
         } else if let Some(msg) = self.message.as_deref() {
-            Some((msg, p.warn))
+            Some((msg, p.muted))
         } else if s.demo {
             Some(("Demo mode · launch disabled", p.muted))
         } else if s.offline {
-            Some(("Offline · connect to tbd to launch runs", p.warn))
+            Some(("Offline · connect to tbd to launch runs", p.muted))
         } else if s.data.tasks.is_empty() && spec.tasks == ["@all"] {
             Some((
                 "No tasks discovered · select Tasks and press i to add a path",
-                p.warn,
+                p.muted,
             ))
         } else {
             None

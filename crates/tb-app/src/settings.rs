@@ -38,7 +38,7 @@ impl Default for Defaults {
             timeout: None,
             notify: false,
             poll_secs: 10,
-            preview_lines: 6,
+            preview_lines: 40,
             follow: true,
             x_axis: 0,
             log: true,
@@ -87,7 +87,7 @@ impl State {
             concurrency: number(defaults.concurrency.unwrap_or_default().into(), 0., 256.),
             timeout: number(defaults.timeout.unwrap_or(600) as f64, 10., 14400.).unit(" s"),
             poll: number(defaults.poll_secs.into(), 1., 3600.).unit(" s"),
-            lines: number(defaults.preview_lines as f64, 1., 16.),
+            lines: number(defaults.preview_lines as f64, 40., 200.).unit(" lines"),
             defaults,
         }
     }
@@ -131,14 +131,20 @@ fn appearance(s: &App, p: Paint) -> El {
     let experimental = s.settings.experimental || DirectionTheme::EXPERIMENTAL.contains(&theme);
     let mut section = SettingsSection::new("settings-appearance", "Appearance").row(
         SettingsRow::new("settings-direction-row", "Theme")
-            .description("[ ] switch themes outside Trajectory")
+            .description("[ ] switch themes outside Trajectory and Diff")
             .control(
                 Button::new(theme.label())
                     .key("settings-direction")
                     .size(ButtonSize::Small)
                     .active(s.settings.directions_open)
-                    .on_press(|s: &mut App| {
-                        s.settings.directions_open = !s.settings.directions_open
+                    .on_press_tx(|s: &mut App, tx| {
+                        s.settings.directions_open = !s.settings.directions_open;
+                        if s.settings.directions_open {
+                            tx.focus_when_shown(
+                                format!("settings-direction-{}", s.ws.theme.index()),
+                                true,
+                            );
+                        }
                     })
                     .build(p),
             )
@@ -153,6 +159,7 @@ fn appearance(s: &App, p: Paint) -> El {
         section = section.row(
             row()
                 .key("settings-directions")
+                .focus_group()
                 .w_full()
                 .flex_wrap()
                 .gap(6.)
@@ -363,14 +370,14 @@ fn connection(s: &App, p: Paint) -> El {
 pub fn panel(s: &App, p: Paint) -> El {
     let trajectory = SettingsSection::new("settings-trajectory", "Trajectory")
         .row(
-            SettingsRow::new("settings-lines-row", "Preview lines")
+            SettingsRow::new("settings-lines-row", "Tool output fold threshold")
                 .control(
                     s.settings
                         .lines
                         .on_change(
                             p,
                             "settings-lines",
-                            "Preview lines",
+                            "Tool output fold threshold, 40 to 200 lines",
                             |s: &mut App| &mut s.settings.lines,
                             |s, n| {
                                 s.traj.preview_lines = n.round() as usize;

@@ -874,7 +874,7 @@ impl AgentRun<'_> {
             .copy_out(&workdir, &self.scratch.join("before"))
             .await
             .context("cannot snapshot the initial workspace")?;
-        let mut command = self.invoke(record, &root, &workdir).await?;
+        let (mut command, preamble) = self.invoke(record, &root, &workdir).await?;
         record.setup_ms = self.begun.elapsed().as_millis() as u64;
         record.status = TrialStatus::RunningAgent;
         self.layout.write_record(record)?;
@@ -893,7 +893,7 @@ impl AgentRun<'_> {
         let output = output.context("cannot run the agent")?;
         record.agent_ms = output.duration_ms;
         record.exit_code = Some(output.exit_code);
-        self.trajectory(record, log?).await?;
+        self.trajectory(record, log?, preamble).await?;
 
         let collected = self.collect(&workdir).await;
         if output.timed_out {
@@ -945,7 +945,12 @@ impl AgentRun<'_> {
     }
 
     /// Copies the harness's files in and returns the command that starts it.
-    async fn invoke(&self, record: &TrialRecord, root: &str, workdir: &str) -> Result<ExecRequest> {
+    async fn invoke(
+        &self,
+        record: &TrialRecord,
+        root: &str,
+        workdir: &str,
+    ) -> Result<(ExecRequest, Vec<AtifStep>)> {
         let plan = &self.job.plan;
         let harness = &plan.harnesses[&record.harness];
         let oracle = harness.adapter.name() == "oracle";
@@ -1063,10 +1068,32 @@ impl AgentRun<'_> {
         for (key, secret) in secrets {
             command.env.insert(key, secret.expose().into());
         }
-        Ok(command)
+        let before = self.scratch.join("before");
+        let workspace = blocking(move || crate::preamble::Workspace::scan(&before)).await?;
+        let overlay =
+            crate::preamble::overlay(&invocation.files, Path::new(CONFIG_ROOT), &record.harness)
+                .map(|bytes| relocate.text(&String::from_utf8_lossy(bytes)));
+        let preamble = crate::preamble::Capture {
+            trial: record,
+            task: self.task,
+            model: &ctx.model,
+            workdir,
+            argv: &command.argv,
+            timeout_secs: command.timeout_secs,
+            bundle: bundle.as_deref(),
+            overlay: overlay.as_deref(),
+            workspace,
+        }
+        .steps(|s| crate::credentials().text(&plan.redact.text(s)))?;
+        Ok((command, preamble))
     }
 
-    async fn trajectory(&self, record: &mut TrialRecord, log: String) -> Result<()> {
+    async fn trajectory(
+        &self,
+        record: &mut TrialRecord,
+        log: String,
+        preamble: Vec<AtifStep>,
+    ) -> Result<()> {
         let harness = &self.job.plan.harnesses[&record.harness];
         let extra = self.scratch.join("extra");
         fs::create_dir(&extra)?;
@@ -1108,6 +1135,8 @@ impl AgentRun<'_> {
             if trajectory.agent.model_name.is_none() && !model.is_empty() {
                 trajectory.agent.model_name = Some(model);
             }
+            trajectory.prepend_steps(preamble);
+            trajectory.validate()?;
             let mut value = serde_json::to_value(&trajectory)?;
             job.plan.redact.json(&mut value);
             layout.write_trajectory(&value)?;

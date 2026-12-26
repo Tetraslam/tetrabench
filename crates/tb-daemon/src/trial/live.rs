@@ -21,6 +21,7 @@ pub(super) struct Live {
     trial_id: String,
     log: File,
     parser: Box<dyn StreamParser + Send>,
+    preamble: Vec<AtifStep>,
     redactor: Redactor,
     /// Unfinished line and bytes seen so far, for stdout and stderr.
     streams: [(Vec<u8>, usize); 2],
@@ -55,6 +56,7 @@ impl Live {
                 .await
                 .context("create agent.log")?,
             parser,
+            preamble: vec![],
             redactor,
             streams: Default::default(),
             started: None,
@@ -64,6 +66,26 @@ impl Live {
 
     pub fn redactor(&self) -> &Redactor {
         &self.redactor
+    }
+
+    pub fn start(&mut self, preamble: Vec<AtifStep>) {
+        self.state
+            .live_steps
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(self.trial_id.clone(), preamble.clone());
+        for step in &preamble {
+            self.emit_step(Box::new(step.clone()));
+        }
+        self.preamble = preamble;
+    }
+
+    fn emit_step(&self, step: Box<AtifStep>) {
+        self.state.emit(DaemonEvent::TrialStep {
+            run_id: self.run_id.clone(),
+            trial_id: self.trial_id.clone(),
+            step,
+        });
     }
 
     pub async fn run(
@@ -163,7 +185,8 @@ impl Live {
     async fn publish(&mut self, trial: &mut TrialRecord, events: Vec<ParserEvent>) {
         for event in events {
             match event {
-                ParserEvent::Step(step) => {
+                ParserEvent::Step(mut step) => {
+                    step.step_id += self.preamble.len() as u64;
                     {
                         let mut registry = self
                             .state
@@ -176,11 +199,7 @@ impl Live {
                             Err(i) => steps.insert(i, (*step).clone()),
                         }
                     }
-                    self.state.emit(DaemonEvent::TrialStep {
-                        run_id: self.run_id.clone(),
-                        trial_id: self.trial_id.clone(),
-                        step,
-                    });
+                    self.emit_step(step);
                 }
                 ParserEvent::Usage(usage) => {
                     apply(trial, usage);
@@ -216,6 +235,7 @@ impl Live {
         let extra = scratch.join("extra");
         let (record, layout) = (trial.clone(), layout.clone());
         let state = self.state.clone();
+        let preamble = std::mem::take(&mut self.preamble);
         let (steps, usage) = blocking(move || {
             let log = std::fs::read_to_string(layout.agent_log())?;
             std::fs::create_dir_all(&extra)?;
@@ -224,9 +244,11 @@ impl Live {
                 extra.join("trial.json"),
                 json!({"model": record.model}).to_string(),
             )?;
-            let (trajectory, usage) = lookup(&record.harness)?
+            let (mut trajectory, usage) = lookup(&record.harness)?
                 .finalize_trajectory(&log, &extra)
                 .context("cannot build the trajectory")?;
+            trajectory.prepend_steps(preamble);
+            trajectory.validate()?;
             layout.write_trajectory(&trajectory)?;
             let indexed = state
                 .db

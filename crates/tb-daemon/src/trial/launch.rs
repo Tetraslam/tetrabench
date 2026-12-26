@@ -57,6 +57,8 @@ struct Login {
 pub(super) struct AgentCommand {
     pub copies: Vec<(PathBuf, String)>,
     pub exec: ExecRequest,
+    pub model: String,
+    pub overlay: Option<String>,
 }
 
 pub(super) async fn prepare(
@@ -235,7 +237,7 @@ impl Launch {
             .values()
             .chain(self.login.as_ref().map(|login| &login.value))
             .chain(files.into_iter().flatten());
-        Redactor::new(values.map(SecretString::expose))
+        Redactor::with_providers(values.map(SecretString::expose))
     }
 
     /// Only `local-ns` shares the host's loopback.
@@ -356,7 +358,15 @@ impl Launch {
                 .iter()
                 .map(|(name, value)| (name.clone(), value.expose().to_owned())),
         );
-        Ok(AgentCommand { copies, exec })
+        let overlay =
+            crate::preamble::overlay(&invocation.files, &config_root, self.harness.name())
+                .map(|bytes| String::from_utf8_lossy(bytes).into_owned());
+        Ok(AgentCommand {
+            copies,
+            exec,
+            model: ctx.model,
+            overlay,
+        })
     }
 }
 

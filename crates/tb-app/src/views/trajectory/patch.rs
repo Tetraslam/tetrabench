@@ -59,7 +59,6 @@ pub(super) fn view(p: Paint, trial: &Trial, expanded: bool) -> El {
     if trial.diff.trim().is_empty() {
         return quiet_line(p, "no workspace diff recorded", false);
     }
-    let v = verdict(p);
     let (binaries, files): (Vec<_>, Vec<_>) = files(&trial.diff)
         .into_iter()
         .partition(|(name, src)| generated(name, src));
@@ -98,14 +97,14 @@ pub(super) fn view(p: Paint, trial: &Trial, expanded: bool) -> El {
             .child(
                 text(name.to_owned())
                     .font(ui::fig(p, 12.5))
-                    .color(p.accent())
+                    .color(p.text())
                     .wrap()
                     .grow(1.0)
                     .shrink()
                     .min_w(0.0),
             )
-            .child(ui::word(p, &format!("+{added}"), v.pass))
-            .child(ui::word(p, &format!("−{removed}"), v.fail)),
+            .child(ui::word(p, &format!("+{added}"), p.text()))
+            .child(ui::word(p, &format!("−{removed}"), p.muted())),
         );
         body = body
             .child(
@@ -153,11 +152,8 @@ pub(super) fn view(p: Paint, trial: &Trial, expanded: bool) -> El {
                     .center_y(),
                 p,
             )
-            .child(ui::word(p, &title, p.accent()))
-            .on_press(|s: &mut App, tx: &mut Tx| {
-                s.traj.show_generated = !s.traj.show_generated;
-                tx.instant();
-            }),
+            .child(ui::word(p, &title, p.text()))
+            .on_press(toggle),
         );
         if expanded {
             for (name, src) in binaries {
@@ -200,7 +196,6 @@ pub(super) fn view(p: Paint, trial: &Trial, expanded: bool) -> El {
 }
 
 pub(super) fn block(p: Paint, key: &str, patch: &str, limit: usize) -> El {
-    let v = verdict(p);
     let mut content = col().key(key.to_owned()).w_full().py(6.0);
     let mut lines = patch.lines();
     for line in lines.by_ref().take(limit) {
@@ -212,9 +207,9 @@ pub(super) fn block(p: Paint, key: &str, patch: &str, limit: usize) -> El {
             break;
         }
         let (ink, change) = match line.as_bytes().first() {
-            Some(b'+') if !line.starts_with("+++ ") => (v.pass, true),
-            Some(b'-') if !line.starts_with("--- ") => (v.fail, true),
-            Some(b'@') => (p.accent(), false),
+            Some(b'+') if !line.starts_with("+++ ") => (p.text(), true),
+            Some(b'-') if !line.starts_with("--- ") => (p.muted(), true),
+            Some(b'@') => (p.text(), false),
             Some(b' ') => (p.text(), false),
             _ => (p.muted(), false),
         };
@@ -240,6 +235,34 @@ pub(super) fn block(p: Paint, key: &str, patch: &str, limit: usize) -> El {
     ui::well(p, content)
 }
 
+pub(super) fn toggle(s: &mut App, tx: &mut Tx) {
+    s.traj.show_generated = !s.traj.show_generated;
+    tx.instant();
+}
+pub(super) fn jump(s: &mut App, forward: bool, tx: &mut Tx) {
+    let Some((_, t)) = current(s) else { return };
+    let parts = files(&t.diff);
+    let count = parts
+        .iter()
+        .filter(|(name, src)| !generated(name, src))
+        .count();
+    let last = count.saturating_sub(usize::from(count == parts.len()));
+    let i = match (s.traj.diff_file, forward) {
+        (None, true) => 0,
+        (None, false) => last,
+        (Some(i), true) => (i + 1).min(last),
+        (Some(i), false) => i.saturating_sub(1),
+    };
+    tx.scroll_into_view_in(
+        scroll_key(t, Tab::Diff),
+        if i == count {
+            "binary-files".into()
+        } else {
+            format!("file-{i}")
+        },
+    );
+    s.traj.diff_file = Some(i);
+}
 #[cfg(test)]
 mod tests {
     use super::*;

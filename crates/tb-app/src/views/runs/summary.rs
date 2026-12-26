@@ -1,49 +1,212 @@
-//! The run list and the selected run's scoreboard. Both bars count attempts, not tasks.
-
-use rune::{Color, El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
-use rune_ui::{Button, ButtonSize, ButtonTone, Paint, Segmented, interact, ornament};
+//! Run selection, headline and the optional detail sheet.
+use super::{Pane, Projection, controls, run_help, suffix};
+use crate::app::App;
+use crate::data::{Run, RunStats};
+use crate::ui;
+use rune::{El, GrowthSpec, ScrollSpec, Tx, col, el, row, text};
+use rune_ui::{Button, ButtonSize, ButtonTone, Paint, SearchBar, interact, ornament};
 use tb_core::{RunStatus, TrialStatus};
 
-use super::{Pane, Projection, RAIL_W, controls, run_help, suffix};
-use crate::app::App;
-use crate::data::{Run, RunStats, Trial};
-use crate::theme::verdict;
-use crate::ui;
+const RAIL_ROW: f32 = 60.;
 
-const RAIL_ROW: f32 = 56.0;
-
-#[derive(Default)]
-pub(super) struct RailState {
-    filter: usize,
-    hide_zero: bool,
+pub(super) fn rail(s: &App, p: Paint, grid: &Projection) -> El {
+    let w = super::rail_w(s);
+    let mut head = row()
+        .key("rail-title")
+        .h(54.)
+        .w_full()
+        .px(ui::PAD)
+        .center_y();
+    if s.runs.search.is_active() {
+        head = head.child(
+            SearchBar::new("run-search", &s.runs.search, |s: &mut App| {
+                &mut s.runs.search
+            })
+            .placeholder("Find runs")
+            .always_open(true)
+            .width(w - 2. * ui::PAD)
+            .on_change(|s, _| super::reconcile(s))
+            .build(p),
+        );
+    } else {
+        head = head
+            .child(text("Runs").font(ui::title(p, 16.)).color(p.text()))
+            .child(el().grow(1.))
+            .child(
+                Button::new("/")
+                    .key("run-search")
+                    .size(ButtonSize::Small)
+                    .tone(ButtonTone::GhostMuted)
+                    .help("Find runs (/)")
+                    .on_press_tx(super::search)
+                    .build(p),
+            );
+    }
+    let mut counts = std::collections::BTreeMap::new();
+    let rows: Vec<_> = grid
+        .columns
+        .iter()
+        .map(|&i| {
+            let name = title(&s.data.runs[i]);
+            *counts.entry(name.clone()).or_insert(0) += 1;
+            (i, name)
+        })
+        .collect();
+    let ids = grid.columns.clone();
+    let body = col()
+        .key("rail-scroll")
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .scroll(ScrollSpec::default())
+        .child(
+            col()
+                .key("rail-rows")
+                .w_full()
+                .instant_changes()
+                .growth(GrowthSpec::default())
+                .virtual_rows(
+                    ids.len(),
+                    RAIL_ROW,
+                    move |s: &App, i| format!("run-{}", s.data.runs[ids[i]].id).into(),
+                    move |s: &App, i| {
+                        let (index, name) = &rows[i];
+                        rail_row(s, p, *index, name, counts[name] > 1)
+                    },
+                ),
+        );
+    let count = s
+        .data
+        .runs
+        .iter()
+        .filter(|r| controls::incomplete(r))
+        .count();
+    let action = if s.runs.show_all { "Hide" } else { "Show" };
+    let footer = row()
+        .key("rail-zero")
+        .role("button")
+        .h(42.)
+        .w_full()
+        .px(ui::PAD)
+        .center_y()
+        .child(
+            text(if w < 240. {
+                format!("{count} incomplete")
+            } else {
+                format!("{action} {count} incomplete")
+            })
+            .font(ui::sans(p, 12., 450.))
+            .color(p.muted()),
+        )
+        .child(el().grow(1.))
+        .child(ui::word(p, "Shift+H", p.muted()));
+    col()
+        .key("rail")
+        .w(w)
+        .h_full()
+        .min_h(0.)
+        .child(head)
+        .child(ui::hrule(p))
+        .child(ui::scroller(p, body))
+        .children((count > 0).then(|| ui::hrule(p)))
+        .children((count > 0).then(|| ui::tactile(footer, p).on_press(super::toggle)))
 }
 
-impl RailState {
-    pub(super) fn accepts(&self, run: &Run) -> bool {
-        let matches = match self.filter {
-            1 => run.trials.iter().any(Trial::scored),
-            2 => run.live(),
-            _ => true,
-        };
-        matches && (!self.hide_zero || run.trials.iter().any(Trial::passed))
+fn rail_row(s: &App, p: Paint, i: usize, name: &str, collision: bool) -> El {
+    let run = &s.data.runs[i];
+    let id = run.id.clone();
+    let st = run.stats();
+    let selected = s.runs.run == i;
+    let focused = selected && s.runs.pane == Pane::Rail && !s.runs.info;
+    let score = match run.status {
+        RunStatus::Running => format!("{}/{}", st.scored, st.trials),
+        RunStatus::Completed if st.scored > 0 => ui::pct(st.pass_at_1),
+        RunStatus::Completed if run.archived_passes > 0 => {
+            format!("{} passed", run.archived_passes)
+        }
+        RunStatus::Queued => "queued".into(),
+        _ => "stopped".into(),
+    };
+    let mut detail = format!(
+        "{} · {} ago",
+        run.harness,
+        ui::age(s.data.now_unix, run.started_unix)
+    );
+    if collision {
+        detail.push_str(&format!(" · #{}", suffix(s, run)));
     }
+    let line = row()
+        .key(format!("run-{id}"))
+        .w_full()
+        .h(RAIL_ROW)
+        .px(ui::PAD)
+        .center_y();
+    let line = if focused {
+        ornament::selected(line, p, 0.)
+    } else {
+        interact::hover_row(line, p, 0.)
+    };
+    let ink = if selected && !focused {
+        p.accent()
+    } else {
+        p.text()
+    };
+    line.role("row")
+        .label(format!("{name} {score} {detail}"))
+        .help(run_help(s, run))
+        .press(p.k.c.pressed)
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            if let Some(i) = s.data.run_index(&id) {
+                super::select(s, i, tx);
+            }
+        })
+        .child(
+            col()
+                .w_full()
+                .gap(3.)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(5.)
+                        .child(
+                            text(name.to_owned())
+                                .font(ui::sans(p, 13., if selected { 600. } else { 500. }))
+                                .color(ink)
+                                .grow(1.)
+                                .shrink()
+                                .min_w(0.)
+                                .truncate(),
+                        )
+                        .children(run.live().then(|| ui::run_dot(p, s.offline(), 6.)))
+                        .child(
+                            text(score)
+                                .font(ui::fig(p, 12.))
+                                .color(if run.live() && !s.offline() {
+                                    p.accent()
+                                } else {
+                                    ink
+                                })
+                                .nowrap(),
+                        ),
+                )
+                .child(
+                    text(detail)
+                        .font(ui::sans(p, 12., 450.))
+                        .color(p.muted())
+                        .truncate()
+                        .max_w_full(),
+                ),
+        )
 }
 
 pub(crate) fn title(run: &Run) -> String {
-    run_title(run, false)
-}
-
-fn run_title(run: &Run, compact: bool) -> String {
     let name = run.name.trim();
     let dated = name.strip_prefix("run-").is_some_and(|date| {
         date.starts_with(|c: char| c.is_ascii_digit())
             && date.chars().all(|c| c.is_ascii_digit() || c == '-')
     });
     if !name.is_empty() && !name.eq_ignore_ascii_case("all") && !dated {
-        if compact && name.len() > 29 && !run.engine.is_empty() {
-            // The second line already identifies the engine.
-            return name.replacen(&format!("-{}-", run.engine), "-", 1);
-        }
         return name.to_owned();
     }
     let model = ui::short_model(&run.model);
@@ -55,41 +218,10 @@ fn run_title(run: &Run, compact: bool) -> String {
     if model.is_empty() {
         return name.to_owned();
     }
-    if compact && run.status == RunStatus::Cancelled && run.trials.iter().any(Trial::scored) {
-        return model.to_owned();
-    }
     match run.task_ids().as_slice() {
         [] => model.to_owned(),
-        [task] => {
-            let scope = if compact {
-                task.match_indices('-')
-                    .nth(1)
-                    .map_or(*task, |(i, _)| &task[..i])
-            } else {
-                task
-            };
-            format!("{model} · {scope}")
-        }
+        [task] => format!("{model} · {task}"),
         tasks => format!("{model} · {} tasks", tasks.len()),
-    }
-}
-
-fn status_ink(p: Paint, run: &Run) -> Color {
-    let v = verdict(p);
-    match run.status {
-        RunStatus::Running => v.live,
-        RunStatus::Queued => p.faint(),
-        RunStatus::Completed => p.muted(),
-        RunStatus::Failed => v.fail,
-        RunStatus::Cancelled => v.warn,
-    }
-}
-
-fn mark(s: &App, p: Paint, run: &Run) -> El {
-    match run.status {
-        RunStatus::Running => ui::run_dot(p, s.offline(), 7.0),
-        RunStatus::Queued => el().size(7.0, 7.0).radius(3.5).border(1.0, p.faint()),
-        _ => ui::dot(status_ink(p, run), 6.0),
     }
 }
 
@@ -113,205 +245,6 @@ impl Progress {
         }
         counts
     }
-
-    fn bar(&self, p: Paint, st: &RunStats, h: f32) -> El {
-        let v = verdict(p);
-        let mut bar = row().w_full().h(h).fill(p.spec.border).a11y_hidden();
-        for (count, color) in [
-            (st.passed, v.pass),
-            (st.scored - st.passed, v.fail),
-            (self.active as u64, v.live),
-            (self.cancelled as u64, p.faint()),
-            (self.queued as u64, p.spec.border_strong),
-        ] {
-            if count > 0 {
-                bar = bar.child(el().w(0.0).grow(count as f32).h(h).fill(color));
-            }
-        }
-        bar
-    }
-}
-
-pub(super) fn rail(s: &App, p: Paint, grid: &Projection) -> El {
-    let n = grid.columns.len();
-    let ids = grid.columns.clone();
-    let rows = ids.clone();
-    let state = &s.runs.rail;
-    let toggle = Button::new(if state.hide_zero {
-        "Show 0-pass"
-    } else {
-        "Hide 0-pass"
-    })
-    .key("rail-zero")
-    .size(ButtonSize::Small)
-    .tone(if state.hide_zero {
-        ButtonTone::Neutral
-    } else {
-        ButtonTone::GhostMuted
-    })
-    .on_press(|s: &mut App| {
-        s.runs.rail.hide_zero = !s.runs.rail.hide_zero;
-        controls::reselect(s);
-    })
-    .build(p);
-    col()
-        .key("rail")
-        .w(RAIL_W)
-        .h_full()
-        .min_h(0.0)
-        .child(ui::header(
-            p,
-            "rail-title",
-            "Runs",
-            &n.to_string(),
-            vec![toggle],
-        ))
-        .child(
-            row().px(14.0).h(36.0).child(
-                Segmented::new(
-                    "rail-filter",
-                    &["All", "Scored", "Running"],
-                    Some(state.filter),
-                )
-                .label("Filter runs")
-                .on_pick(|s: &mut App, i, _| {
-                    s.runs.rail.filter = i;
-                    controls::reselect(s);
-                })
-                .build(p),
-            ),
-        )
-        .child(controls::rail_search(s, p))
-        .child(ui::hrule(p))
-        .child(ui::scroller(
-            p,
-            col()
-                .key("rail-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .scroll(ScrollSpec::default())
-                .child(
-                    col()
-                        .key("rail-rows")
-                        .w_full()
-                        .instant_changes()
-                        .growth(GrowthSpec::default())
-                        .virtual_rows(
-                            n,
-                            RAIL_ROW,
-                            move |s: &App, i| format!("run-{}", s.data.runs[ids[i]].id).into(),
-                            move |s: &App, i| rail_row(s, p, rows[i]),
-                        ),
-                ),
-        ))
-}
-
-fn rail_row(s: &App, p: Paint, i: usize) -> El {
-    let run = &s.data.runs[i];
-    let on = s.runs.run == i;
-    let st = run.stats();
-    let progress = Progress::new(run);
-    let partial = run.status == RunStatus::Cancelled && st.scored > 0;
-    let (ink, muted) = if on {
-        ornament::selected_inks(p)
-    } else {
-        (p.text(), p.muted())
-    };
-    let (score, color) = match run.status {
-        RunStatus::Running => (
-            format!("{}/{} done", st.scored, st.trials),
-            status_ink(p, run),
-        ),
-        RunStatus::Cancelled if partial => (partial_score(&st, &progress), status_ink(p, run)),
-        RunStatus::Completed if st.scored > 0 => (
-            format!("{} {}/{}", ui::pct(st.pass_at_1), st.passed, st.scored),
-            ink,
-        ),
-        _ => (run.status.to_string(), status_ink(p, run)),
-    };
-    let detail = format!("{}/{}", run.harness, run.engine);
-    let facts = format!(
-        "{}  {} ago  #{}",
-        ui::usd(st.cost_usd),
-        ui::age(s.data.now_unix, run.started_unix),
-        suffix(s, run)
-    );
-    let id = run.id.clone();
-    let title = run_title(run, true);
-    let title_size = if partial { 11.5 } else { 12.5 };
-    let r = row()
-        .key(format!("run-{id}"))
-        .w_full()
-        .h(RAIL_ROW)
-        .px(12.0)
-        .gap(8.0)
-        .center_y();
-    let r = if on {
-        ornament::selected(r, p, 0.0)
-    } else {
-        interact::hover_row(r, p, 0.0)
-    };
-    r.press(p.k.c.pressed)
-        .role("row")
-        .label(format!("{id} {title} · {score} · {detail} · {facts}"))
-        .help(run_help(s, run))
-        .on_press(move |s: &mut App| {
-            if let Some(i) = s.data.run_index(&id) {
-                s.select_run(i);
-                s.runs.pane = Pane::Rail;
-            }
-        })
-        .child(row().w(8.0).center().child(mark(s, p, run)))
-        .child(
-            col()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .gap(3.0)
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .items_baseline()
-                        .child(
-                            text(title)
-                                .font(ui::sans(p, title_size, if on { 600.0 } else { 500.0 }))
-                                .color(ink)
-                                .truncate()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0),
-                        )
-                        .child(
-                            text(score)
-                                .font(if partial {
-                                    p.tabular(ui::sans(p, 11.0, 500.0))
-                                } else {
-                                    ui::fig_strong(p, 11.5)
-                                })
-                                .color(color)
-                                .nowrap(),
-                        ),
-                )
-                .child(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .items_baseline()
-                        .child(
-                            text(detail)
-                                .font(ui::fig(p, 10.5))
-                                .color(muted)
-                                .truncate()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0),
-                        )
-                        .child(text(facts).font(ui::fig(p, 10.5)).color(muted).nowrap()),
-                )
-                .child(progress.bar(p, &st, 2.0)),
-        )
 }
 
 fn partial_score(st: &RunStats, progress: &Progress) -> String {
@@ -410,21 +343,23 @@ fn context(run: &Run, st: &RunStats, progress: &Progress, now: i64) -> String {
     {
         return format!("First error: {error}");
     }
+    String::new()
+}
+
+fn statistics(st: &RunStats, k: u32) -> String {
     if st.scored == 0 {
-        return String::new();
+        return "No scored attempts".into();
     }
-    let k = run.k.max(1);
-    let reliability = match st.pass_pow_k {
-        Some(rate) => format!("pass^{k} {rate:.2} ({} eligible)", st.eligible_tasks),
-        None => format!("pass^{k} unavailable (0 eligible)"),
-    };
+    let rate = |v: Option<f64>| v.map_or("unavailable".into(), |v| format!("{v:.3}"));
     format!(
-        "{}/task · {} median · pass@1 {:.2} · {reliability} · Wilson 95% {:.2}–{:.2}",
-        ui::usd(st.cost_per_task),
-        ui::dur(st.median_wall_ms),
+        "pass@1 {:.3} · pass@{k} {} · pass^{k} {} ({} eligible) · Wilson 95% {:.3}–{:.3} · {} median",
         st.pass_at_1,
+        rate(st.pass_at_k),
+        rate(st.pass_pow_k),
+        st.eligible_tasks,
         st.wilson[0],
-        st.wilson[1]
+        st.wilson[1],
+        ui::dur(st.median_wall_ms)
     )
 }
 
@@ -468,7 +403,7 @@ fn confirmation(p: Paint, st: &RunStats, progress: &Progress, cancel: bool) -> E
         .child(
             text(impact(st, progress, cancel))
                 .font(ui::sans(p, 13.0, 550.0))
-                .color(verdict(p).warn)
+                .color(p.text())
                 .nowrap(),
         )
         .child(
@@ -485,199 +420,272 @@ fn confirmation(p: Paint, st: &RunStats, progress: &Progress, cancel: bool) -> E
 }
 
 pub(super) fn header(s: &App, p: Paint, width: f32) -> El {
-    let run = &s.data.runs[s.runs.run];
-    let st = run.stats();
-    let progress = Progress::new(run);
+    let r = &s.data.runs[s.runs.run];
+    let st = r.stats();
+    let compact = width < 660.;
+    let score = if r.live() {
+        format!("{}/{} done", st.scored, st.trials)
+    } else if st.scored > 0 {
+        format!("{}/{} · {}", st.passed, st.scored, ui::pct(st.pass_at_1))
+    } else {
+        r.status.to_string()
+    };
+    let failed = st.scored - st.passed;
+    let action = |key: &str, label: &str, shortcut: &str| {
+        let a = row()
+            .key(key.to_owned())
+            .role("button")
+            .label(label.to_owned())
+            .h(30.)
+            .px(5.)
+            .center_y()
+            .gap(5.)
+            .child(
+                text(label.to_owned())
+                    .font(ui::sans(p, 13., 500.))
+                    .color(p.text())
+                    .nowrap(),
+            )
+            .children((!compact).then(|| ui::word(p, shortcut, p.muted())));
+        ui::tactile(a, p).help(format!("{label} ({shortcut})"))
+    };
     let mut top = row()
         .key("run-head")
         .w_full()
-        .h(36.0)
+        .h(54.)
         .center_y()
-        .gap(9.0)
-        .child(mark(s, p, run))
+        .gap(if compact { 5. } else { 10. })
         .child(
-            text(if run.live() && s.offline() {
-                "was running".into()
-            } else {
-                run.status.to_string()
-            })
-            .color(status_ink(p, run))
-            .font(ui::sans(p, 13.0, 600.0))
-            .nowrap(),
-        )
-        .child(
-            text(title(run))
+            text(title(r))
                 .role("heading")
                 .level(1)
-                .font(ui::title(p, if width < 760.0 { 16.0 } else { 18.0 }))
+                .font(ui::title(p, if compact { 15. } else { 17. }))
                 .color(p.text())
-                .grow(1.0)
+                .grow(1.)
                 .shrink()
-                .min_w(0.0)
+                .min_w(0.)
                 .truncate()
-                .help(run_help(s, run)),
-        );
-    if run.live() {
-        top = top.child(
-            Button::new(if s.cancel.is_armed() {
-                "Confirm cancel"
-            } else {
-                "Cancel run"
-            })
-            .key("cancel-run")
-            .disabled(s.offline())
-            .on_press_tx(App::press_cancel)
-            .build(p),
-        );
-    } else if matches!(run.status, RunStatus::Failed | RunStatus::Cancelled) {
-        top = top.child(
-            Button::new(if s.resume.is_armed() {
-                "Confirm resume"
-            } else {
-                "Resume"
-            })
-            .key("resume-run")
-            .disabled(s.offline() || !s.can_resume())
-            .on_press_tx(App::resume_selected)
-            .build(p),
-        );
-    }
-    top = top.child(
-        Button::new("Diff Lab")
-            .key("compare")
-            .help("Compare against the run with the most shared scored tasks")
-            .on_press_tx(App::compare_previous)
-            .build(p),
-    );
-    let meta = format!(
-        "{} · {} · {} · k={} · {} ago · {} total · #{}",
-        run.model,
-        run.harness,
-        run.engine,
-        run.k.max(1),
-        ui::age(s.data.now_unix, run.started_unix),
-        ui::usd(st.cost_usd),
-        suffix(s, run)
-    );
-    let detail = if run.live() && s.offline() {
-        String::new()
-    } else {
-        context(run, &st, &progress, s.data.now_unix)
-    };
-    let line = |copy: String| {
-        text(copy.clone())
-            .font(ui::fig(p, 11.5))
-            .color(p.muted())
-            .w_full()
-            .truncate()
-            .help(copy)
-    };
-    let summary = results(run, &st, &progress);
-    let mut block = col()
-        .key("summary")
-        .w_full()
-        .px(ui::PAD)
-        .py(9.0)
-        .gap(4.0)
-        .child(top)
-        .children(
-            ((run.live() && s.cancel.is_armed()) || (s.can_resume() && s.resume.is_armed()))
-                .then(|| confirmation(p, &st, &progress, run.live())),
+                .help(run_help(s, r)),
         )
-        .child(line(meta))
-        .child(el().h(1.0))
-        .child(progress.bar(p, &st, 7.0))
         .child(
-            text(summary.clone())
-                .font(ui::sans(p, 14.0, 550.0))
-                .color(p.text())
-                .w_full()
-                .truncate()
-                .help(summary),
+            text(score)
+                .font(ui::fig_strong(p, 13.))
+                .color(if r.live() && !s.offline() {
+                    p.accent()
+                } else {
+                    p.text()
+                })
+                .nowrap(),
+        )
+        .children((failed > 0).then(|| ui::word(p, &format!("{failed} failed"), p.muted())))
+        .child(ui::word(p, &ui::usd(st.cost_usd), p.muted()))
+        .child(el().w(if compact { 2. } else { 10. }))
+        .child(action("run-info", "Info", "i").on_press(|s: &mut App| s.runs.info = !s.runs.info))
+        .child(action("compare", "Diff", "d").on_press(App::compare_previous));
+    if r.live() {
+        top = top.child(
+            action(
+                "cancel-run",
+                if s.cancel.is_armed() {
+                    "Confirm cancel"
+                } else {
+                    "Cancel"
+                },
+                "x",
+            )
+            .disabled(s.offline())
+            .on_press(App::press_cancel),
         );
-    if !detail.is_empty() {
-        block = block.child(line(detail));
+    } else if s.can_resume() {
+        top = top.child(
+            action(
+                "resume-run",
+                if s.resume.is_armed() {
+                    "Confirm resume"
+                } else {
+                    "Resume"
+                },
+                "R",
+            )
+            .disabled(s.offline())
+            .on_press(App::resume_selected),
+        );
     }
-    if run.live() && progress.active > 0 {
-        block = block.child(active_strip(s, p, run, progress.active));
+    let mut block = col().key("summary").w_full().px(ui::PAD).child(top);
+    if s.cancel.is_armed() || s.resume.is_armed() {
+        block = block.child(confirmation(p, &st, &Progress::new(r), s.cancel.is_armed()));
     }
     block
 }
 
-fn active_strip(s: &App, p: Paint, run: &Run, count: usize) -> El {
-    let heading = if s.offline() {
-        "Last active"
-    } else {
-        "Active now"
-    };
-    let mut list = col()
-        .key("active-list")
-        .w_full()
-        .h(24.0 * count.min(4) as f32)
-        .scroll(ScrollSpec::default());
-    for t in run.trials.iter().filter(|t| t.live()) {
-        let run_id = run.id.clone();
-        let trial_id = t.rec.trial_id.clone();
-        let signal = t.signal(s.data.now_unix);
-        let label = format!("{} · a{} · {signal}", t.rec.task_id, t.rec.attempt);
-        let item = row()
-            .key(format!("active-{trial_id}"))
-            .w_full()
-            .h(24.0)
-            .center_y()
-            .gap(10.0)
-            .pr(8.0)
-            .role("button")
-            .label(label.clone())
-            .help(label)
-            .child(ui::run_dot(p, s.offline(), 5.0))
-            .child(
-                text(format!("a{}", t.rec.attempt))
-                    .font(ui::fig(p, 12.0))
-                    .color(p.muted())
-                    .nowrap(),
-            )
-            .child(
-                text(t.rec.task_id.clone())
-                    .font(ui::fig(p, 12.0))
-                    .color(p.text())
-                    .grow(1.0)
-                    .shrink()
-                    .min_w(0.0)
-                    .truncate(),
-            )
-            .child(
-                text(signal)
-                    .font(ui::fig(p, 12.0))
-                    .color(verdict(p).live)
-                    .truncate()
-                    .shrink()
-                    .min_w(0.0),
-            );
-        list = list.child(
-            ui::tactile(item, p).on_press(move |s: &mut App, tx: &mut Tx| {
-                if let Some(ri) = s.data.run_index(&run_id)
-                    && let Some(ti) = s.data.runs[ri]
-                        .trials
-                        .iter()
-                        .position(|t| t.rec.trial_id == trial_id)
-                {
-                    s.open_trial(ri, ti, tx);
-                }
-            }),
-        );
+fn command(run: &Run) -> String {
+    use crate::picker::shell;
+    if let Some(cmd) = &run.command {
+        return cmd.clone();
     }
-    col()
-        .key("active")
+    let mut args = vec!["tb run".to_owned()];
+    args.extend(run.task_ids().into_iter().map(shell));
+    if run.harness == "oracle" {
+        args.push("--oracle".into());
+    } else {
+        args.push(format!("--harness {}", shell(&run.harness)));
+        if !run.model.is_empty() {
+            args.push(format!("--model {}", shell(&run.model)));
+        }
+    }
+    if !matches!(run.mod_name.as_str(), "" | "none") {
+        args.push(format!("--mod {}", shell(&run.mod_name)));
+    }
+    args.push(format!(
+        "--engine {} -k {}",
+        shell(&run.engine),
+        run.k.max(1)
+    ));
+    args.extend(run.tags.iter().map(|tag| format!("--tag {}", shell(tag))));
+    if !run.name.is_empty() {
+        args.push(format!("--name {}", shell(&run.name)));
+    }
+    args.join(" ")
+}
+
+pub(super) fn copy(s: &mut App, tx: &mut Tx, cli: bool) {
+    let run = &s.data.runs[s.runs.run];
+    tx.copy(if cli { command(run) } else { run.id.clone() });
+    s.toast(
+        rune_ui::Toast::new(if cli { "CLI copied" } else { "ID copied" }),
+        tx,
+    );
+}
+
+pub(super) fn toggle_matrix(s: &mut App) {
+    s.runs.compare = !s.runs.compare;
+    s.runs.info = false;
+    s.runs.pane = Pane::Rail;
+    super::reconcile(s);
+}
+
+pub(super) fn info(s: &App, p: Paint) -> El {
+    let r = &s.data.runs[s.runs.run];
+    let st = r.stats();
+    let progress = Progress::new(r);
+    let button = |key: &str, label: &str| {
+        Button::new(label.to_owned())
+            .key(key.to_owned())
+            .size(ButtonSize::Small)
+            .tone(ButtonTone::Ghost)
+    };
+    let mut body = col()
+        .key("run-info-sheet")
         .w_full()
-        .gap(3.0)
-        .child(ui::eyebrow(p, &format!("{heading} ({count})")))
-        .child(ui::scroller(p, list))
+        .grow(1.)
+        .min_h(0.)
+        .scroll(ScrollSpec::default())
+        .px(ui::PAD)
+        .gap(14.)
+        .py(14.)
+        .child(
+            row()
+                .w_full()
+                .center_y()
+                .child(text("Run info").font(ui::title(p, 16.)).color(p.text()))
+                .child(el().grow(1.))
+                .child(
+                    button(
+                        "matrix-compare",
+                        if s.runs.compare {
+                            "Single run  m"
+                        } else {
+                            "Matrix  m"
+                        },
+                    )
+                    .on_press(toggle_matrix)
+                    .build(p),
+                )
+                .child(
+                    button("run-info-close", "Close  Esc")
+                        .on_press(|s: &mut App| s.runs.info = false)
+                        .build(p),
+                ),
+        );
+    for (label, value) in [
+        ("ID", r.id.clone()),
+        ("CLI", command(r)),
+        ("Name", r.name.clone()),
+        ("Status", r.status.to_string()),
+        (
+            "Started",
+            format!(
+                "{} ago · {} Unix",
+                ui::age(s.data.now_unix, r.started_unix),
+                r.started_unix
+            ),
+        ),
+        ("Elapsed", r.duration_ms.map(ui::dur).unwrap_or_default()),
+        ("Model", r.model.clone()),
+        ("Harness", r.harness.clone()),
+        ("Engine", r.engine.clone()),
+        ("Mod", r.mod_name.clone()),
+        ("Git", r.git_sha.clone()),
+        ("Tags", r.tags.join(", ")),
+        ("Results", results(r, &st, &progress)),
+        (
+            "Tasks",
+            format!(
+                "{}/{} evaluated · {} passed · k={}",
+                st.tasks,
+                r.task_ids().len(),
+                st.tasks_passed,
+                r.k
+            ),
+        ),
+        (
+            "Cost",
+            format!(
+                "{} total · {}/task",
+                ui::usd(st.cost_usd),
+                ui::usd(st.cost_per_task)
+            ),
+        ),
+        ("Statistics", statistics(&st, r.k.max(1))),
+        ("Details", context(r, &st, &progress, s.data.now_unix)),
+    ] {
+        if value.is_empty() {
+            continue;
+        }
+        let mut field = row()
+            .w_full()
+            .gap(10.)
+            .child(row().w(90.).child(ui::eyebrow(p, label)))
+            .child(
+                text(value.clone())
+                    .font(ui::fig(p, 13.))
+                    .color(p.text())
+                    .wrap()
+                    .selectable(true)
+                    .flex_basis(0.)
+                    .grow(1.)
+                    .shrink()
+                    .min_w(0.),
+            );
+        if matches!(label, "ID" | "CLI") {
+            field = field.child(
+                button(
+                    &format!("run-copy-{}", label.to_lowercase()),
+                    if label == "ID" { "Copy  y" } else { "Copy  c" },
+                )
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| copy(s, tx, label == "CLI"))
+                .build(p),
+            );
+        }
+        body = body.child(field);
+    }
+    ui::scroller(p, body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::data::Trial;
 
     fn trial(task: &str, status: TrialStatus) -> Trial {
         let mut trial = Trial::default();
@@ -728,11 +736,11 @@ mod tests {
             trials: vec![trial("rebase", Passed), trial("lock", Cancelled)],
             ..Default::default()
         };
-        let detail = |r: &Run| context(r, &r.stats(), &Progress::new(r), 0);
+        let detail = |r: &Run| statistics(&r.stats(), r.k);
         assert!(detail(&run).contains("pass^2 unavailable (0 eligible)"));
         run.trials.push(trial("lock", Passed));
         run.trials.push(trial("rebase", Failed));
-        assert!(detail(&run).contains("pass^2 0.00 (1 eligible)"));
+        assert!(detail(&run).contains("pass^2 0.000 (1 eligible)"));
     }
 
     #[test]

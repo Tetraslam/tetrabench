@@ -200,19 +200,24 @@ fn messy_history_frames() {
             &app,
             State {
                 data: data(),
+                show_incomplete: true,
                 connected: true,
                 ..Default::default()
             },
         );
-        capture(&app, "cancelled", &["0/51 scored", "51 cancelled", "⊘"]);
+        capture(
+            &app,
+            "cancelled",
+            &["unscored", "╵╵╵", "Hide incomplete (8)"],
+        );
         app.press("]");
         capture(
             &app,
             "completed",
             &[
                 "deepseek-flash",
-                "47/51 passed",
-                "4 failed",
+                "47/51 (92%)",
+                "┃││",
                 "shelf_origin",
                 "events_per_sec",
             ],
@@ -226,24 +231,9 @@ fn messy_history_frames() {
         assert_eq!(selected_attempt(), 1);
         app.press("escape");
         app.press("]");
-        capture(
-            &app,
-            "partial",
-            &["21/51 scored", "20/21 passed", "30 cancelled"],
-        );
+        capture(&app, "partial", &["20/21 (95%)", "╵╵╵"]);
         app.press("]");
-        capture(
-            &app,
-            "running",
-            &[
-                "19/51 done",
-                "17 pass",
-                "2 fail",
-                "4 active",
-                "28 queued",
-                "ETA",
-            ],
-        );
+        capture(&app, "running", &["19/51", "awaiting telemetry", "╵╵╵"]);
         app.press("[");
         app.press("[");
         app.press("/");

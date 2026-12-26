@@ -30,9 +30,7 @@ pub(crate) struct Palette {
     pub ink: Color,
     pub muted: Color,
     pub accent: Color,
-    pub pass: Color,
     pub fail: Color,
-    pub warn: Color,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -64,7 +62,7 @@ pub(crate) struct State {
     pub trace: Trace,
     pub live_steps: HashMap<String, u64>,
     pub live_tools: HashMap<String, String>,
-    pub hide_unscored: bool,
+    pub show_incomplete: bool,
     pub last_step: Option<std::time::Instant>,
     pub detail_scroll: Cell<Option<usize>>,
     pub diff: RunDiff,
@@ -83,6 +81,7 @@ pub(crate) struct State {
     screen: Screen,
     task_row: usize,
     matrix_query: String,
+    catalog_query: String,
     trace_task: Option<String>,
     inspected: Option<String>,
     back: Option<(Screen, usize)>,
@@ -112,7 +111,7 @@ pub(crate) struct State {
 
 impl State {
     fn newest_scored(&self) -> Option<usize> {
-        (0..self.data.runs.len()).find(|&i| labels::scored(self, i) > 0)
+        (0..self.data.runs.len()).find(|&i| self.run_visible(i) && labels::scored(self, i) > 0)
     }
     fn initial_run(&self) -> usize {
         (0..self.data.runs.len())
@@ -122,10 +121,21 @@ impl State {
             .unwrap_or_default()
     }
     pub fn run_visible(&self, i: usize) -> bool {
+        self.data
+            .runs
+            .get(i)
+            .is_some_and(|_| self.show_incomplete || !self.incomplete(i))
+    }
+    pub fn incomplete(&self, i: usize) -> bool {
         self.data.runs.get(i).is_some_and(|r| {
-            !self.hide_unscored
-                || (!r.status.is_terminal() && !self.offline && !self.data.from_disk)
-                || labels::scored(self, i) > 0
+            if !r.status.is_terminal() && !self.offline && !self.data.from_disk {
+                return false;
+            }
+            // A one-off launch that never produced a grade is an empty smoke
+            // test. Keep genuine zero-percent grades and failed sweeps visible.
+            labels::scored(self, i) == 0
+                || matches!(self.records(i), [t] if r.total <= 1 && t.reward.is_none()
+                    && t.status != tb_core::TrialStatus::Passed)
         })
     }
     fn resume_target(&self) -> Result<(&str, u64), &'static str> {
@@ -177,20 +187,18 @@ impl State {
     }
     fn modal(&self) -> bool {
         match self.screen {
+            Matrix => self.grid.info.is_some(),
+            Screen::Trace => self.timeline.info,
             Tasks => tasks::modal(self),
             Diff => diff::modal(self),
             _ => false,
         }
     }
     pub fn palette(&self) -> Palette {
-        let [bg, panel, ink, muted, accent, pass, fail, warn] = if self.light {
-            [
-                0xecefeb, 0xf4f6f3, 0x161d1f, 0x526066, 0x0f766e, 0x15803d, 0xb91c1c, 0xb45309,
-            ]
+        let [bg, panel, ink, muted, accent, fail] = if self.light {
+            [0xecefeb, 0xf4f6f3, 0x161d1f, 0x526066, 0x0f766e, 0xb91c1c]
         } else {
-            [
-                0x101315, 0x171c20, 0xe6ecef, 0x8c9aa3, 0x2dd4bf, 0x34d399, 0xf87171, 0xfbbf24,
-            ]
+            [0x101315, 0x171c20, 0xe6ecef, 0x8c9aa3, 0x2dd4bf, 0xf87171]
         }
         .map(Color::hex);
         Palette {
@@ -199,9 +207,7 @@ impl State {
             ink,
             muted,
             accent,
-            pass,
             fail,
-            warn,
         }
     }
     pub fn records(&self, index: usize) -> &[TrialRecord] {
@@ -260,7 +266,7 @@ impl State {
         self.open_trace();
     }
     fn open_trace(&mut self) {
-        self.timeline.reset();
+        self.timeline.new_trial();
         self.last_step = None;
         self.follow = self.trial().is_some_and(|t| !t.status.is_terminal());
         self.trace = Trace::default();
@@ -314,6 +320,7 @@ impl State {
             self.row = self.task_row;
         }
         if next == Screen::Trace {
+            self.timeline.clear_filter();
             let origin = self.run;
             if source == Tasks {
                 self.trace_task = tasks::selected(self).map(str::to_owned);
@@ -361,9 +368,15 @@ impl State {
         self.screen = next;
         if source == Matrix {
             self.matrix_query = std::mem::take(&mut self.query);
+        } else if source == Tasks && next == Screen::Trace {
+            self.catalog_query = std::mem::take(&mut self.query);
+        } else if next != Tasks {
+            self.catalog_query.clear();
         }
         self.query = if next == Matrix {
             std::mem::take(&mut self.matrix_query)
+        } else if next == Tasks && source == Screen::Trace {
+            std::mem::take(&mut self.catalog_query)
         } else {
             String::new()
         };
@@ -380,7 +393,7 @@ impl State {
         }
     }
     fn select_scored(&mut self) {
-        if labels::scored(self, self.run) == 0
+        if (!self.run_visible(self.run) || labels::scored(self, self.run) == 0)
             && let Some(run) = self.newest_scored()
         {
             self.run = run;
@@ -424,11 +437,17 @@ impl State {
         let step = |i: usize, n: usize| i.saturating_add_signed(d).min(n.saturating_sub(1));
         match self.screen {
             Matrix => {
-                let (rows, cols, _) = matrix::shape(self);
+                let (rows, cols, attempts) = matrix::shape(self);
                 if vertical {
                     self.row = step(self.row, rows);
-                } else {
+                } else if cols > 1 {
                     self.col = step(self.col, cols);
+                } else if attempts > 1 {
+                    self.attempt =
+                        (self.attempt as isize + d).rem_euclid(attempts as isize) as usize;
+                    return;
+                } else {
+                    self.shift_run(d, false);
                 }
                 self.attempt = 0;
             }
@@ -438,7 +457,7 @@ impl State {
                     return;
                 }
                 self.follow = false;
-                if vertical || self.patch {
+                if vertical || self.patch || !self.timeline.timeline() {
                     self.row = step(self.row, trajectory::len(self));
                     self.detail_scroll.set(None);
                 } else {
@@ -524,9 +543,7 @@ impl State {
         } else if key.matches(",") {
             self.settings = Some(prefs::Settings::open(self));
         } else if esc {
-            if self.picker {
-                self.picker = false;
-            } else if !self.query.is_empty() {
+            if !self.query.is_empty() {
                 self.query.clear();
                 self.row = 0;
                 if self.screen == Matrix {
@@ -564,6 +581,8 @@ impl State {
         } else if key.matches("tab") || key.matches("shift+tab") {
             let offset = if key.matches("tab") { 1 } else { 4 };
             self.select_screen(VIEWS[(self.screen as usize + offset) % 5].0);
+        } else if key.matches("enter") && self.screen == Charts {
+            self.select_screen(Matrix);
         } else if key.matches("enter") && self.picker {
             self.picker = false;
         } else if key.matches("enter")
@@ -577,7 +596,7 @@ impl State {
         } else if key.matches("t") {
             self.light = !self.light;
         } else if key.matches("shift+h") && self.screen == Matrix {
-            self.hide_unscored = !self.hide_unscored;
+            self.show_incomplete = !self.show_incomplete;
             if !self.run_visible(self.run) {
                 self.shift_run(1, false);
             }
@@ -598,7 +617,7 @@ impl State {
             if self.screen == Matrix {
                 self.col = 0;
                 self.attempt = 0;
-            } else {
+            } else if self.screen != Tasks {
                 self.select_screen(Screen::Trace);
             }
             self.picker = false;
@@ -876,9 +895,9 @@ const HELP: &[(&str, &str)] = &[
     ),
     (
         "Runs",
-        "h/l column   a attempt   / filter   m metric   o toggle oracle",
+        "h/l column or attempt   a attempt   i info   / filter   m metric   o toggle oracle",
     ),
-    ("", "C compare runs   d open Diff   H hide/show unscored"),
+    ("", "C compare runs   d open Diff   H show incomplete"),
     (
         "",
         "R resume cancelled/failed run (retries every trial except passes)",
@@ -892,11 +911,17 @@ const HELP: &[(&str, &str)] = &[
         "",
         "h/l scroll output   d patch   g toggle generated   G/f follow live steps",
     ),
-    ("", "v filter steps   e expand   t timestamps"),
-    ("", "L logs   V verifier   r refresh   Esc back"),
+    (
+        "",
+        "v timeline/filter   p prompt   Enter/e fold   i info   t timestamps",
+    ),
+    (
+        "",
+        "L logs   V verifier   PgUp/PgDn page prompt   r refresh   Esc back",
+    ),
     (
         "Pareto",
-        "j/k scroll   x/y axes   l log scale   c CI   s suite   b graphics",
+        "j/k scroll   h/l runs   x/y axes   L log scale   c CI   s suite   b graphics",
     ),
     (
         "Diff",
@@ -907,7 +932,7 @@ const HELP: &[(&str, &str)] = &[
         "Tasks",
         "s suite   t tag   i expand   c check   n run selected   Tab mine",
     ),
-    ("Mine", "s score   l limit   d draft   Tab tasks"),
+    ("Mine", "s score   L limit   d draft   Tab tasks"),
     (
         "New run",
         "j/k field   h/l cycle   Space checklist   a/Tab advanced",
@@ -955,13 +980,13 @@ impl Ui {
         } else if s.offline {
             ("disk · last-known", p.muted)
         } else if s.data.from_disk {
-            ("disk fallback · last-known", p.warn)
+            ("disk fallback · last-known", p.muted)
         } else if s.connected {
-            ("live", p.pass)
+            ("live", p.muted)
         } else if !s.data.runs.is_empty() {
-            ("reconnecting · last-known", p.warn)
+            ("reconnecting · last-known", p.muted)
         } else {
-            ("reconnecting", p.warn)
+            ("reconnecting", p.muted)
         };
         let mut nav = Line::new();
         let mut used = 0;
@@ -989,7 +1014,7 @@ impl Ui {
         } else if let Some(result) = &s.resume_result {
             match result {
                 Ok(msg) => (msg.clone(), p.accent),
-                Err(msg) => (msg.clone(), p.warn),
+                Err(msg) => (msg.clone(), p.muted),
             }
         } else if s.searching || !s.query.is_empty() {
             (
@@ -1002,29 +1027,27 @@ impl Ui {
                 p.accent,
             )
         } else if let Some(e) = &s.prefs_error {
-            (format!(", settings   {e}"), p.warn)
+            (format!(", settings   {e}"), p.muted)
         } else if let Some(e) = &s.data.error {
             let retry = if s.screen == Diff {
                 "1 then r retry"
             } else {
                 "r retry"
             };
-            (format!("{retry}   {e}"), p.warn)
-        } else if matches!(s.screen, Charts | Screen::Trace)
+            (format!("{retry}   {e}"), p.muted)
+        } else if s.screen == Charts
             && let Some(run) = s.data.runs.get(s.run)
         {
             (
                 format!("{} · {}", run.status, labels::title(s, s.run)),
                 p.muted,
             )
-        } else if s.screen == Matrix && s.hide_unscored && s.run_visible(s.run) {
-            (
-                "Showing active and scored runs   H show all".into(),
-                p.muted,
-            )
         } else {
             (String::new(), p.muted)
         };
+        let compact = matches!(s.screen, Matrix | Screen::Trace) && status.is_empty();
+        h += usize::from(compact);
+        self.status.visible(!compact);
         self.status
             .set_text(content([vec![(charts::clip_text(&status, w), c)]]));
         let resume;
@@ -1040,8 +1063,10 @@ impl Ui {
             "j/k rollout   p filter   Enter select   Esc close"
         } else if s.screen == Tasks && tasks::reading(s) {
             "Esc back"
+        } else if s.screen == Matrix && s.grid.info.is_some() {
+            "j/k scroll   y copy command   i/Esc back"
         } else if s.modal() {
-            "Esc cancel"
+            "Esc back"
         } else if s.data.runs.is_empty() && s.screen != Tasks {
             "5 tasks   , settings   ? keys   q quit"
         } else if s.screen == Matrix && !s.run_visible(s.run) {
@@ -1051,21 +1076,25 @@ impl Ui {
                 && let Ok((_, count)) = s.resume_target()
             {
                 resume = format!(
-                    "{}   [ ] run   a attempt   Enter trace   C compare   ? keys",
+                    "{}   [ ] run   a attempt   Enter trace   i info   C compare   ? keys",
                     s.resume_hint(count)
                 );
                 &resume
             } else if w < 88 {
-                "[ ] run   a attempt   Enter trace   C compare   H filter   ? keys"
+                "[ ] run   h/l move   Enter trace   i info   C compare   H   ? keys"
             } else if s.offline || s.demo {
-                "[ ] run   a attempt   Enter trace   C compare   H filter   n preview   , settings   ? keys"
+                "[ ] run  h/l move  Enter trace  i info  C compare  H filter  n preview  , settings  ? keys"
             } else {
-                "[ ] run   a attempt   Enter trace   C compare   H filter   n new run   , settings   ? keys"
+                "[ ] run  h/l move  Enter trace  i info  C compare  H filter  n new run  , settings  ? keys"
             }
         } else if s.screen == Screen::Trace {
-            "[ ] rollout  b picker  / search  v filter steps  d patch  V verifier  L logs  Esc back  ?"
+            if s.timeline.prompt() {
+                "[ ] rollout  b picker  / search  p prompt  v timeline  V verifier  d diff  L logs  ?"
+            } else {
+                "[ ] rollout  b picker  / search  p prompt  Enter fold  i info  h/l output  Esc back  ?"
+            }
         } else if s.screen == Charts {
-            "j/k scroll   [ ] scored runs   x/y axes   s suite   b graphics   Esc back   ? keys"
+            "j/k scroll   h/l runs   Enter open   x/y axes   L scale   s suite   b graphics   Esc back   ?"
         } else if s.screen == Diff {
             "a/b pick runs   s swap   u unchanged   Enter trace   Esc back   ? keys   q quit"
         } else if s.offline || s.demo {
@@ -1193,7 +1222,13 @@ fn mount(app: &App, state: State) -> Rc<RefCell<Ui>> {
         if key.matches("escape") {
             cx.app().blur();
         }
-        ui.state.key(key);
+        if ui.state.screen == Matrix && ui.state.grid.info.is_some() && key.matches("y") {
+            if let Some(command) = matrix::command(&ui.state) {
+                ui.state.grid.copied = Some(cx.app().copy_to_clipboard(&command));
+            }
+        } else {
+            ui.state.key(key);
+        }
         if let Some(dialog) = &mut ui.state.new_run
             && let Some(text) = dialog.copy.take()
         {
@@ -1348,7 +1383,6 @@ mod run_controls {
         let app = TestApp::new(96, 28);
         let ui = mount(&app, state);
         app.press("shift+r");
-        app.press("shift+h");
         app.press("]");
         assert_eq!(ui.borrow().state.run, 2);
         app.press("shift+r");
@@ -1414,6 +1448,7 @@ mod run_controls {
         data.trials.remove(&data.runs[0].run_id);
         state.update(Update::Data(data));
         assert_eq!(state.run, 1);
+        state.show_incomplete = true;
         state.shift_run(-1, false);
         assert_eq!(state.run, 0);
         state.select_screen(Charts);

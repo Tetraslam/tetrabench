@@ -1,6 +1,8 @@
 //! Trial inspector: step timeline, selected step, verifier gates and diff.
 
-use std::borrow::Cow;
+mod prompt;
+
+use std::{borrow::Cow, cell::Cell, collections::BTreeSet};
 
 use opentui::prelude::{Color, KeyEvent};
 use serde_json::Value;
@@ -13,14 +15,14 @@ use super::matrix::{
 use crate::app::{Line, State};
 use crate::labels;
 
-/// Bound on wrapped lines per frame, so a huge tool output cannot stall it.
-const MAX_DETAIL_LINES: usize = 4000;
+const OUTPUT_LIMIT: usize = 30;
 const VIEWS: [&str; 4] = ["all", "calls", "think", "errors"];
 const FILTERS: [&str; 4] = ["all", "live", "failed", "passed"];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Pane {
     Timeline,
+    Prompt,
     Verifier,
     Logs,
 }
@@ -29,10 +31,16 @@ enum Pane {
 pub(crate) struct Options {
     pub preview: usize,
     pane: Pane,
+    prompt_max: Cell<usize>,
+    prompt_page: Cell<usize>,
+    detail_page: Cell<usize>,
     view: usize,
     filter: usize,
-    expanded: bool,
+    folded: BTreeSet<u64>,
+    full_output: BTreeSet<u64>,
+    pub info: bool,
     show_generated: bool,
+    timestamps: bool,
     wall: bool,
 }
 
@@ -41,20 +49,42 @@ impl Default for Options {
         Self {
             preview: 2,
             pane: Pane::Timeline,
+            prompt_max: Cell::default(),
+            prompt_page: Cell::default(),
+            detail_page: Cell::default(),
             view: 0,
             filter: 0,
-            expanded: false,
+            folded: BTreeSet::new(),
+            full_output: BTreeSet::new(),
+            info: false,
             show_generated: false,
+            timestamps: false,
             wall: false,
         }
     }
 }
 
 impl Options {
+    pub(crate) fn timeline(&self) -> bool {
+        self.pane == Pane::Timeline
+    }
+    pub(crate) fn prompt(&self) -> bool {
+        self.pane == Pane::Prompt
+    }
+
+    pub(crate) fn new_trial(&mut self) {
+        self.folded.clear();
+        self.full_output.clear();
+        self.reset();
+    }
+    pub(crate) fn clear_filter(&mut self) {
+        self.filter = 0;
+    }
     pub(crate) fn reset(&mut self) {
         self.pane = Pane::Timeline;
         self.view = 0;
         self.show_generated = false;
+        self.info = false;
     }
 }
 
@@ -75,7 +105,18 @@ pub(crate) fn accepts(s: &State, t: &TrialRecord) -> bool {
 }
 
 pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
-    if key.matches("b") {
+    if s.timeline.info {
+        if key.matches("escape") || key.matches("i") || key.matches("enter") {
+            s.timeline.info = false;
+        }
+        return true;
+    }
+    if key.matches("i") && !s.picker && s.trial().is_some() {
+        s.timeline.info = true;
+    } else if s.picker && key.matches("escape") {
+        s.timeline.clear_filter();
+        s.picker = false;
+    } else if key.matches("b") {
         s.picker = !s.picker;
     } else if s.patch && !s.picker && key.matches("g") {
         s.timeline.show_generated = !s.timeline.show_generated;
@@ -84,7 +125,32 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
     } else if s.picker && key.matches("p") {
         s.timeline.filter = (s.timeline.filter + 1) % FILTERS.len();
         s.shift_rollout(0);
-    } else if key.matches("shift+v")
+    } else if !s.picker
+        && !s.patch
+        && s.timeline.timeline()
+        && (key.matches("pageup") || key.matches("pagedown"))
+    {
+        s.follow = false;
+        let start = s.detail_scroll.get().unwrap_or_default();
+        let page = s.timeline.detail_page.get().max(1);
+        s.detail_scroll.set(Some(if key.matches("pageup") {
+            start.saturating_sub(page)
+        } else {
+            start.saturating_add(page)
+        }));
+    } else if !s.picker
+        && s.timeline.pane == Pane::Prompt
+        && (key.matches("pageup") || key.matches("pagedown"))
+    {
+        let page = s.timeline.prompt_page.get();
+        s.follow = false;
+        s.row = if key.matches("pageup") {
+            s.row.min(s.timeline.prompt_max.get()).saturating_sub(page)
+        } else {
+            s.row.saturating_add(page).min(s.timeline.prompt_max.get())
+        };
+    } else if key.matches("p")
+        || key.matches("shift+v")
         || key.matches("shift+l")
         || key.matches("v")
         || (key.matches("escape")
@@ -92,7 +158,9 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
             && s.query.is_empty()
             && s.timeline.pane != Pane::Timeline)
     {
-        let pane = if key.matches("shift+v") {
+        let pane = if key.matches("p") {
+            Pane::Prompt
+        } else if key.matches("shift+v") {
             Pane::Verifier
         } else if key.matches("shift+l") {
             Pane::Logs
@@ -113,7 +181,7 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
         if !filter {
             s.query.clear();
             s.follow = match s.timeline.pane {
-                Pane::Verifier => false,
+                Pane::Verifier | Pane::Prompt => false,
                 Pane::Logs => true,
                 Pane::Timeline => s.trial().is_some_and(live),
             };
@@ -127,10 +195,27 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
             s.timeline.pane = Pane::Timeline;
         }
         return false;
-    } else if key.matches("e") {
-        s.timeline.expanded = !s.timeline.expanded;
+    } else if !s.picker
+        && !s.patch
+        && s.timeline.pane == Pane::Timeline
+        && (key.matches("e") || key.matches("enter"))
+    {
+        s.detail_scroll.set(None);
+        let target = visible_steps(s, &terms(s))
+            .nth(s.row)
+            .map(|step| (step.step_id, large_output(step)));
+        if let Some((id, large)) = target
+            && !s.timeline.folded.remove(&id)
+            && !(large && s.timeline.full_output.insert(id))
+        {
+            s.timeline.folded.insert(id);
+        }
     } else if key.matches("t") {
-        s.timeline.wall = !s.timeline.wall;
+        (s.timeline.timestamps, s.timeline.wall) = match (s.timeline.timestamps, s.timeline.wall) {
+            (false, _) => (true, false),
+            (true, false) => (true, true),
+            (true, true) => (false, false),
+        };
     } else {
         return false;
     }
@@ -165,6 +250,8 @@ pub(crate) fn len(s: &State) -> usize {
             .count()
     } else if s.timeline.pane == Pane::Verifier {
         verifier_rows(s, &terms).1.len()
+    } else if s.timeline.pane == Pane::Prompt {
+        s.timeline.prompt_max.get() + 1
     } else if s.timeline.pane == Pane::Logs {
         log_rows(s, &terms)
             .map(|rows| rows.len())
@@ -189,7 +276,76 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
         return lines;
     };
     let elapsed = elapsed(s, trial);
-    let mut lines = header(s, trial, &elapsed, width);
+    if s.timeline.info {
+        let mut lines = header(s, trial, &elapsed, width);
+        for (name, value) in [
+            ("Run", &trial.run_id),
+            ("Trial", &trial.trial_id),
+            ("Model", &trial.model),
+            ("Harness", &trial.harness),
+            ("Engine", &trial.engine_kind),
+        ] {
+            lines.push(
+                Row::new(width, p.ink)
+                    .put(name, p.muted)
+                    .to(14)
+                    .put(value, p.ink)
+                    .done(),
+            );
+        }
+        if !s.patch
+            && s.timeline.timeline()
+            && let Some(step) = visible_steps(s, &terms(s)).nth(s.row)
+        {
+            let mut row = Row::new(width, p.ink);
+            row.put(&format!("Step {}", step.step_id), p.muted).to(14);
+            if let Some(timestamp) = &step.timestamp {
+                row.put(timestamp, p.ink).put("   ", p.muted);
+            }
+            if let Some(ms) = step.extra.as_ref().and_then(|e| e.duration_ms) {
+                row.put(&duration(ms), p.ink);
+            }
+            if let Some(m) = &step.metrics {
+                for (n, unit) in [
+                    (m.prompt_tokens, "in"),
+                    (m.cached_tokens, "cached"),
+                    (m.completion_tokens, "out"),
+                ] {
+                    if let Some(n) = n {
+                        row.put(&format!("  {} {unit}", count(n)), p.ink);
+                    }
+                }
+                if let Some(cost) = m.cost_usd {
+                    row.put(&format!("  {}", money(cost)), p.ink);
+                }
+            }
+            lines.push(row.done());
+        }
+        lines.extend(gate_pane(
+            s,
+            gate_lines(s, false),
+            width,
+            height.saturating_sub(lines.len()),
+        ));
+        return lines;
+    }
+    let mut title = Row::new(width, p.ink);
+    title
+        .put(&trial.task_id, p.ink)
+        .put(&format!(" · #{}", trial.attempt), p.muted);
+    if let Some(reason) = labels::reason(trial) {
+        title.put("   ", p.muted).put(&reason, p.fail);
+        if let Some(msg) = trial
+            .reward
+            .iter()
+            .flat_map(|r| r.gates.values())
+            .find(|g| !g.passed)
+            .and_then(|g| g.message.as_deref())
+        {
+            title.put(": ", p.muted).put(first_line(msg), p.ink);
+        }
+    }
+    let mut lines = vec![title.done()];
     let running = live(trial);
     let room = height.saturating_sub(1 + usize::from(running));
     if s.picker {
@@ -201,6 +357,8 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
         diff_body(s, &terms, width, rest)
     } else if s.timeline.pane == Pane::Verifier {
         verifier_body(s, &terms, width, rest)
+    } else if s.timeline.pane == Pane::Prompt {
+        prompt::body(s, trial, &terms, width, rest)
     } else if s.timeline.pane == Pane::Logs {
         log_body(s, &terms, width, rest)
     } else {
@@ -208,9 +366,10 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     };
     let mut info = Row::new(width, p.ink);
     for (name, active) in [
-        ("Timeline", !s.patch && s.timeline.pane == Pane::Timeline),
+        ("v Timeline", !s.patch && s.timeline.pane == Pane::Timeline),
+        ("p Prompt", s.timeline.pane == Pane::Prompt),
         ("V Verifier", s.timeline.pane == Pane::Verifier),
-        ("d Patch", s.patch),
+        ("d Diff", s.patch),
         ("L Logs", s.timeline.pane == Pane::Logs),
     ] {
         info.put(if active { "› " } else { "  " }, p.accent)
@@ -219,36 +378,30 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     }
     if s.patch {
         let (added, removed) = diff_stat(&s.trace.diff);
-        info.put(&format!("+{added}"), p.pass)
-            .put(&format!(" -{removed}  "), p.fail);
+        info.put(&format!("+{added}"), p.muted)
+            .put(&format!(" -{removed}  "), p.muted);
     } else if s.timeline.pane == Pane::Timeline {
-        info.put(" v filter steps: ", p.muted)
+        info.put(" filter: ", p.muted)
             .put(VIEWS[s.timeline.view], p.accent);
-        if terms.is_empty() && s.timeline.view == 0 {
-            info.put("  e ", p.muted)
-                .put(
-                    if s.timeline.expanded {
-                        "expanded"
-                    } else {
-                        "compact"
-                    },
-                    p.ink,
-                )
-                .put("  t ", p.muted)
-                .put(
-                    if s.timeline.wall {
-                        "wall UTC"
-                    } else {
-                        "relative"
-                    },
-                    p.ink,
-                );
+        if s.timeline.timestamps {
+            info.put("  t ", p.muted).put(
+                if s.timeline.wall {
+                    "wall UTC"
+                } else {
+                    "relative"
+                },
+                p.ink,
+            );
         }
     }
-    if (s.patch || s.timeline.pane != Pane::Timeline) && terms.is_empty() {
+    if s.timeline.pane == Pane::Prompt {
+        info.put(" j/k PgUp/PgDn scroll  Esc back", p.muted);
+    } else if (s.patch || s.timeline.pane != Pane::Timeline) && terms.is_empty() {
         info.put(" j/k scroll   Esc back", p.muted);
     }
-    if !terms.is_empty() || (!s.patch && s.timeline.pane == Pane::Timeline && s.timeline.view != 0)
+    if s.timeline.pane != Pane::Prompt
+        && (!terms.is_empty()
+            || (!s.patch && s.timeline.pane == Pane::Timeline && s.timeline.view != 0))
     {
         info.put(&format!("  {shown} of {total}"), p.muted);
     }
@@ -306,7 +459,7 @@ fn header(s: &State, t: &TrialRecord, elapsed: &str, width: usize) -> Vec<Line> 
             1 => " · gate: ",
             _ => " · gates: ",
         };
-        row.put(&status(t).to_ascii_uppercase(), status_color(s, t.status))
+        row.put(status(t), status_color(s, t.status))
             .put(label, p.muted)
             .put(&reason, p.ink);
         if let Some(code) = t.exit_code {
@@ -529,6 +682,10 @@ fn step_matches(step: &AtifStep, terms: &[String]) -> bool {
             || step.reasoning_content.as_deref().is_some_and(hit)
             || value_has(&step.message, &hit)
             || step
+                .fields
+                .get("model_context")
+                .is_some_and(|v| value_has(v, &hit))
+            || step
                 .tool_calls
                 .iter()
                 .any(|c| hit(&c.function_name) || value_has(&c.arguments, &hit))
@@ -564,9 +721,9 @@ fn kind_label(step: &AtifStep) -> &'static str {
         StepKind::Thinking => "think",
         StepKind::ToolCall => "call",
         StepKind::ToolResult => "result",
-        StepKind::Assistant => "say",
-        StepKind::System => "system",
-        StepKind::User => "user",
+        StepKind::Assistant => "answer",
+        StepKind::System => "context",
+        StepKind::User => "prompt",
         StepKind::Error => "error",
     }
 }
@@ -574,8 +731,7 @@ fn kind_label(step: &AtifStep) -> &'static str {
 fn kind_color(s: &State, kind: StepKind) -> Color {
     let p = s.palette();
     match kind {
-        StepKind::ToolCall => p.accent,
-        StepKind::Assistant | StepKind::User => p.ink,
+        StepKind::ToolCall | StepKind::Assistant | StepKind::User => p.ink,
         StepKind::Error => p.fail,
         StepKind::Thinking | StepKind::ToolResult | StepKind::System => p.muted,
     }
@@ -600,6 +756,15 @@ fn value_text(value: &Value) -> Cow<'_, str> {
             .into(),
         other => serde_json::to_string_pretty(other)
             .unwrap_or_else(|_| other.to_string())
+            .into(),
+    }
+}
+
+fn tool_text(value: &Value) -> Cow<'_, str> {
+    match value {
+        Value::String(text) => text.into(),
+        _ => serde_json::to_string_pretty(value)
+            .unwrap_or_else(|_| value.to_string())
             .into(),
     }
 }
@@ -662,7 +827,7 @@ fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
     let total = s.trace.steps.len();
     let steps: Vec<_> = visible_steps(s, terms).collect();
     let running = s.trial().is_some_and(live);
-    let mut gates = gate_lines(s, false);
+
     if steps.is_empty() {
         let text = match (total, s.trial().map(|t| t.status)) {
             (0, _) if snapshot(s) => "no steps recorded",
@@ -674,7 +839,12 @@ fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
             _ => "no matching steps · v changes view · Esc clears search",
         };
         let mut lines = vec![Row::new(width, p.ink).put(text, p.muted).done(), Vec::new()];
-        lines.extend(gate_pane(s, gates, width, height.saturating_sub(2)));
+        lines.extend(gate_pane(
+            s,
+            gate_lines(s, false),
+            width,
+            height.saturating_sub(2),
+        ));
         return (0, total, lines);
     }
     // Stick to the bottom only while new steps can still arrive.
@@ -685,11 +855,7 @@ fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
         s.row.min(last)
     };
 
-    let gate_height = (gates.len() + usize::from(!gates.is_empty())).min(height * 2 / 5);
-    if gates.len() >= gate_height && gate_height > 0 {
-        gates = gate_lines(s, true);
-    }
-    let room = height - gate_height;
+    let room = height;
     let mut lines = detail_pane(s, steps[current], terms, width, room, true);
     // Fill the remaining rows with nearby steps,
     // alternating around the selection so the live tail stays in view.
@@ -703,11 +869,7 @@ fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
             break;
         };
         let space = room - lines.len() - before.len() - after.len() - 1;
-        let mut block = if s.timeline.expanded {
-            detail_pane(s, step, terms, width, space, false)
-        } else {
-            preview(s, step, terms, width, space.min(s.timeline.preview.max(1)))
-        };
+        let mut block = detail_pane(s, step, terms, width, space, false);
         if left {
             before.push(Vec::new());
             before.extend(block.into_iter().rev());
@@ -719,7 +881,7 @@ fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
     before.reverse();
     before.append(&mut lines);
     before.append(&mut after);
-    if next.len() > 0 {
+    if next.len() > 0 && before.len() < room {
         let note = format!(
             "step {}/{} · {} below",
             current + 1,
@@ -727,15 +889,7 @@ fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
             next.len()
         );
         let line = Row::new(width, p.ink).right(&note, p.muted).done();
-        if gate_height > 0 || before.len() < room {
-            before.push(line);
-        } else if let Some(blank) = before.iter_mut().rev().find(|l| l.is_empty()) {
-            *blank = line;
-        }
-    }
-    if gate_height > 0 {
-        before.resize(room + 1, Vec::new());
-        before.extend(gate_pane(s, gates, width, gate_height - 1));
+        before.push(line);
     }
     (steps.len(), total, before)
 }
@@ -770,20 +924,25 @@ fn step_head(s: &State, step: &AtifStep, selected: bool, width: usize) -> Row {
     } else {
         kind_label(step)
     };
-    row.put(if selected { "›" } else { " " }, p.accent)
-        .put(&format!("{:>3}  ", step.step_id), p.muted)
-        .put(
-            &format!("{:>8}  ", step_time(s, step).as_deref().unwrap_or("·")),
+    row.put(if selected { "› " } else { "  " }, p.accent);
+    if s.timeline.timestamps {
+        row.put(
+            &format!(
+                "{:>3}  {:>8}  ",
+                step.step_id,
+                step_time(s, step).as_deref().unwrap_or("·")
+            ),
             p.muted,
-        )
-        .put(
-            &format!("{label:<8}"),
-            if selected {
-                p.accent
-            } else {
-                kind_color(s, step.kind())
-            },
         );
+    }
+    row.put(
+        &format!("{label:<9}"),
+        if selected {
+            p.accent
+        } else {
+            kind_color(s, step.kind())
+        },
+    );
     row
 }
 
@@ -823,14 +982,14 @@ fn preview(s: &State, step: &AtifStep, terms: &[String], width: usize, space: us
             }
             lines.push(
                 row.to(indent)
-                    .put_marked(&part, color, p.warn, terms)
+                    .put_marked(&part, color, p.accent, terms)
                     .done(),
             );
             row = Row::new(width, p.ink);
         }
         return lines;
     }
-    row.put_marked(&summary, color, p.warn, terms);
+    row.put_marked(&summary, color, p.accent, terms);
     let mut lines = vec![row.done()];
     if space > 1
         && !terms.is_empty()
@@ -849,7 +1008,7 @@ fn preview(s: &State, step: &AtifStep, terms: &[String], width: usize, space: us
         lines.push(
             Row::new(width, p.ink)
                 .to(indent)
-                .put_marked(hit.trim(), p.ink, p.warn, terms)
+                .put_marked(hit.trim(), p.ink, p.accent, terms)
                 .done(),
         );
         return lines;
@@ -864,12 +1023,22 @@ fn preview(s: &State, step: &AtifStep, terms: &[String], width: usize, space: us
             lines.push(
                 Row::new(width, p.ink)
                     .to(indent)
-                    .put_marked(output, p.muted, p.warn, terms)
+                    .put_marked(output, p.muted, p.accent, terms)
                     .done(),
             );
         }
     }
     lines
+}
+
+fn large_output(step: &AtifStep) -> bool {
+    (step.kind() == StepKind::ToolResult
+        && value_text(&step.message).lines().count() > OUTPUT_LIMIT)
+        || step
+            .observation
+            .iter()
+            .flat_map(|o| &o.results)
+            .any(|r| tool_text(&r.content).lines().count() > OUTPUT_LIMIT)
 }
 
 fn detail_pane(
@@ -887,39 +1056,65 @@ fn detail_pane(
     let kind = step.kind();
     let mut row = step_head(s, step, selected, width);
     let indent = row.used();
-    let mut facts = Row::new(width, p.ink);
-    if let Some(ms) = step.extra.as_ref().and_then(|e| e.duration_ms) {
-        facts.put(&duration(ms), p.muted);
-    }
-    if let Some(m) = &step.metrics {
-        for (n, unit) in [
-            (m.prompt_tokens, "in"),
-            (m.cached_tokens, "cached"),
-            (m.completion_tokens, "out"),
-        ] {
-            if let Some(n) = n {
-                facts.put(&format!("  {} {unit}", count(n)), p.muted);
-            }
+    if s.timeline.folded.contains(&step.step_id) && terms.is_empty() {
+        let mut block = preview(s, step, terms, width, height.min(s.timeline.preview));
+        if let Some(first) = block.first_mut() {
+            *first = row
+                .put("[Enter: open] ", p.muted)
+                .put(&step_summary(step), p.ink)
+                .done();
         }
-        if let Some(cost) = m.cost_usd {
-            facts.put(&format!("  {}", money(cost)), p.muted);
-        }
+        return block;
     }
+    let full = s.timeline.full_output.contains(&step.step_id) || !terms.is_empty();
     let mut lines = Vec::new();
 
     let mut text = Wrapped {
         lines: Vec::new(),
         width: width.saturating_sub(indent).max(1),
+        limit: usize::MAX,
+        filter: &[],
     };
-    if let Some(reasoning) = step.reasoning_content.as_deref().filter(|r| !r.is_empty()) {
-        text.push(reasoning, p.ink);
-    }
     let message = value_text(&step.message);
-    if !message.is_empty() {
-        if !text.lines.is_empty() {
+    let reasoning = step.reasoning_content.as_deref().filter(|r| !r.is_empty());
+    let thinking = kind == StepKind::Thinking || reasoning.is_some();
+    let mut thought_end = 0;
+    if thinking {
+        let label = if let Some(ms) = step.extra.as_ref().and_then(|e| e.duration_ms) {
+            format!("Thought for {:.1}s", ms as f64 / 1000.)
+        } else if s.trial().is_some_and(live)
+            && s.trace
+                .steps
+                .last()
+                .is_some_and(|last| last.step_id == step.step_id)
+        {
+            "Thinking…".into()
+        } else {
+            "Thought".into()
+        };
+        text.push(&label, p.muted);
+        text.width = text.width.saturating_sub(2).max(1);
+        text.prose(reasoning.unwrap_or(&message), p.ink);
+        text.width = width.saturating_sub(indent).max(1);
+        thought_end = text.lines.len();
+    }
+    if kind == StepKind::System
+        && let Some(ctx) = prompt::context(step)
+    {
+        prompt::sections(s, &mut text, &ctx, None);
+        if message != ctx.render_summary() {
+            text.prose(&message, p.ink);
+        }
+    } else if kind != StepKind::ToolResult
+        && !message.is_empty()
+        && (!thinking || reasoning.is_some_and(|r| r != message))
+    {
+        if kind == StepKind::User && step.step_id <= 2 {
+            text.section("Task Prompt (instruction.md)", p.muted);
+        } else if !text.lines.is_empty() {
             text.section("message", p.muted);
         }
-        text.push(
+        text.prose(
             &message,
             if kind == StepKind::Error {
                 p.fail
@@ -939,9 +1134,9 @@ fn detail_pane(
                 .map(|script| (key, script))
         });
         if let Some((_, script)) = command {
-            text.section(&format!("{}: {script}", call.function_name), p.accent);
+            text.section(&format!("{}: {script}", call.function_name), p.ink);
         } else {
-            text.section(&call.function_name, p.accent);
+            text.section(&call.function_name, p.ink);
         }
         match &call.arguments {
             Value::Object(args) => {
@@ -949,7 +1144,7 @@ fn detail_pane(
                     if command.is_some_and(|(name, _)| name == key) {
                         continue;
                     }
-                    let value = value_text(value);
+                    let value = tool_text(value);
                     // Multiline values start on their own line to keep indentation.
                     if value.contains('\n') {
                         text.push(&format!("{key}:"), p.muted);
@@ -959,11 +1154,11 @@ fn detail_pane(
                     }
                 }
             }
-            other => text.push(&value_text(other), p.ink),
+            other => text.push(&tool_text(other), p.ink),
         }
         for r in results().filter(|r| r.source_call_id.as_ref() == Some(&call.tool_call_id)) {
             text.section("output", p.muted);
-            text.push(&value_text(&r.content), p.muted);
+            text.output(&tool_text(&r.content), full, p.muted);
         }
     }
     for r in results().filter(|r| {
@@ -973,14 +1168,19 @@ fn detail_pane(
             .any(|c| r.source_call_id.as_ref() == Some(&c.tool_call_id))
     }) {
         text.section("output", p.muted);
-        text.push(&value_text(&r.content), p.muted);
+        text.output(&tool_text(&r.content), full, p.muted);
+    }
+    if kind == StepKind::ToolResult && !message.is_empty() {
+        text.output(&message, full, p.ink);
     }
     let leading = text
         .lines
         .iter()
         .take_while(|(l, _)| l.trim().is_empty())
         .count();
-    text.lines.drain(..leading);
+    if leading == text.lines.len() {
+        text.lines.drain(..leading);
+    }
     if text.lines.is_empty() {
         text.push(
             if kind == StepKind::Assistant && !snapshot(s) {
@@ -993,7 +1193,6 @@ fn detail_pane(
     }
 
     // Open at the first match so a hit deep in an output is visible.
-    let capped = text.lines.len() >= MAX_DETAIL_LINES;
     let text = text.lines;
     let room = height;
     let hit = text
@@ -1011,50 +1210,76 @@ fn detail_pane(
     .min(text.len().saturating_sub(body));
     if selected {
         s.detail_scroll.set(Some(start));
+        s.timeline.detail_page.set(body.saturating_sub(1));
     }
     for (i, (line, color)) in text.iter().skip(start).take(body).enumerate() {
-        if i == 0 && line.trim().is_empty() && kind == StepKind::Assistant {
-            row.to(indent).put("…", p.muted);
-        } else {
-            row.to(indent).put_marked(line, *color, p.warn, terms);
+        row.to(indent);
+        if (1..thought_end).contains(&(start + i)) {
+            row.put("│ ", p.muted);
         }
-        if i == 0 && facts.used() > 0 && row.used() + facts.used() + 2 <= width {
-            row.to(width - facts.used());
-            for (text, color) in facts.done() {
-                row.put(&text, color);
-            }
-        }
+        row.put_marked(line, *color, p.accent, terms);
         lines.push(row.done());
         row = Row::new(width, p.ink);
     }
     if overflow && room > 1 {
         let below = text.len().saturating_sub(start + body);
-        let plus = if capped { "+" } else { "" };
         let note = match (start, below) {
-            (0, b) => format!("{b}{plus} more lines"),
+            (0, b) => format!("{b} more lines"),
             (a, 0) => format!("{a} lines above"),
-            (a, b) => format!("{a} lines above, {b}{plus} below"),
+            (a, b) => format!("{a} lines above, {b} below"),
         };
+
         lines.push(Row::new(width, p.ink).to(indent).put(&note, p.muted).done());
     }
     lines
 }
 
-struct Wrapped {
+struct Wrapped<'a> {
+    filter: &'a [String],
+    limit: usize,
     lines: Vec<(String, Color)>,
     width: usize,
 }
 
-impl Wrapped {
+impl Wrapped<'_> {
+    fn output(&mut self, text: &str, full: bool, color: Color) {
+        let n = text.lines().count();
+        if full || n <= OUTPUT_LIMIT {
+            self.push(text, color);
+        } else {
+            self.push(&format!("[Enter: show all {n} lines]"), color);
+            for line in text.lines().take(OUTPUT_LIMIT) {
+                self.push(line, color);
+            }
+        }
+    }
+    fn prose(&mut self, text: &str, color: Color) {
+        let mut code = false;
+        for line in text.split('\n') {
+            if line.trim_start().starts_with("```") {
+                code = !code;
+            }
+            let heading =
+                !code && line.starts_with('#') && line.trim_start_matches('#').starts_with(' ');
+            if heading && self.lines.last().is_some_and(|(l, _)| !l.is_empty()) {
+                self.section(line, color);
+            } else {
+                self.push(line, color);
+            }
+        }
+    }
     fn section(&mut self, label: &str, color: Color) {
-        if !self.lines.is_empty() {
+        if !self.lines.is_empty() && self.filter.is_empty() {
             self.lines.push((String::new(), color));
         }
         self.push(label, color);
     }
     fn push(&mut self, text: &str, color: Color) {
-        for line in text.trim_end().lines() {
-            let room = MAX_DETAIL_LINES.saturating_sub(self.lines.len());
+        for line in text.split('\n') {
+            if !matches_all(self.filter, |term| find_ci(line, term).is_some()) {
+                continue;
+            }
+            let room = self.limit.saturating_sub(self.lines.len());
             if room == 0 {
                 return;
             }
@@ -1120,7 +1345,7 @@ fn log_body(s: &State, terms: &[String], width: usize, height: usize) -> Body {
         let at = rows.len().saturating_sub(offset + 1);
         let range = window(at, rows.len(), size);
         let mut head = Row::new(width, p.ink);
-        head.put(name, p.accent);
+        head.put(name, p.ink);
         if rows.is_empty() {
             head.put(
                 if terms.is_empty() {
@@ -1141,7 +1366,7 @@ fn log_body(s: &State, terms: &[String], width: usize, height: usize) -> Body {
             lines.push(
                 Row::new(width, p.ink)
                     .put(if i == at { "› " } else { "  " }, p.accent)
-                    .put_marked(rows[i], p.ink, p.warn, terms)
+                    .put_marked(rows[i], p.ink, p.accent, terms)
                     .done(),
             );
         }
@@ -1177,7 +1402,7 @@ fn verifier_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
         let mut row = Row::new(width, p.ink);
         row.put(if i == at { "› " } else { "  " }, p.accent);
         for (text, color) in &rows[i] {
-            row.put_marked(text, *color, p.warn, terms);
+            row.put_marked(text, *color, p.accent, terms);
         }
         lines.push(row.done());
     }
@@ -1209,7 +1434,7 @@ fn gate_lines(s: &State, compact: bool) -> Vec<Line> {
         return lines;
     };
     let (verdict, color) = if reward.passed {
-        ("pass", p.pass)
+        ("pass", p.muted)
     } else {
         ("fail", p.fail)
     };
@@ -1219,7 +1444,7 @@ fn gate_lines(s: &State, compact: bool) -> Vec<Line> {
         .put(&format!("  reward {}", number(reward.reward)), p.ink)
         .put(&format!("  {}", reward.grader_kind), p.muted);
     if !reward.deterministic {
-        head.put("  non-deterministic", p.warn);
+        head.put("  non-deterministic", p.muted);
     }
     lines.push(head.done());
 
@@ -1265,7 +1490,7 @@ fn gate_lines(s: &State, compact: bool) -> Vec<Line> {
     }
     for (name, value, limit, gate) in rows {
         let (mark, color) = if gate.passed {
-            ("pass ", p.pass)
+            ("pass ", p.muted)
         } else {
             ("fail ", p.fail)
         };
@@ -1525,8 +1750,8 @@ fn diff_body(s: &State, terms: &[String], width: usize, height: usize) -> Body {
     out.push(
         Row::new(width, p.ink)
             .put(&name, p.muted)
-            .put(&format!("  +{added}"), p.pass)
-            .put(&format!(" -{removed}  "), p.fail)
+            .put(&format!("  +{added}"), p.muted)
+            .put(&format!(" -{removed}  "), p.muted)
             .put(at.path, p.ink)
             .done(),
     );
@@ -1545,15 +1770,15 @@ fn diff_body(s: &State, terms: &[String], width: usize, height: usize) -> Body {
         let color = match l.mark {
             Mark::File | Mark::Context => p.ink,
             Mark::Meta => p.muted,
-            Mark::Hunk => p.accent,
-            Mark::Add => p.pass,
-            Mark::Remove => p.fail,
+            Mark::Hunk => p.ink,
+            Mark::Add => p.ink,
+            Mark::Remove => p.muted,
         };
         out.push(
             Row::new(width, p.ink)
                 .put(if i == current { "›" } else { " " }, p.accent)
                 .put(&format!("{} {} ", gutter(l.old), gutter(l.new)), p.muted)
-                .put_marked(l.text, color, p.warn, terms)
+                .put_marked(l.text, color, p.accent, terms)
                 .done(),
         );
     }
@@ -1588,8 +1813,8 @@ mod tests {
             ..Default::default()
         };
         for (trial, reason) in [
-            (failed, format!("FAILED · gate: {gate}")),
-            (error, "ERRORED · error: sandbox unavailable".into()),
+            (failed, format!(" · #0   {gate}")),
+            (error, " · #0   sandbox unavailable".into()),
         ] {
             s.data.trials.insert(String::new(), vec![trial]);
             s.shift_rollout(0);
@@ -1726,7 +1951,11 @@ mod tests {
         ];
         for (width, height) in [(96, 28), (120, 36)] {
             for expanded in [false, true] {
-                s.timeline.expanded = expanded;
+                if expanded {
+                    s.timeline.folded.clear();
+                } else {
+                    s.timeline.folded.insert(2);
+                }
                 let (_, _, lines) = timeline_body(&s, &[], width, height);
                 let rows = lines
                     .iter()
@@ -1859,7 +2088,7 @@ mod tests {
     #[test]
     fn expanded_shell_wraps_invocation_and_output_for_selection_and_neighbors() {
         let mut s = State::default();
-        s.timeline.expanded = true;
+        s.timeline.full_output.insert(1);
         let tool = format!("shell_{}", "runner".repeat(17));
         let command = format!("cargo test {} --all\nprintf done", "x".repeat(140));
         let output = format!("{} passed", "y".repeat(110));
@@ -1894,6 +2123,32 @@ mod tests {
                 assert!(!body.contains('…'));
             }
         }
+    }
+
+    #[test]
+    fn expanded_tool_keeps_nested_input_and_long_observation() {
+        let mut s = State::default();
+        s.timeline.full_output.insert(1);
+        let mut step = AtifStep::new(
+            1,
+            StepKind::ToolResult,
+            "line\n".repeat(4100) + "tail marker",
+        );
+        step.tool_calls.push(ToolCall {
+            function_name: "inspect".into(),
+            arguments: json!({"items":[{"type":"custom","data":"inner marker"}]}),
+            ..Default::default()
+        });
+        let frame = || {
+            detail_pane(&s, &step, &[], 96, 20, true)
+                .into_iter()
+                .flatten()
+                .map(|(text, _)| text)
+                .collect::<String>()
+        };
+        assert!(frame().contains("inner marker"));
+        s.detail_scroll.set(Some(usize::MAX));
+        assert!(frame().contains("tail marker"));
     }
 
     #[test]

@@ -5,13 +5,13 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use rune::{Color, El, LineCap, ScrollSpec, Shape, Tx, canvas, col, el, row, text};
-use rune_ui::{EmptyState, Paint, Picker, PickerOption, PickerState, Segmented, icons};
+use rune_ui::{EmptyState, Paint, Segmented, icons};
 use tb_core::{ParetoPoint, RunStatus, TrialStatus, pareto_frontier, wilson_ci_95};
 
 use super::Hint;
 use crate::app::{App, Press, View};
 use crate::data::{Dataset, Run, RunStats, Trial, reliability as task_reliability};
-use crate::theme::verdict;
+
 use crate::ui;
 
 /// Advance of one CommitMono cell, in ems.
@@ -39,7 +39,9 @@ pub struct State {
     running: bool,
     singles: bool,
     suite: Option<String>,
-    picker: PickerState,
+    picker: Option<usize>,
+    option: Option<usize>,
+    figure: usize,
 }
 impl Default for State {
     fn default() -> Self {
@@ -53,7 +55,9 @@ impl Default for State {
             running: true,
             singles: false,
             suite: None,
-            picker: PickerState::default(),
+            picker: None,
+            option: None,
+            figure: 0,
         }
     }
 }
@@ -70,79 +74,160 @@ impl State {
     }
 }
 
-fn controls(s: &App, p: Paint, layer: &mut Vec<El>) -> El {
+fn suite_options(data: &Dataset) -> Vec<&str> {
+    std::iter::once("")
+        .chain(
+            data.runs
+                .iter()
+                .flat_map(|r| &r.trials)
+                .map(|t| data.suite_of(&t.rec.task_id))
+                .collect::<BTreeSet<_>>(),
+        )
+        .collect()
+}
+
+fn suite_picker(s: &App, p: Paint, at: usize) -> El {
+    let options = suite_options(&s.data);
+    let mut list = col()
+        .key("suite-list")
+        .w_full()
+        .max_h(112.)
+        .px(ui::PAD)
+        .scroll(ScrollSpec::default());
+    for (i, name) in options.into_iter().enumerate() {
+        let label = if name.is_empty() { "All suites" } else { name };
+        let suite = (!name.is_empty()).then(|| name.to_owned());
+        list = list.child(
+            ui::tactile(row(), p)
+                .key(format!("pareto-suite-option-{i}"))
+                .role("option")
+                .label(label.to_owned())
+                .a11y_selected(i == at)
+                .h(28.)
+                .w_full()
+                .center_y()
+                .on_press(move |s: &mut App| {
+                    s.pareto.suite = suite.clone();
+                    s.pareto.picker = None;
+                })
+                .child(ui::word(
+                    p,
+                    label,
+                    if i == at { p.accent() } else { p.text() },
+                )),
+        );
+    }
+    ui::scroller(p, list)
+}
+
+fn option_focus(p: Paint, st: &State, i: usize, control: El) -> El {
+    let ink = if st.option == Some(i) {
+        p.accent()
+    } else {
+        p.spec.border.alpha(0.)
+    };
+    row()
+        .pb(3.)
+        .border_sides([0., 0., 2., 0.], ink)
+        .child(control)
+}
+
+fn controls(s: &App, p: Paint) -> El {
     let st = &s.pareto;
     let axes = row()
         .center_y()
         .gap(12.)
-        .child(
+        .child(option_focus(
+            p,
+            st,
+            0,
             Segmented::new("pareto-x", &X, Some(st.x_axis))
                 .compact(true)
                 .label("Horizontal axis")
-                .on_pick(|s: &mut App, i, _| s.pareto.x_axis = i)
+                .on_pick(|s: &mut App, i, _| {
+                    s.pareto.option = Some(0);
+                    s.pareto.picker = None;
+                    s.pareto.x_axis = i;
+                })
                 .build(p),
-        )
-        .child(
+        ))
+        .child(option_focus(
+            p,
+            st,
+            1,
             Segmented::new("pareto-y", &Y, Some(st.y_axis))
                 .compact(true)
                 .label("Vertical axis")
-                .on_pick(|s: &mut App, i, _| s.pareto.y_axis = i)
+                .on_pick(|s: &mut App, i, _| {
+                    s.pareto.option = Some(1);
+                    s.pareto.picker = None;
+                    s.pareto.y_axis = i;
+                })
                 .build(p),
-        );
-    let mut options = vec![PickerOption::new("", "All suites")];
-    options.extend(
-        s.data
-            .runs
-            .iter()
-            .flat_map(|r| &r.trials)
-            .map(|t| s.data.suite_of(&t.rec.task_id))
-            .collect::<BTreeSet<_>>()
-            .into_iter()
-            .map(|name| PickerOption::new(name, name)),
-    );
-    let suite = Picker::new(
-        "pareto-suite",
-        &options,
-        Some(st.suite.as_deref().unwrap_or_default()),
-        &st.picker,
-        |s: &mut App| &mut s.pareto.picker,
-    )
-    .label("Suite")
-    .width(146.)
-    .on_choose(|s, id, _| s.pareto.suite = (!id.is_empty()).then(|| id.to_owned()))
-    .build(p, layer);
-    let toggle = |name: &'static str, enabled: bool, field: fn(&mut State) -> &mut bool| {
-        ui::tactile(row(), p)
-            .key(name)
-            .role("button")
-            .label(format!("{name}: {}", if enabled { "on" } else { "off" }))
-            .a11y_selected(enabled)
-            .h(28.)
-            .px(5.)
-            .center_y()
-            .gap(5.)
-            .on_press(move |s: &mut App| {
-                let v = field(&mut s.pareto);
-                *v = !*v;
-            })
-            .child(ui::dot(
-                if enabled { verdict(p).live } else { p.faint() },
-                5.,
-            ))
-            .child(ui::word(
-                p,
-                name,
-                if enabled { p.text() } else { p.muted() },
-            ))
+        ));
+    let suite = ui::tactile(row(), p)
+        .key("pareto-suite-trigger")
+        .role("button")
+        .label("Suite")
+        .expanded(st.picker.is_some())
+        .w(146.)
+        .h(28.)
+        .px(6.)
+        .gap(8.)
+        .center_y()
+        .on_press(|s: &mut App, tx: &mut Tx| {
+            s.pareto.option = Some(2);
+            let key = if s.pareto.picker.is_some() {
+                Press::Esc
+            } else {
+                Press::Enter
+            };
+            on_key(s, key, tx);
+        })
+        .child(
+            ui::word(p, st.suite.as_deref().unwrap_or("All suites"), p.text())
+                .truncate()
+                .grow(1.)
+                .min_w(0.),
+        )
+        .child(ui::word(p, "⌄", p.muted()));
+    let toggle = |i, name: &'static str, enabled: bool, field: fn(&mut State) -> &mut bool| {
+        option_focus(
+            p,
+            st,
+            i,
+            ui::tactile(row(), p)
+                .key(name)
+                .role("button")
+                .label(format!("{name}: {}", if enabled { "on" } else { "off" }))
+                .a11y_selected(enabled)
+                .h(28.)
+                .px(5.)
+                .center_y()
+                .gap(5.)
+                .on_press(move |s: &mut App| {
+                    s.pareto.option = Some(i);
+                    s.pareto.picker = None;
+                    let v = field(&mut s.pareto);
+                    *v = !*v;
+                })
+                .child(ui::dot(if enabled { p.accent() } else { p.faint() }, 5.))
+                .child(ui::word(
+                    p,
+                    name,
+                    if enabled { p.text() } else { p.muted() },
+                )),
+        )
     };
     let filters = row()
         .gap(4.)
         .center_y()
-        .child(suite)
-        .child(toggle("Wilson", st.wilson, |s| &mut s.wilson))
-        .child(toggle("Oracle", st.oracle, |s| &mut s.oracle))
-        .child(toggle("Running", st.running, |s| &mut s.running));
-    let bar = if s.pane_w() < 1050. {
+        .child(option_focus(p, st, 2, suite))
+        .child(toggle(3, "Wilson", st.wilson, |s| &mut s.wilson))
+        .child(toggle(4, "Oracle", st.oracle, |s| &mut s.oracle))
+        .child(toggle(5, "Running", st.running, |s| &mut s.running))
+        .child(toggle(6, "Single-task", st.singles, |s| &mut s.singles));
+    let bar = if s.pane_w() < 1160. {
         col().gap(5.)
     } else {
         row().center_y().gap(16.)
@@ -364,8 +449,89 @@ fn window(n: usize, at: Option<usize>, max: usize) -> std::ops::Range<usize> {
 }
 
 pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
-    if s.pareto.picker.is_open() {
-        return false;
+    let stacked = stacked(s.pane_w());
+    let st = &mut s.pareto;
+    if let Some(at) = st.picker {
+        let options = suite_options(&s.data);
+        let last = options.len() - 1;
+        let to = match press {
+            Press::Down | Press::Right | Press::Tab => (at + 1) % options.len(),
+            Press::Up | Press::Left => {
+                if at == 0 {
+                    last
+                } else {
+                    (at - 1).min(last)
+                }
+            }
+            Press::Home => 0,
+            Press::End => last,
+            Press::Esc | Press::Enter | Press::Char('o') => {
+                if press == Press::Enter
+                    && let Some(&o) = options.get(at)
+                {
+                    st.suite = (!o.is_empty()).then(|| o.to_owned());
+                }
+                if press == Press::Char('o') {
+                    st.option = None;
+                }
+                st.picker = None;
+                tx.blur();
+                return true;
+            }
+            _ => return false,
+        };
+        st.picker = Some(to);
+        tx.scroll_into_view_in("suite-list", format!("pareto-suite-option-{to}"));
+        return true;
+    }
+    if press == Press::Char('o') || (press == Press::Esc && st.option.is_some()) {
+        st.option = st.option.is_none().then_some(0);
+        tx.blur();
+        return true;
+    }
+    if let Some(i) = st.option {
+        let cycle = |at: usize, n| {
+            if press == Press::Left {
+                (at + n - 1) % n
+            } else {
+                (at + 1) % n
+            }
+        };
+        match press {
+            Press::Tab | Press::Down => st.option = Some((i + 1) % 7),
+            Press::Up => st.option = Some((i + 6) % 7),
+            Press::Left | Press::Right | Press::Enter => match i {
+                0 => st.x_axis = cycle(st.x_axis, X.len()),
+                1 => st.y_axis = cycle(st.y_axis, Y.len()),
+                2 => {
+                    let at = suite_options(&s.data)
+                        .iter()
+                        .position(|&name| Some(name) == st.suite.as_deref())
+                        .unwrap_or(0);
+                    st.picker = Some(at);
+                    tx.scroll_into_view_in("suite-list", format!("pareto-suite-option-{at}"));
+                }
+                3 => st.wilson = !st.wilson,
+                4 => st.oracle = !st.oracle,
+                5 => st.running = !st.running,
+                _ => st.singles = !st.singles,
+            },
+            _ => return false,
+        }
+        tx.instant();
+        return true;
+    }
+    if press == Press::Tab {
+        let figures = ["hero", "reliability", "suites", "latency"];
+        st.figure = (st.figure + 1) % if stacked { figures.len() } else { 2 };
+        tx.scroll_into_view_in("pareto-scroll", figures[st.figure]);
+        return true;
+    }
+    if press == Press::Esc && st.figure != 0 {
+        st.figure = 0;
+        tx.blur();
+        tx.scroll_into_view_in("pareto-scroll", "hero");
+        return true;
     }
     if press == Press::Char('s') {
         s.pareto.log = !s.pareto.log;
@@ -404,11 +570,24 @@ fn open(s: &mut App, run: usize, tx: &mut Tx) {
 }
 
 pub fn hints(s: &App) -> Vec<Hint> {
-    if s.data.runs.is_empty() || (!s.pareto.oracle && s.data.runs.iter().all(is_oracle)) {
-        return vec![];
+    if s.pareto.picker.is_some() {
+        return vec![
+            (&["j", "k"], "suite"),
+            (&["Enter"], "choose"),
+            (&["Esc"], "cancel"),
+        ];
+    }
+    if s.pareto.option.is_some() {
+        return vec![
+            (&["Tab"], "next option"),
+            (&["h", "l"], "adjust"),
+            (&["Esc"], "close"),
+        ];
     }
     vec![
         (&["←", "→"], "run by x"),
+        (&["o"], "options"),
+        (&["Tab"], "figures"),
         (&["\u{21b5}"], "open run"),
         (
             &["S"],
@@ -419,6 +598,10 @@ pub fn hints(s: &App) -> Vec<Hint> {
             },
         ),
     ]
+}
+
+fn stacked(width: f32) -> bool {
+    width - 2. * ui::PAD - 2. * COL_GAP < 3. * COL_MIN
 }
 
 pub fn view(s: &App, p: Paint) -> El {
@@ -433,7 +616,7 @@ pub fn view(s: &App, p: Paint) -> El {
         .collect::<BTreeSet<_>>()
         .len();
     let runs = rest.len();
-    let mut layer = Vec::new();
+
     let mut context = format!(
         "{runs} {} · {tasks} {}",
         if runs == 1 { "run" } else { "runs" },
@@ -445,23 +628,33 @@ pub fn view(s: &App, p: Paint) -> El {
     if counts.ineligible > 0 {
         context.push_str(&format!(" · {} below k hidden", counts.ineligible));
     }
-    let mut actions = Vec::new();
-    if counts.singles > 0 {
-        let action = if s.pareto.singles { "Hide" } else { "Show" };
-        let noun = if counts.singles == 1 { "run" } else { "runs" };
-        let copy = format!("{action} {} single-task {noun}", counts.singles);
-        actions.push(
-            ui::tactile(row(), p)
-                .key("pareto-singles")
-                .role("button")
-                .label(copy.clone())
-                .h(28.)
-                .px(8.)
-                .center_y()
-                .on_press(|s: &mut App| s.pareto.singles = !s.pareto.singles)
-                .child(ui::word(p, &copy, p.text())),
-        );
+    if counts.singles > 0 && !s.pareto.singles {
+        context.push_str(&format!(" · {} single-task hidden", counts.singles));
     }
+    if let Some(suite) = &s.pareto.suite {
+        context.push_str(&format!(" · {suite}"));
+    }
+    let expanded = s.pareto.option.is_some();
+    let actions = vec![
+        ui::tactile(row(), p)
+            .key("pareto-options")
+            .role("button")
+            .label("Plot options")
+            .expanded(expanded)
+            .h(28.)
+            .pl(8.)
+            .center_y()
+            .gap(8.)
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                on_key(s, Press::Char('o'), tx);
+            })
+            .child(ui::word(
+                p,
+                "Options",
+                if expanded { p.accent() } else { p.text() },
+            ))
+            .child(ui::keys(p, "options-key", &["o"])),
+    ];
     let root = col()
         .key("pareto")
         .w_full()
@@ -474,12 +667,13 @@ pub fn view(s: &App, p: Paint) -> El {
             &context,
             actions,
         ))
-        .child(controls(s, p, &mut layer))
+        .children(expanded.then(|| controls(s, p)))
+        .children(s.pareto.picker.map(|at| suite_picker(s, p, at)))
         .child(ui::hrule(p));
 
     if rest.is_empty() {
         let running = s.data.runs.iter().any(Run::live);
-        return root.children(layer).child(
+        return root.child(
             col().w_full().grow(1.0).center().child(
                 EmptyState::new(
                     "pareto-empty",
@@ -510,22 +704,36 @@ pub fn view(s: &App, p: Paint) -> El {
         );
     }
 
-    // The inside scrollbar shares the right edge with the last figure's caption.
-    let w = (pane_w - 2.0 * ui::PAD - 14.0).max(320.0);
-    let avail = pane_h - ui::BAR_H - if pane_w < 1050. { 80. } else { 45. };
-    let stacked = (w - 2.0 * COL_GAP) / 3.0 < COL_MIN;
-    let inset = 16.0;
+    let w = (pane_w - 2.0 * ui::PAD).max(320.0);
+    let avail = pane_h
+        - ui::BAR_H
+        - if !expanded {
+            0.
+        } else if pane_w < 1160. {
+            85.
+        } else {
+            48.
+        };
+    let stacked = stacked(pane_w);
+    let inset = ui::PAD;
     let gap = 28.0;
-    let hero_h = (avail * 0.55).max(332.0);
-    let small_h = (avail - hero_h - gap - 2.0 * inset).max(270.0);
+    let shown = &rest[window(rest.len(), at, ROWS_MAX)];
+    // Reserve each run's two readings and the common axis before sizing the frontier.
+    let min_small = HEAD + 18. + 38. * shown.len().max(5) as f32;
+    let room = avail - gap - 2. * inset - p.hair.max(0.5);
+    let hero_h = if stacked {
+        (avail * 0.64).max(366.)
+    } else {
+        (avail * 0.64).min(room - min_small).max(366.)
+    };
+    let small_h = (room - hero_h).max(min_small);
     let small_w = if stacked {
         w
     } else {
-        ((w - 2.0 * COL_GAP) / 3.0).floor()
+        (w - 2.0 * COL_GAP) / 3.0
     };
 
     let plot = [small_w, small_h - HEAD];
-    let shown = &rest[window(rest.len(), at, ROWS_MAX)];
     let hi = at.and_then(|a| rest.get(a)).map(|i| i.index);
     let reliability_key = if shown.len() < rest.len() {
         format!("{} of {} runs · @ any · ^ all", shown.len(), rest.len())
@@ -533,7 +741,7 @@ pub fn view(s: &App, p: Paint) -> El {
         "pass@k any · pass^k all".to_owned()
     };
     let suite_key = (shown.len() > 1).then(|| {
-        let live = verdict(p).live;
+        let live = p.accent();
         row()
             .center_y()
             .gap(6.0)
@@ -553,7 +761,6 @@ pub fn view(s: &App, p: Paint) -> El {
                 &format!("oracle median {}", ui::dur(o.stats.median_wall_ms)),
                 p.muted(),
             )
-            .mr(12.)
         });
     let multiples = [
         ui::section(
@@ -609,7 +816,6 @@ pub fn view(s: &App, p: Paint) -> El {
                     .child(small.key("multiples").w_full()),
             ),
     ))
-    .children(layer)
 }
 
 fn mono_w(copy: &str, size: f32) -> f32 {
@@ -888,7 +1094,6 @@ fn hero(
     at: Option<usize>,
     [w, h]: [f32; 2],
 ) -> El {
-    let v = verdict(p);
     let hair = p.hair.max(0.5);
     let plot_h = h - HEAD;
     let (left, right, top, base) = (42.0, w - 14.0, 36.0, plot_h - 52.0);
@@ -1039,7 +1244,7 @@ fn hero(
 
     if let Some(i) = hi {
         let [x, py] = xy(i);
-        let ink = v.live.alpha(0.6);
+        let ink = p.accent().alpha(0.6);
         shape = shape
             .line([left + 5.0, py], [x, py], hair, LineCap::Butt, ink)
             .line([x, py], [x, base + 5.0], hair, LineCap::Butt, ink);
@@ -1051,7 +1256,7 @@ fn hero(
             left - 6.0,
             py - 8.0,
             FIG,
-            v.live,
+            p.accent(),
         ));
         marks.push(at_mid(
             p,
@@ -1059,14 +1264,14 @@ fn hero(
             x,
             base + 11.0,
             FIG,
-            v.live,
+            p.accent(),
         ));
     }
 
     let chosen = |i: &Item| hi.is_some_and(|h| h.index == i.index);
     let ink_of = |n: usize, i: &Item| {
         if chosen(i) {
-            v.live
+            p.accent()
         } else if on_solid.contains(&n) {
             p.text()
         } else {
@@ -1118,7 +1323,7 @@ fn hero(
         if !i.complete() {
             shape = disc(shape, [x, py], r - 1.5, p.spec.bg_window);
             if i.run.live() && !s.offline() {
-                pulses.push(ui::live_dot(v.live, 3.0).absolute(x - 1.5, py - 1.5));
+                pulses.push(ui::live_dot(p.accent(), 3.0).absolute(x - 1.5, py - 1.5));
             }
         }
     }
@@ -1152,7 +1357,7 @@ fn hero(
             continue;
         };
         let (name, figs) = if chosen(i) {
-            (v.live, p.text())
+            (p.accent(), p.text())
         } else if on_solid.contains(n) {
             (p.text(), p.muted())
         } else {
@@ -1254,7 +1459,7 @@ fn hero(
     let trailing = row()
         .gap(20.0)
         .center_y()
-        .children(readout.map(|r| ui::word(p, &r, v.live)))
+        .children(readout.map(|r| ui::word(p, &r, p.accent())))
         .child(scale_words(p, !s.pareto.log));
     ui::section(
         p,
@@ -1290,7 +1495,7 @@ fn scale_words(p: Paint, linear: bool) -> El {
         .role("button")
         .label("Toggle log or linear scale")
         .h(24.0)
-        .px(6.0)
+        .pl(6.0)
         .center_y()
         .gap(8.0)
         .on_press(|s: &mut App| s.pareto.log = !s.pareto.log)
@@ -1338,11 +1543,11 @@ fn name_w(items: &[Item], w: f32) -> f32 {
         .iter()
         .map(|i| mono_w(&i.label, NOTE))
         .fold(0.0, f32::max);
-    (longest + 12.0).min(w * 0.42)
+    (longest + 12.0).min(w * 0.50)
 }
 
 fn name(p: Paint, i: &Item, chosen: bool, y: f32, w: f32) -> El {
-    let ink = if chosen { verdict(p).live } else { p.muted() };
+    let ink = if chosen { p.accent() } else { p.muted() };
     let line = |s: &str| {
         text(s.to_owned())
             .font(ui::fig(p, NOTE))
@@ -1350,9 +1555,11 @@ fn name(p: Paint, i: &Item, chosen: bool, y: f32, w: f32) -> El {
             .truncate()
     };
     let content = match i.label.rsplit_once(' ') {
-        Some((model, id)) if mono_w(&i.label, NOTE) > w - 8. => {
-            col().w_full().child(line(model)).child(line(id))
-        }
+        Some((model, id)) if mono_w(&i.label, NOTE) > w - 8. => row()
+            .w_full()
+            .gap(6.)
+            .child(line(model).shrink().min_w(0.))
+            .child(line(id).nowrap()),
         _ => line(&i.label),
     };
     pick(p, row(), &i.run)
@@ -1379,7 +1586,6 @@ fn frame(key: &str, [w, h]: [f32; 2], shape: Shape, marks: Vec<El>) -> El {
 
 /// One strip per run: pass@k over pass^k, with the gap shaded.
 fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El {
-    let v = verdict(p);
     let hair = p.hair.max(0.5);
     let names = name_w(items, w);
     let most = items
@@ -1405,7 +1611,7 @@ fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) ->
         for edge in [top, foot] {
             shape = shape.line([x0, edge], [x1, edge], hair, LineCap::Butt, p.spec.border);
         }
-        let ink = if chosen { v.live } else { p.muted() };
+        let ink = if chosen { p.accent() } else { p.muted() };
         let c = curves(&i.run);
         let any: Vec<[f32; 2]> = c.iter().enumerate().map(|(k, c)| [x(k), y(c.0)]).collect();
         let all: Vec<[f32; 2]> = c.iter().enumerate().map(|(k, c)| [x(k), y(c.1)]).collect();
@@ -1428,7 +1634,7 @@ fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) ->
                 x0 + 8.0,
                 mid - 8.0,
                 NOTE,
-                if chosen { v.live } else { p.text() },
+                if chosen { p.accent() } else { p.text() },
             ));
             continue;
         }
@@ -1443,7 +1649,7 @@ fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) ->
         let half = ((yb - ya) / 2.0).max(8.5).min(pitch / 2.0 - 9.0);
         let centre = ((ya + yb) / 2.0).clamp(top + half + 3.5, foot - half - 3.5);
         let end = x(c.len() - 1) + 10.0;
-        let figs = if chosen { v.live } else { p.text() };
+        let figs = if chosen { p.accent() } else { p.text() };
         let k = c.len();
         for (op, value, y) in [('@', at, centre - half), ('^', pow, centre + half)] {
             let label = format!("pass{op}{k}");
@@ -1485,7 +1691,6 @@ fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) ->
 
 /// Passes over scored attempts per suite: a band of rows per suite, one row per run.
 fn suites(d: &Dataset, p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El {
-    let v = verdict(p);
     let hair = p.hair.max(0.5);
     let rate = |i: &Item, suite: &str| {
         let (n, c) = tally(&i.run)
@@ -1517,12 +1722,12 @@ fn suites(d: &Dataset, p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32
         })
     });
     let longest = names.iter().map(|n| mono_w(n, NOTE)).fold(0.0, f32::max);
-    let min_band = 10.0 + 6.0 * items.len().max(2) as f32;
+    let min_band = 8.0 + 6.0 * items.len().max(2) as f32;
     let h = h.max(min_band * names.len() as f32 + 18.0);
     let (x0, x1, base) = ((longest + 20.0).min(w * 0.42), w - 88.0, h - 18.0);
     let x = |a: f64| x0 + a as f32 * (x1 - x0);
     let band = base / names.len().max(1) as f32;
-    let pitch = ((band - 10.0) / items.len().max(1) as f32).min(9.0);
+    let pitch = ((band - 8.0) / items.len().max(1) as f32).min(9.0);
     let mut shape = Shape::new();
     let mut marks = Vec::new();
     for a in [0.0, 0.5, 1.0] {
@@ -1560,14 +1765,8 @@ fn suites(d: &Dataset, p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32
             let Some((a, c, n)) = rate(i, suite) else {
                 continue;
             };
-            let ink = if chosen { v.live } else { p.muted() };
-            shape = shape.line(
-                [x0, y],
-                [x(a), y],
-                1.0,
-                LineCap::Butt,
-                if chosen { ink } else { p.spec.border_strong },
-            );
+            let ink = if chosen { p.accent() } else { p.muted() };
+
             shape = disc(shape, [x(a), y], if chosen { 3.0 } else { 2.0 }, ink);
             if chosen {
                 let full = format!("{a:.2} {c:>2}/{n}");
@@ -1577,7 +1776,7 @@ fn suites(d: &Dataset, p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32
                     } else {
                         format!("{a:.2}")
                     },
-                    v.live,
+                    p.accent(),
                 );
             }
         }
@@ -1601,7 +1800,6 @@ fn quantile(sorted: &[u64], q: f64) -> f64 {
 
 /// Tufte quartile plots of wall time, on one log axis.
 fn latency(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El {
-    let v = verdict(p);
     let hair = p.hair.max(0.5);
     let rows: Vec<(&Item, Vec<u64>)> = items
         .iter()
@@ -1659,14 +1857,14 @@ fn latency(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El 
     }
     let pitch = base / rows.len().max(1) as f32;
     for (n, (i, t)) in rows.iter().enumerate() {
-        let y = ((n as f32 + 0.5) * pitch).round();
+        let y = (n as f32 + 0.5) * pitch;
         let chosen = hi == Some(i.index);
         marks.push(name(p, i, chosen, y - 8.0, names));
         let (Some(&first), Some(&last)) = (t.first(), t.last()) else {
             marks.push(at_right(p, "\u{2013}", w, y - 8.0, NOTE, p.faint()));
             continue;
         };
-        let ink = if chosen { v.live } else { p.muted() };
+        let ink = if chosen { p.accent() } else { p.muted() };
         let at = |v: f64| axis.at(v);
         // The run's own median, so this figure and every other view's agree.
         let median = i.stats.median_wall_ms;
@@ -1691,7 +1889,7 @@ fn latency(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El 
             3.5,
             if chosen { ink } else { p.text() },
         );
-        let figs = if chosen { v.live } else { p.text() };
+        let figs = if chosen { p.accent() } else { p.text() };
         marks.push(at_right(p, ui::dur(median), w, y - 8.0, NOTE, figs));
     }
     frame("latency-plot", [w, h], shape, marks)
@@ -1790,6 +1988,78 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_options_reach_every_filter_and_cancel_the_suite_list() {
+        use Press::*;
+        let mut s = App::demo();
+        let mut tx = Tx::default();
+        for key in [
+            Char('o'),
+            Right,
+            Tab,
+            Enter,
+            Down,
+            Enter,
+            Down,
+            Esc,
+            Enter,
+            Down,
+            Enter,
+            Tab,
+            Enter,
+            Down,
+            Left,
+            Tab,
+            Right,
+            Tab,
+            Enter,
+            Esc,
+        ] {
+            assert!(on_key(&mut s, key, &mut tx), "{key:?}");
+        }
+        let st = &s.pareto;
+        assert!(st.option.is_none() && st.picker.is_none());
+        assert_eq!((st.x_axis, st.y_axis), (1, 1));
+        assert!(st.suite.is_some() && !st.wilson && st.oracle && !st.running && st.singles);
+        assert!(on_key(&mut s, Tab, &mut tx));
+        assert_eq!(s.pareto.figure, 1);
+        assert!(on_key(&mut s, Esc, &mut tx));
+        assert_eq!(s.pareto.figure, 0);
+    }
+
+    #[test]
+    fn figure_headers_match_their_plots_and_outer_gutters() {
+        for size in [(720., 540.), (1280., 820.), (1440., 900.)] {
+            let mut app = App::demo();
+            app.view = View::Pareto;
+            let mut rt = rune::Runtime::new(app, crate::app::view, size, rune::Env::new(true, 1.));
+            rt.frame(0.);
+            rt.frame(0.2);
+            let els = rt.elements();
+            let rect = |key: &str| {
+                els.iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{key} missing"))
+                    .rect
+            };
+            let bounds = rect("pareto-head");
+            for (section, plot) in [
+                ("hero", "scatter"),
+                ("reliability", "reliability-plot"),
+                ("suites", "suites-plot"),
+                ("latency", "latency-plot"),
+            ] {
+                let h = rect(section);
+                let body = rect(plot);
+                assert_eq!((h[0], h[2]), (body[0], body[2]), "{section} at {size:?}");
+            }
+            assert_eq!(rect("hero")[0], bounds[0] + ui::PAD);
+            assert_eq!(rect("reliability")[0], bounds[0] + ui::PAD);
+            let last = rect("latency");
+            assert!((last[0] + last[2] - bounds[0] - bounds[2] + ui::PAD).abs() < 0.1);
+        }
+    }
+
+    #[test]
     fn controls_update_the_projected_runs() {
         let mut app = App::demo();
         app.view = View::Pareto;
@@ -1801,6 +2071,7 @@ mod tests {
         );
         rt.frame(0.);
         for key in [
+            "pareto-options",
             "pareto-x-2",
             "pareto-y-1",
             "Wilson",

@@ -28,6 +28,26 @@ impl Default for AtifTrajectory {
 }
 
 impl AtifTrajectory {
+    /// Prepends verbatim context/prompt preamble steps, renumbering every step
+    /// sequentially `1..=N` and keeping `final_metrics.total_steps` in sync.
+    pub fn prepend_steps(&mut self, mut preamble: Vec<AtifStep>) {
+        if preamble.is_empty() {
+            return;
+        }
+        preamble.append(&mut self.steps);
+        for (i, step) in preamble.iter_mut().enumerate() {
+            step.step_id = i as u64 + 1;
+        }
+        self.steps = preamble;
+        if let Some(metrics) = self
+            .fields
+            .get_mut("final_metrics")
+            .and_then(Value::as_object_mut)
+        {
+            metrics.insert("total_steps".into(), Value::from(self.steps.len()));
+        }
+    }
+
     /// Validate a completed trajectory, not a paginated slice or partial SSE frame.
     pub fn validate(&self) -> anyhow::Result<()> {
         use anyhow::ensure;
@@ -229,6 +249,140 @@ impl AtifStep {
         }
     }
 }
+/// Secret-free summary of what the model actually saw when the trial started.
+///
+/// Stored on the leading `system` step under `fields["model_context"]` alongside
+/// a human-readable summary in `message`, followed by the verbatim `instruction.md`
+/// prompt on the `user` step. Never includes secret values or raw credentials.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelContext {
+    pub harness: String,
+    pub harness_version: String,
+    pub model: String,
+    pub engine: String,
+    pub workdir: String,
+    pub network: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mod_spec: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mod_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub plugins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mcp_servers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skills: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<String>,
+    /// Verbatim `AGENTS.md` / `CLAUDE.md` / instruction overlay mounted into the sandbox.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub instructions_overlay: Option<String>,
+    /// Starter files visible under `workdir` before the agent ran.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_files: Vec<String>,
+    /// Total starter files if `workspace_files` was capped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace_files_total: Option<usize>,
+}
+
+impl ModelContext {
+    /// Human-readable summary suitable for the `system` ATIF step `message`.
+    pub fn render_summary(&self) -> String {
+        let mut lines = Vec::new();
+        let harness = if self.harness_version.is_empty() {
+            self.harness.clone()
+        } else {
+            format!("{} {}", self.harness, self.harness_version)
+        };
+        let mut head = format!("Harness: {harness}");
+        if !self.model.is_empty() {
+            head.push_str(&format!(" · Model: {}", self.model));
+        }
+        if !self.engine.is_empty() {
+            head.push_str(&format!(" · Engine: {}", self.engine));
+        }
+        lines.push(head);
+
+        let mut env_line = format!("Workdir: {}", self.workdir);
+        if !self.network.is_empty() {
+            env_line.push_str(&format!(" · Network: {}", self.network));
+        }
+        if let Some(secs) = self.timeout_secs {
+            env_line.push_str(&format!(" · Timeout: {secs}s"));
+        }
+        lines.push(env_line);
+
+        if let Some(spec) = self.mod_spec.as_deref().filter(|s| !s.is_empty()) {
+            let digest = self
+                .mod_digest
+                .as_deref()
+                .filter(|d| !d.is_empty())
+                .map(|d| format!(" ({})", &d[..d.len().min(12)]))
+                .unwrap_or_default();
+            lines.push(format!("Mod stack: {spec}{digest}"));
+        }
+        if !self.plugins.is_empty() {
+            lines.push(format!("Plugins: {}", self.plugins.join(", ")));
+        }
+        if !self.mcp_servers.is_empty() {
+            lines.push(format!("MCP servers: {}", self.mcp_servers.join(", ")));
+        }
+        if !self.skills.is_empty() {
+            lines.push(format!("Skills: {}", self.skills.join(", ")));
+        }
+        if !self.agents.is_empty() {
+            lines.push(format!("Subagents: {}", self.agents.join(", ")));
+        }
+        if !self.workspace_files.is_empty() {
+            let total = self
+                .workspace_files_total
+                .unwrap_or(self.workspace_files.len());
+            let mut block = format!("Initial workspace ({total} files):");
+            for path in &self.workspace_files {
+                block.push('\n');
+                block.push_str("  ");
+                block.push_str(path);
+            }
+            if total > self.workspace_files.len() {
+                block.push_str(&format!(
+                    "\n  … and {} more files",
+                    total - self.workspace_files.len()
+                ));
+            }
+            lines.push(block);
+        }
+        if let Some(overlay) = self
+            .instructions_overlay
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            lines.push(format!("Instructions overlay:\n{overlay}"));
+        }
+        lines.join("\n")
+    }
+
+    /// Builds the canonical leading `[system, user]` ATIF preamble steps.
+    pub fn into_preamble_steps(self, prompt: &str, timestamp: Option<String>) -> Vec<AtifStep> {
+        let mut sys = AtifStep::new(1, StepKind::System, self.render_summary());
+        sys.timestamp.clone_from(&timestamp);
+        if let Ok(val) = serde_json::to_value(&self) {
+            sys.fields.insert("model_context".into(), val);
+        }
+        let mut steps = vec![sys];
+        if !prompt.trim().is_empty() {
+            let mut user = AtifStep::new(2, StepKind::User, prompt);
+            user.timestamp = timestamp;
+            steps.push(user);
+        }
+        steps
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
