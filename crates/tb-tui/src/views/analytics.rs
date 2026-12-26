@@ -6,13 +6,13 @@ use crate::{
         self, Canvas, Cell, Ink, Tally, clip_text, duration, log_bins, log_range, money, percent,
         quantile,
     },
+    labels,
 };
 use opentui::prelude::{Color, KeyEvent};
 use std::collections::{BTreeMap, HashMap};
-use tb_core::{RunSummary, TrialRecord, wilson_ci_95};
+use tb_core::{TrialRecord, wilson_ci_95};
 
 const MAX_TILES: usize = 6;
-const MAX_RUNS: usize = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Options {
@@ -87,15 +87,35 @@ impl Options {
                     .is_none_or(|name| suite(&t.task_id, known) == Some(name))
             })
             .inspect(|_| count += 1);
-        (charts::group(selected), count)
+        let mut cells = charts::group(selected);
+        if let Some(k) = trials.iter().map(|t| t.attempt).max() {
+            for cell in &mut cells {
+                cell.require_depth(u64::from(k));
+            }
+        }
+        (cells, count)
     }
 }
 
 /// The visible slice, scrolled by `s.row`. With `s.kitty` the Pareto plot is
 /// left out because the caller mounts it as an image above these lines.
 pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
-    let lines = all(s, width, height);
+    let mut lines = all(s, width, height);
     let top = s.row.min(lines.len().saturating_sub(height));
+    if lines.len() > height && height > 1 {
+        let hint = format!(
+            "   j/k scroll  {}–{}/{}",
+            top + 1,
+            top + height - 1,
+            lines.len() - 1
+        );
+        let mut controls = clip(
+            std::mem::take(&mut lines[0]),
+            width.saturating_sub(hint.chars().count()),
+        );
+        controls.push((clip_text(&hint, width), s.palette().muted));
+        lines[top] = controls;
+    }
     lines.into_iter().skip(top).take(height).collect()
 }
 
@@ -108,31 +128,18 @@ pub(crate) fn max_row(s: &State, width: usize, height: usize) -> usize {
 type Suites = HashMap<String, String>;
 
 fn all(s: &State, width: usize, height: usize) -> Vec<Line> {
-    configured(
-        s.trials(),
-        &s.data.runs,
-        &s.data.suites,
-        Ink::of(s),
-        (width, height),
-        s.kitty,
-        &s.plot,
-    )
+    configured(s, Ink::of(s), width, height)
 }
 
-fn configured(
-    trials: &[TrialRecord],
-    runs: &[RunSummary],
-    known: &Suites,
-    ink: Ink,
-    (width, height): (usize, usize),
-    kitty: bool,
-    options: &Options,
-) -> Vec<Line> {
-    let (cells, count) = options.cells(trials, known);
+fn configured(s: &State, ink: Ink, width: usize, height: usize) -> Vec<Line> {
+    let options = &s.plot;
+    let known = &s.data.suites;
+    let (cells, count) = options.cells(s.trials(), known);
+    let plot = charts::comparison(s);
     let mut out: Vec<Line> = Vec::new();
     let controls = vec![
         (
-            format!("x {}   y {}   ", options.x.label(), options.y.label(&cells)),
+            format!("x {}   y {}   ", options.x.label(), options.y.label(&plot)),
             ink.ink,
         ),
         (
@@ -161,24 +168,87 @@ fn configured(
         ]);
     } else {
         let runners = charts::contestants(&cells);
-        let available = runners.iter().any(|c| options.x.value(c).is_some());
-        if available {
-            out.push(vec![
-                ("● frontier".into(), ink.accent),
-                ("   ○ undominated   • dominated".into(), ink.muted),
-            ]);
+        let k = options.y.depth(&plot);
+        let points: Vec<_> = charts::contestants(&plot)
+            .into_iter()
+            .filter_map(|c| Some((c, options.x.value(c)?, options.y.value(c, k)?)))
+            .collect();
+        let single = points.len() == 1;
+        let eligible = runners
+            .iter()
+            .map(|c| c.tasks.values().filter(|t| t.n >= k).count())
+            .min()
+            .unwrap_or_default();
+        let planned = cells[0].coverage().1;
+        let partial = plot.iter().take(cells.len()).any(|c| c.provisional);
+        let excluded = (0..s.data.runs.len())
+            .filter(|&i| i != s.run && !labels::comparable(s, s.run, i))
+            .count();
+        let mut coverage = format!("Run #{}   {eligible}/{planned} tasks", s.run + 1);
+        if runners.len() > 1 {
+            coverage.push_str(" min/model");
+        } else if let Some(y) = options.y.value(runners[0], k) {
+            coverage.push_str(&format!(" · task mean {}", percent(y)));
         }
-        if !kitty {
-            if available {
-                // Leave the ranking intact and start reliability below the fold.
-                let rows = height.saturating_sub(cells.len() + 5).clamp(8, 26);
-                out.extend(charts::braille(&cells, options, ink, width, rows));
+        if partial {
+            coverage.push_str(" · provisional");
+        }
+        if excluded > 0 {
+            coverage.push_str(&format!("   {excluded} nonmatching runs excluded"));
+        }
+        out.push(vec![(coverage, ink.muted)]);
+        if let Some(takeaway) = frontier(&plot, &points, options, width) {
+            out.push(vec![(takeaway, ink.ink)]);
+        } else if !points.is_empty() {
+            out.push(vec![(
+                format!(
+                    "Provisional {} (task mean) · no complete results",
+                    options.y.label(&plot)
+                ),
+                ink.muted,
+            )]);
+        }
+        if !points.is_empty() {
+            let mut legend = Vec::new();
+            if !single && points.iter().any(|(c, _, _)| !c.provisional) {
+                legend.extend([
+                    ("● frontier".into(), ink.accent),
+                    ("   ○ undominated   • dominated".into(), ink.muted),
+                ]);
+            }
+            if points.iter().any(|(c, _, _)| c.provisional) {
+                legend.push(("   ◌ partial".into(), ink.muted));
+            }
+            if !legend.is_empty() {
+                out.push(legend);
+            }
+        }
+        if !s.kitty {
+            if !points.is_empty() {
+                let rows = if single {
+                    5
+                } else if runners.len() == 1 {
+                    height.saturating_sub(16).clamp(7, 12)
+                } else {
+                    height.saturating_sub(cells.len() + 7).clamp(7, 15)
+                };
+                out.extend(charts::braille(&plot, options, ink, width, rows));
+            } else if eligible == 0 {
+                out.push(vec![(
+                    format!("No tasks with {k} scored attempts"),
+                    ink.muted,
+                )]);
             } else {
                 out.push(vec![(format!("no {} data", options.x.label()), ink.muted)]);
             }
         }
-        section(&mut out, leaderboard(&cells, count, ink, width, options.ci));
-        section(&mut out, reliability(&runners, ink, width));
+        section(
+            &mut out,
+            leaderboard(&cells, count, ink, width, options.ci, s.run),
+        );
+        if runners.len() > 1 {
+            section(&mut out, reliability(&runners, ink, width));
+        }
         if width >= 112 {
             let half = (width - 4) / 2;
             let left = suites(&runners, known, ink, half);
@@ -188,9 +258,12 @@ fn configured(
             section(&mut out, suites(&runners, known, ink, width));
             section(&mut out, latency(&runners, ink, width));
         }
+        if runners.len() == 1 {
+            section(&mut out, reliability(&runners, ink, width));
+        }
     }
-    if runs.iter().any(|r| r.finished > 0) {
-        section(&mut out, run_table(runs, ink, width));
+    if !s.data.runs.is_empty() {
+        section(&mut out, run_table(s, ink, width));
     }
     out.into_iter().map(|l| clip(l, width)).collect()
 }
@@ -198,7 +271,55 @@ fn configured(
 // ---------------------------------------------------------------------------
 // Sections
 
-fn leaderboard(cells: &[Cell], count: usize, ink: Ink, width: usize, show_ci: bool) -> Vec<Line> {
+/// The two endpoints of the plotted frontier. Resolve ties on the other axis.
+fn frontier(
+    cells: &[Cell],
+    plotted: &[(&Cell, f64, f64)],
+    options: &Options,
+    width: usize,
+) -> Option<String> {
+    let points: Vec<_> = plotted
+        .iter()
+        .filter(|(c, _, _)| !c.provisional)
+        .map(|(c, x, y)| (&c.label, *x, *y))
+        .collect();
+    let low = points
+        .iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1).then(b.2.total_cmp(&a.2)))?;
+    let best = points
+        .iter()
+        .min_by(|a, b| b.2.total_cmp(&a.2).then(a.1.total_cmp(&b.1)))?;
+    let axis = options.x.label();
+    let score = format!("{} (task mean)", options.y.label(cells));
+    let best_value = percent(best.2);
+    let low_value = options.x.tick(low.1);
+    if best == low {
+        let note = if points.len() == 1 {
+            format!("  {score} {best_value} · {axis} {low_value}  (only complete point)")
+        } else {
+            format!("  best {score} {best_value} · lowest {axis} {low_value}")
+        };
+        let label = clip_text(best.0, width.saturating_sub(note.chars().count()));
+        return Some(format!("{label}{note}"));
+    }
+    let left = format!("Best {score}: ");
+    let mid = format!(" {best_value}    Lowest {axis}: ");
+    let end = format!(" {low_value}");
+    let room = width.saturating_sub(left.len() + mid.len() + end.len());
+    let first = (room / 2).max(room.saturating_sub(low.0.chars().count()));
+    let winner = clip_text(best.0, first);
+    let cheapest = clip_text(low.0, room.saturating_sub(winner.chars().count()));
+    Some(format!("{left}{winner}{mid}{cheapest}{end}"))
+}
+
+fn leaderboard(
+    cells: &[Cell],
+    count: usize,
+    ink: Ink,
+    width: usize,
+    show_ci: bool,
+    run: usize,
+) -> Vec<Line> {
     let scored: u64 = cells.iter().map(|c| c.total.n).sum();
     let mut out = Vec::new();
     let strip = if width >= 86 && show_ci {
@@ -207,10 +328,13 @@ fn leaderboard(cells: &[Cell], count: usize, ink: Ink, width: usize, show_ci: bo
         0
     };
     let timing = width >= 60;
-    // rank 4, passes 9, rate 6, interval 12, cost 9, latency 9
-    let fixed = 40 + if timing { 9 } else { 0 } + if strip > 0 { strip + 2 } else { 0 };
-    let name = name_width(cells.iter(), width.saturating_sub(fixed)).max(8);
-    let mut head = format!("{:>9}{:>6}", "passed", "rate");
+    let fixed = 29
+        + if show_ci { 12 } else { 0 }
+        + if timing { 9 } else { 0 }
+        + if strip > 0 { strip + 2 } else { 0 };
+    let title = format!("leaderboard #{}", run + 1);
+    let name = name_width(cells.iter(), width.saturating_sub(fixed)).max(title.len() - 4);
+    let mut head = format!("{:>9}{:>6}", "attempts", "rate");
     if show_ci {
         head.push_str("  95% Wilson");
     }
@@ -219,14 +343,11 @@ fn leaderboard(cells: &[Cell], count: usize, ink: Ink, width: usize, show_ci: bo
         let end = head.len() - 4;
         head.replace_range(end.., "100%");
     }
-    head.push_str(&format!("{:>9}", "$/task"));
+    head.push_str(&format!("{:>10}", "$/attempt"));
     if timing {
         head.push_str(&format!("{:>9}", "p50"));
     }
-    out.push(vec![
-        (pad("leaderboard", name + 4), ink.ink),
-        (head, ink.muted),
-    ]);
+    out.push(vec![(pad(&title, name + 4), ink.ink), (head, ink.muted)]);
     let mut rank = 0;
     for c in cells {
         let ci = wilson_ci_95(c.total.c, c.total.n);
@@ -255,7 +376,7 @@ fn leaderboard(cells: &[Cell], count: usize, ink: Ink, width: usize, show_ci: bo
             line.push(("  ".into(), ink.muted));
             line.extend(whisker(ci.low, c.total.rate(), ci.high, strip, ink));
         }
-        line.push((format!("{:>9}", c.cost.map_or("—".into(), money)), color));
+        line.push((format!("{:>10}", c.cost.map_or("—".into(), money)), color));
         if timing {
             let p50 = quantile(&c.wall, 0.5).map_or("—".into(), duration);
             line.push((format!("{p50:>9}"), ink.muted));
@@ -486,49 +607,62 @@ fn latency(cells: &[&Cell], ink: Ink, width: usize) -> Vec<Line> {
     out
 }
 
-fn run_table(runs: &[RunSummary], ink: Ink, width: usize) -> Vec<Line> {
-    let rate = |r: &RunSummary| r.passed as f64 / r.finished as f64;
-    let mut ranked: Vec<&RunSummary> = runs.iter().filter(|r| r.finished > 0).collect();
-    ranked.sort_by(|a, b| {
-        rate(b)
-            .total_cmp(&rate(a))
-            .then(b.finished.cmp(&a.finished))
-            .then_with(|| b.started_at.cmp(&a.started_at))
+fn run_table(s: &State, ink: Ink, width: usize) -> Vec<Line> {
+    let runs = &s.data.runs;
+    let mut ranked: Vec<_> = (0..runs.len())
+        .filter_map(|i| {
+            let mut tally = Tally::default();
+            for pass in s.records(i).iter().filter_map(charts::verdict) {
+                tally.add(pass);
+            }
+            (tally.n > 0).then_some((i, tally))
+        })
+        .collect();
+    ranked.sort_by(|(i, a), (j, b)| {
+        b.rate()
+            .total_cmp(&a.rate())
+            .then(b.n.cmp(&a.n))
+            .then_with(|| runs[*j].started_at.cmp(&runs[*i].started_at))
     });
-    let mut out = vec![title("runs by pass rate", ink)];
-    let room = width.saturating_sub(34).min(36);
-    let label = |r: &RunSummary| {
-        if r.name.is_empty() {
-            r.run_id.clone()
-        } else {
-            r.name.clone()
-        }
-    };
-    let shown = &ranked[..ranked.len().min(MAX_RUNS)];
+    let mut header = title("runs by pass rate", ink);
+    let hidden = runs.len() - ranked.len();
+    if hidden > 0 {
+        header.push((format!("   {hidden} unscored hidden"), ink.muted));
+    }
+    let mut out = vec![header];
+    let room = width.saturating_sub(34).min(60);
+    let shown: Vec<_> = ranked
+        .iter()
+        .map(|&(i, t)| {
+            let r = &runs[i];
+            let status = match r.status {
+                tb_core::RunStatus::Completed if t.n >= r.total => String::new(),
+                tb_core::RunStatus::Completed => format!("partial {}/{} · ", t.n, r.total),
+                _ => format!("{} {}/{} · ", r.status.as_str(), t.n, r.total.max(t.n)),
+            };
+            (
+                i,
+                t,
+                format!("#{:<3} {status}{}", i + 1, labels::title(s, i)),
+            )
+        })
+        .collect();
     let name = shown
         .iter()
-        .map(|r| label(r).chars().count())
+        .map(|(_, _, label)| label.chars().count())
         .max()
         .unwrap_or(0)
         .min(room);
-    for r in shown {
-        let (full, rest) = bar(rate(r), 10);
-        let t = Tally {
-            n: r.finished,
-            c: r.passed,
-        };
+    for &(i, t, ref label) in &shown {
+        let (full, rest) = bar(t.rate(), 10);
         out.push(vec![
-            (format!("{} ", pad(&label(r), name)), ink.ink),
+            (format!("{} ", pad(label, name)), ink.ink),
             (full, ink.pass),
             (rest, ink.muted),
-            (format!("{:>5}", percent(rate(r))), ink.ink),
+            (format!("{:>5}", percent(t.rate())), ink.ink),
             (format!("{:>9}", ratio(t)), ink.muted),
-            (format!("{:>9}", money(r.cost_usd)), ink.muted),
+            (format!("{:>9}", money(runs[i].cost_usd)), ink.muted),
         ]);
-    }
-    if ranked.len() > shown.len() {
-        let more = ranked.len() - shown.len();
-        out.push(vec![(format!("{more} more"), ink.muted)]);
     }
     out
 }
@@ -633,7 +767,7 @@ fn beside(left: Vec<Line>, right: Vec<Line>, at: usize) -> Vec<Line> {
 mod tests {
     use super::*;
     use crate::charts::tests::{INK, field, model};
-    use tb_core::TrialStatus;
+    use tb_core::{RunSummary, TrialStatus};
 
     fn page(
         trials: &[TrialRecord],
@@ -644,15 +778,25 @@ mod tests {
         height: usize,
         kitty: bool,
     ) -> Vec<Line> {
-        configured(
-            trials,
-            runs,
-            known,
-            ink,
-            (width, height),
-            kitty,
-            &Options::default(),
-        )
+        let mut s = State::default();
+        s.kitty = kitty;
+        s.data.suites = known.clone();
+        s.data.runs.push(RunSummary {
+            run_id: "field".into(),
+            passed: trials
+                .iter()
+                .filter(|t| t.status == TrialStatus::Passed)
+                .count() as u64,
+            ..Default::default()
+        });
+        s.data.trials.insert("field".into(), trials.to_vec());
+        s.data.runs.extend_from_slice(runs);
+        if !runs.is_empty() {
+            let mut rows = model("nightly", 7, 0.1);
+            rows.extend(model("nightly", 7, 0.1));
+            s.data.trials.insert("nightly".into(), rows);
+        }
+        configured(&s, ink, width, height)
     }
 
     fn text(lines: &[Line]) -> String {
@@ -666,6 +810,7 @@ mod tests {
     fn runs() -> Vec<RunSummary> {
         vec![
             RunSummary {
+                run_id: "nightly".into(),
                 name: "nightly".into(),
                 total: 20,
                 finished: 20,
@@ -695,20 +840,101 @@ mod tests {
                 .iter()
                 .all(|c| c.tasks.len() == 1 && c.tasks.contains_key("sys/a"))
         );
-        for (width, height) in [(96, 28), (120, 36)] {
-            let lines = configured(
-                &field(),
-                &[],
-                &HashMap::new(),
-                INK,
-                (width, height),
-                false,
-                &opts,
-            );
+        for (width, height) in [(92, 25), (116, 33)] {
+            let mut s = State::default();
+            s.data.runs.push(RunSummary {
+                status: tb_core::RunStatus::Completed,
+                total: field().len() as u64,
+                ..Default::default()
+            });
+            s.data.trials.insert(String::new(), field());
+            s.plot = opts.clone();
+            let lines = configured(&s, INK, width, height);
             let shown = text(&lines[..height.min(lines.len())]);
             assert!(shown.contains("● frontier") && shown.contains("s sys"));
+            assert!(
+                shown.contains("Best pass@1 (task mean): opus")
+                    && shown.contains("Lowest $/attempt: haiku"),
+                "{shown}"
+            );
             assert!(!shown.contains("95% Wilson"));
         }
+    }
+
+    #[test]
+    fn single_point_keeps_suites_and_scroll_position_visible() {
+        let mut s = State::default();
+        s.data.runs.push(RunSummary {
+            run_id: "partial".into(),
+            total: 12,
+            status: tb_core::RunStatus::Cancelled,
+            ..Default::default()
+        });
+        s.data
+            .trials
+            .insert("partial".into(), model("flash", 7, 0.1));
+        for (width, height) in [(92, 24), (116, 32)] {
+            s.row = 0;
+            let first = text(&render(&s, width, height));
+            for label in [
+                "task mean",
+                "attempts",
+                "pass rate by suite",
+                "provisional",
+                "◌ partial",
+                "2/2 tasks",
+            ] {
+                assert!(first.contains(label), "{first}");
+            }
+            assert!(!first.contains("Best ") && !first.contains("● frontier"));
+            s.row = max_row(&s, width, height);
+            let last = text(&render(&s, width, height));
+            assert!(last.contains("cancelled 10/12"), "{last}");
+            assert_eq!(first.contains("j/k scroll"), s.row > 0);
+            assert_eq!(last.contains("j/k scroll"), s.row > 0);
+        }
+    }
+
+    #[test]
+    fn only_complete_points_can_lead_and_every_scored_run_is_reachable() {
+        let mut s = State::default();
+        for i in 0..14 {
+            let run_id = format!("run{i}");
+            let mut trials = model(
+                if i == 0 { "fast" } else { "full" },
+                if i == 0 { 10 } else { 5 },
+                0.1,
+            );
+            if i > 1 {
+                for t in &mut trials {
+                    t.task_id = "other".into();
+                }
+            }
+            s.data.trials.insert(run_id.clone(), trials);
+            s.data.runs.push(RunSummary {
+                run_id,
+                status: if i == 0 {
+                    tb_core::RunStatus::Cancelled
+                } else {
+                    tb_core::RunStatus::Completed
+                },
+                total: 10,
+                ..Default::default()
+            });
+        }
+        let shown = text(&configured(&s, INK, 92, 25));
+        assert!(
+            shown.contains("12 nonmatching runs excluded") && shown.contains("#14 "),
+            "{shown}"
+        );
+        let headline = shown
+            .lines()
+            .find(|l| l.contains("only complete point"))
+            .unwrap();
+        assert!(
+            headline.contains("full #2") && !headline.contains("fast"),
+            "{headline}"
+        );
     }
 
     #[test]
@@ -741,6 +967,7 @@ mod tests {
             "latency",
             "nightly",
             "14/20",
+            "1 unscored hidden",
             "p90",
             "@5 ",
             "^5 ",

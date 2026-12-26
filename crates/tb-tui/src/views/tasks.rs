@@ -1,10 +1,11 @@
+use super::matrix::{Row, char_cols, cols, duration, fit, printable, rule, window};
 use crate::{
     app::{Line, State},
-    charts::{clip_text, verdict},
+    charts::verdict,
     client::Command,
 };
 use opentui::prelude::{KeyCode, KeyEvent};
-use std::collections::HashMap;
+use std::{cell::Cell, collections::HashMap};
 use tb_core::{CheckTasksRequest, MineDraftRequest, MineSessionSummary, MineSessionsQuery};
 
 #[derive(Default)]
@@ -16,11 +17,18 @@ pub(crate) struct Options {
     query: MineSessionsQuery,
     edit: Option<Filter>,
     dialog: Option<Dialog>,
+    reader: Option<Reader>,
+}
+
+struct Reader {
+    id: String,
+    text: String,
+    offset: Cell<usize>,
 }
 
 enum Dialog {
     Check(CheckTasksRequest),
-    Draft(MineDraftRequest),
+    Draft(MineDraftRequest, String),
 }
 
 struct Filter {
@@ -121,7 +129,10 @@ fn ranked(s: &State) -> Vec<&MineSessionSummary> {
 }
 
 pub(crate) fn modal(s: &State) -> bool {
-    s.catalog.dialog.is_some() || s.catalog.edit.is_some()
+    s.catalog.dialog.is_some() || s.catalog.edit.is_some() || s.catalog.reader.is_some()
+}
+pub(crate) fn reading(s: &State) -> bool {
+    s.catalog.reader.is_some()
 }
 pub(crate) fn len(s: &State) -> usize {
     if s.catalog.mine {
@@ -160,10 +171,25 @@ fn draft(session: &MineSessionSummary) -> MineDraftRequest {
 }
 
 fn online(s: &State) -> bool {
-    !s.offline && !s.demo && s.tx.as_ref().is_some_and(|tx| !tx.is_closed())
+    !s.offline && !s.demo && !s.data.from_disk && s.tx.as_ref().is_some_and(|tx| !tx.is_closed())
 }
 
 pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
+    if let Some(reader) = &s.catalog.reader {
+        let at = reader.offset.get();
+        if key.matches("escape") || key.matches("i") {
+            s.catalog.reader = None;
+        } else if key.matches("j") || key.matches("down") {
+            reader.offset.set(at.saturating_add(1));
+        } else if key.matches("k") || key.matches("up") {
+            reader.offset.set(at.saturating_sub(1));
+        } else if key.matches("shift+g") {
+            reader.offset.set(usize::MAX);
+        } else if key.matches("g") {
+            reader.offset.set(0);
+        }
+        return true;
+    }
     if let Some(mut dialog) = s.catalog.dialog.take() {
         if key.matches("escape") {
             return true;
@@ -172,7 +198,7 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
             if online(s) {
                 let (cmd, msg) = match dialog {
                     Dialog::Check(req) => (Command::Check(req), "Checking task…"),
-                    Dialog::Draft(req) => (Command::Draft(req), "Drafting task…"),
+                    Dialog::Draft(req, _) => (Command::Draft(req), "Drafting task…"),
                 };
                 s.send(cmd);
                 s.catalog.message = Some(msg.into());
@@ -221,7 +247,11 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
             });
             return true;
         } else if key.matches("d") {
-            s.catalog.dialog = ranked(s).get(s.row).map(|t| Dialog::Draft(draft(t)));
+            if online(s) {
+                s.catalog.dialog = ranked(s)
+                    .get(s.row)
+                    .map(|t| Dialog::Draft(draft(t), t.title.clone()));
+            }
             return true;
         } else {
             return false;
@@ -243,7 +273,21 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
             .filter_map(|id| s.data.task_tags.get(id))
             .flatten();
         s.catalog.tag = cycle(tags, s.catalog.tag.as_deref());
+    } else if key.matches("i") {
+        if let Some(id) = selected(s)
+            && let Some(text) = instruction(s, id)
+        {
+            s.catalog.reader = Some(Reader {
+                id: id.into(),
+                text: text.into(),
+                offset: Cell::new(0),
+            });
+        }
+        return true;
     } else if key.matches("c") {
+        if !online(s) {
+            return true;
+        }
         s.catalog.dialog = selected(s).map(|id| {
             Dialog::Check(CheckTasksRequest {
                 tasks: vec![id.into()],
@@ -264,98 +308,285 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
     true
 }
 
+fn instruction<'a>(s: &'a State, id: &str) -> Option<&'a str> {
+    let spec = s.data.task_details.get(id)?;
+    (!spec.instruction.trim().is_empty()).then_some(&spec.instruction)
+}
+
+fn read_instruction(s: &State, reader: &Reader, width: usize, height: usize) -> Vec<Line> {
+    let p = s.palette();
+    let mut body = Vec::new();
+    for paragraph in reader.text.lines() {
+        let clean: String = printable(paragraph).collect();
+        let mut rest = clean.as_str();
+        while !rest.is_empty() {
+            let mut used = 0;
+            let mut space = None;
+            let mut end = rest.len();
+            for (i, c) in rest.char_indices() {
+                used += char_cols(c);
+                if used > width && i != 0 {
+                    end = space.unwrap_or(i);
+                    break;
+                }
+                if c.is_whitespace() {
+                    space = Some(i + c.len_utf8());
+                }
+            }
+            body.push(rest[..end].to_owned());
+            rest = &rest[end..];
+        }
+        if clean.is_empty() {
+            body.push(String::new());
+        }
+    }
+    let room = height.saturating_sub(3);
+    let first = reader.offset.get().min(body.len().saturating_sub(room));
+    reader.offset.set(first);
+    let mut lines = vec![
+        vec![
+            ("Instruction   ".into(), p.muted),
+            (reader.id.clone(), p.accent),
+        ],
+        Row::new(width, p.muted)
+            .put("j/k scroll   g/G top/end   i or Esc back", p.muted)
+            .right(
+                &format!(
+                    "{}–{} of {}",
+                    first + 1,
+                    (first + room).min(body.len()),
+                    body.len()
+                ),
+                p.muted,
+            )
+            .done(),
+        rule(width, p.muted),
+    ];
+    lines.extend(
+        body.into_iter()
+            .skip(first)
+            .take(room)
+            .map(|line| vec![(line, p.ink)]),
+    );
+    lines
+}
+
+fn preview(text: &str, width: usize, limit: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    if limit == 0 {
+        return lines;
+    }
+    for paragraph in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let clean: String = printable(paragraph)
+            .take((width + 1) * (limit + 1))
+            .collect();
+        let mut line = String::new();
+        for word in clean.split_whitespace() {
+            if lines.len() == limit {
+                let last = &mut lines[limit - 1];
+                *last = fit(&format!("{last}…"), width);
+                return lines;
+            }
+            if !line.is_empty() && cols(&line) + 1 + cols(word) > width {
+                if lines.len() + 1 == limit {
+                    line.push('…');
+                    lines.push(fit(&line, width));
+                    return lines;
+                }
+                lines.push(fit(&line, width));
+                line.clear();
+            }
+            if !line.is_empty() {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+        if !line.is_empty() {
+            lines.push(fit(&line, width));
+        }
+    }
+    lines
+}
+
 fn mine(s: &State, width: usize, height: usize) -> Vec<Line> {
     let p = s.palette();
     let sessions = ranked(s);
-    let mut lines = vec![vec![
-        ("    #  score  calls  retries   ".into(), p.muted),
-        (format!("{} ranked sessions", sessions.len()), p.ink),
-    ]];
-    if sessions.is_empty() {
-        lines.push(vec![("No matching sessions.".into(), p.muted)]);
-        return lines;
+    let Some(t) = sessions.get(s.row) else {
+        let hint = if s.catalog.query.min_score.is_some() {
+            "No matching sessions. Press s to lower the minimum score."
+        } else if online(s) {
+            "No sessions found. Tab returns to Tasks."
+        } else {
+            "No sessions cached. Connect to tbd to scan OpenCode sessions."
+        };
+        return vec![vec![(hint.into(), p.muted)]];
+    };
+    let domain = width.saturating_sub(36);
+    let mut lines = vec![
+        Row::new(width, p.muted)
+            .put(&format!("  Score   Session ({})", sessions.len()), p.muted)
+            .to(domain)
+            .put("Domain", p.muted)
+            .right("Calls  Retries", p.muted)
+            .done(),
+    ];
+    let room = height.saturating_sub(9).max(1);
+    for i in window(s.row, sessions.len(), room) {
+        let item = sessions[i];
+        let (mark, ink) = if i == s.row {
+            ("› ", p.accent)
+        } else {
+            ("  ", p.ink)
+        };
+        let tag = item
+            .tags
+            .iter()
+            .find(|tag| *tag != "subagents")
+            .map_or("–", String::as_str);
+        lines.push(
+            Row::new(width, p.muted)
+                .put(&format!("{mark}{:5.1}   ", item.score), ink)
+                .put(&fit(&item.title, domain.saturating_sub(12)), ink)
+                .to(domain)
+                .put(&fit(tag, 16), p.muted)
+                .right(
+                    &format!("{:>5}  {:>7}", item.tool_calls, item.retries),
+                    p.ink,
+                )
+                .done(),
+        );
     }
-    let room = height.saturating_sub(4);
-    let first = s
-        .row
-        .saturating_sub(room / 2)
-        .min(sessions.len().saturating_sub(room));
-    for (i, t) in sessions.iter().enumerate().skip(first).take(room) {
-        let mark = if i == s.row { "›" } else { " " };
+    lines.push(rule(width, p.muted));
+    lines.extend(
+        preview(&t.title, width, 2)
+            .into_iter()
+            .map(|line| vec![(line, p.accent)]),
+    );
+    lines.push(vec![
+        (format!("Why {:.1}   ", t.score), p.ink),
+        (
+            format!(
+                "{} tool calls   {} retries   {}",
+                t.tool_calls,
+                t.retries,
+                duration(t.duration_ms)
+            ),
+            p.ink,
+        ),
+        (
+            if t.tags.iter().any(|tag| tag == "subagents") {
+                "   used subagents"
+            } else {
+                ""
+            }
+            .into(),
+            p.accent,
+        ),
+    ]);
+    let domains = t
+        .tags
+        .iter()
+        .filter(|tag| *tag != "subagents")
+        .map(String::as_str)
+        .collect::<Vec<_>>();
+    if !domains.is_empty() {
+        let priority = domains
+            .iter()
+            .any(|tag| matches!(*tag, "debug" | "perf" | "git-review"));
         lines.push(vec![
+            ("Domain match   ".into(), p.muted),
+            (domains.join(" · "), p.ink),
             (
-                format!(
-                    "{mark} {:>3}  {:>5.1}  {:>5}  {:>7}   ",
-                    i + 1,
-                    t.score,
-                    t.tool_calls,
-                    t.retries
-                ),
-                p.muted,
-            ),
-            (
-                clip_text(&t.title, width.saturating_sub(31)),
-                if i == s.row { p.accent } else { p.ink },
+                if priority { "   extra weight" } else { "" }.into(),
+                p.accent,
             ),
         ]);
     }
-    if let Some(t) = sessions.get(s.row) {
-        lines.extend([
-            vec![],
-            vec![(clip_text(&t.session_id, width), p.ink)],
-            vec![(clip_text(&t.tags.join("  "), width), p.muted)],
-        ]);
+    lines.push(vec![(
+        "Longer sessions and more tool activity raise the score, with diminishing returns.".into(),
+        p.muted,
+    )]);
+    if t.tags.iter().any(|tag| tag == "subagents") {
+        lines.push(vec![(
+            "Delegating work to subagents also raises the score.".into(),
+            p.muted,
+        )]);
     }
+    lines.push(vec![(
+        format!("{}   {}", t.session_id, t.directory.display()),
+        p.muted,
+    )]);
     lines
 }
 
 pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     let p = s.palette();
     let o = &s.catalog;
-    let mut lines = if let Some(dialog) = &o.dialog {
-        let (name, options) = match dialog {
+    let mut lines = if let Some(reader) = &o.reader {
+        read_instruction(s, reader, width, height)
+    } else if let Some(dialog) = &o.dialog {
+        let mut lines = match dialog {
             Dialog::Check(req) => {
                 let flag = |b| if b { "on" } else { "off" };
-                (
-                    format!("Check   {}", req.tasks[0]),
-                    format!(
-                        "lint   o oracle + mutants {}   n noop {}   e engine {}",
-                        flag(req.oracle),
-                        flag(req.noop),
-                        req.engine.as_deref().unwrap_or("default")
-                    ),
-                )
+                vec![
+                    vec![(format!("Check   {}", req.tasks[0]), p.ink)],
+                    vec![],
+                    vec![("  Lint               always".into(), p.muted)],
+                    vec![
+                        ("o Oracle + mutants   ".into(), p.ink),
+                        (flag(req.oracle).into(), p.accent),
+                    ],
+                    vec![
+                        ("n Noop               ".into(), p.ink),
+                        (flag(req.noop).into(), p.accent),
+                    ],
+                    vec![
+                        ("e Engine             ".into(), p.ink),
+                        (req.engine.as_deref().unwrap_or("default").into(), p.accent),
+                    ],
+                ]
             }
-            Dialog::Draft(req) => (
-                format!("Draft   {}", req.session_id),
-                format!("Create {}", req.output_dir.display()),
-            ),
+            Dialog::Draft(req, title) => vec![
+                vec![(format!("Draft   {title}"), p.ink)],
+                vec![(req.session_id.clone(), p.muted)],
+                vec![],
+                vec![(format!("Create {}", req.output_dir.display()), p.accent)],
+            ],
         };
-        vec![
-            vec![(name, p.ink)],
-            vec![],
-            vec![(options, p.accent)],
+        lines.extend([
             vec![],
             vec![(
                 if online(s) {
-                    "Enter confirm    Esc cancel"
+                    "Enter confirm"
                 } else {
-                    "Live daemon required    Esc cancel"
+                    "Live daemon required"
                 }
                 .into(),
                 p.muted,
             )],
-        ]
+        ]);
+        lines
     } else {
-        let controls = if o.mine {
+        let actions = if !online(s) || s.row >= len(s) {
+            ""
+        } else if o.mine {
+            "d Draft    "
+        } else {
+            "n Run   c Check    "
+        };
+        let controls = if o.mine && s.data.sessions.is_empty() && o.query.min_score.is_none()
+            || !o.mine && s.data.tasks.is_empty()
+        {
+            String::new()
+        } else if o.mine {
             format!(
-                "s min score {}   l limit {}   d draft",
+                "{actions}s Min score {}   l Limit {}",
                 o.query.min_score.unwrap_or_default(),
                 o.query.limit.unwrap_or(50)
             )
         } else {
             format!(
-                "s suite {}   t tag {}   c check",
+                "{actions}s Suite {}   t Tag {}",
                 o.suite.as_deref().unwrap_or("all"),
                 o.tag.as_deref().unwrap_or("all")
             )
@@ -369,7 +600,8 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
                 if o.mine { " [Mine]" } else { "  Mine " }.into(),
                 if o.mine { p.accent } else { p.muted },
             ),
-            (format!("   Tab switch     {controls}"), p.muted),
+            ("   Tab switch    ".into(), p.muted),
+            (controls, p.ink),
         ]];
         if let Some(edit) = &o.edit {
             let label = if edit.score {
@@ -384,7 +616,14 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
         } else if let Some(msg) = &o.message {
             lines.push(vec![(msg.clone(), p.ink)]);
         }
-        lines.push(vec![]);
+        if !online(s) && o.message.is_none() && o.edit.is_none() {
+            lines.push(vec![(
+                "Read only. Connect to a live daemon to make changes.".into(),
+                p.muted,
+            )]);
+        } else if lines.len() == 1 {
+            lines.push(vec![]);
+        }
         let room = height.saturating_sub(lines.len());
         lines.extend(if o.mine {
             mine(s, width, room)
@@ -410,130 +649,268 @@ fn engines(s: &State, width: usize) -> Line {
     if engines.is_empty() {
         return vec![("engine status unavailable".into(), p.muted)];
     }
-    let mut line = vec![("engines".into(), p.muted)];
+    let mut ready = Vec::new();
+    let mut down = Vec::new();
+    let mut unconfigured = Vec::new();
     for e in engines {
-        let (mark, color) = if e.available {
-            ("●", p.pass)
+        let error = e.error.as_deref().unwrap_or_default();
+        if e.available {
+            ready.push(e.kind.as_str());
+        } else if matches!(
+            (e.kind.as_str(), error),
+            (
+                "ssh",
+                "invalid SSH host \"\"" | "no hosts configured" | "not configured"
+            ) | ("plugin", "not configured")
+        ) || e.kind == "plugin"
+            && error
+                .starts_with("could not start plugin tb-engine-plugin: No such file or directory")
+        {
+            unconfigured.push(e.kind.as_str());
         } else {
-            ("○", p.muted)
-        };
-        line.push((format!("   {mark} "), color));
-        line.push((e.kind.clone(), if e.available { p.ink } else { p.muted }));
-        if e.active > 0 {
-            line.push((format!(" {} active", e.active), p.muted));
+            down.push(e.kind.as_str());
         }
     }
-    if line
-        .iter()
-        .map(|(text, _)| text.chars().count())
-        .sum::<usize>()
-        > width
-    {
-        let ready = engines.iter().filter(|e| e.available).count();
-        return vec![(format!("{ready}/{} engines ready", engines.len()), p.muted)];
+    let mut line = Row::new(width, p.muted);
+    for (label, names, ink) in [
+        ("Ready", ready, p.pass),
+        ("Down", down, p.fail),
+        ("Unconfigured", unconfigured, p.muted),
+    ] {
+        if !names.is_empty() {
+            if line.used() > 0 {
+                line.put("   ", p.muted);
+            }
+            line.put(label, ink)
+                .put(" ", p.muted)
+                .put(&names.join(", "), p.ink);
+        }
     }
-    line
+    let active: u64 = engines.iter().map(|e| e.active).sum();
+    let activity = format!("{active} active");
+    if active > 0 && line.used() + activity.len() + 2 <= width {
+        line.right(&activity, p.muted);
+    }
+    line.done()
+}
+
+#[derive(Default)]
+struct Score {
+    latest: usize,
+    passed: usize,
+    total: usize,
+}
+
+impl Score {
+    fn record(&mut self, index: usize, pass: bool) {
+        if self.total == 0 {
+            self.latest = index;
+        }
+        if self.latest == index {
+            self.passed += usize::from(pass);
+            self.total += 1;
+        }
+    }
+
+    fn reference(&self) -> String {
+        if self.total == 0 {
+            "—".into()
+        } else {
+            format!("{}/{} passed", self.passed, self.total)
+        }
+    }
+}
+
+#[derive(Default)]
+struct History {
+    model: Score,
+    oracle: Score,
+    noop: Score,
+    cancelled: Option<usize>,
+    last_seen: Option<usize>,
+    runs: usize,
+}
+
+pub(crate) fn latest_scored(s: &State, id: &str) -> Option<usize> {
+    let scores = history(s);
+    let task = scores.get(id)?;
+    (task.runs > 0).then_some(task.model.latest)
+}
+
+fn history(s: &State) -> HashMap<&str, History> {
+    let mut scores = HashMap::new();
+    // Runs are newest first. Count each scored run once, even for matrices.
+    for (index, run) in s.data.runs.iter().enumerate() {
+        for trial in s.records(index) {
+            let history = scores
+                .entry(trial.task_id.as_str())
+                .or_insert_with(History::default);
+            let reference = match trial.harness.as_str() {
+                "oracle" => Some(&mut history.oracle),
+                "noop" => Some(&mut history.noop),
+                _ => None,
+            };
+            if let Some(score) = reference {
+                if let Some(pass) = verdict(trial) {
+                    score.record(index, pass);
+                }
+                continue;
+            }
+            if run.status == tb_core::RunStatus::Cancelled {
+                history.cancelled.get_or_insert(index);
+            }
+            let Some(pass) = verdict(trial) else { continue };
+            if history.last_seen != Some(index) {
+                history.runs += 1;
+                history.last_seen = Some(index);
+            }
+            history.model.record(index, pass);
+        }
+    }
+    scores
 }
 
 fn catalog(s: &State, width: usize, height: usize) -> Vec<Line> {
     let p = s.palette();
     let tasks: Vec<_> = filtered(s).collect();
-    let suite = |i: usize| {
-        s.data
-            .suites
-            .get(tasks[i])
-            .map_or("ungrouped", String::as_str)
+    let Some(&id) = tasks.get(s.row) else {
+        let hint = if s.data.tasks.is_empty() {
+            "No tasks discovered. Check the daemon’s benchmark directories."
+        } else {
+            "No matching tasks. Cycle s Suite or t Tag to change filters."
+        };
+        return vec![vec![(hint.into(), p.muted)], vec![], engines(s, width)];
     };
-    let mut lines = Vec::new();
-    if tasks.is_empty() {
-        lines.push(vec![("no tasks discovered".into(), p.muted)]);
-    } else {
-        let mut scores = HashMap::new();
-        for trial in s.trials() {
-            if let Some(pass) = verdict(trial) {
-                let (passed, total) = scores.entry(&trial.task_id).or_insert((0usize, 0usize));
-                *passed += usize::from(pass);
-                *total += 1;
-            }
-        }
-        let show_scores = width >= 36 && s.run < s.data.runs.len();
-        let col = width.min(64).saturating_sub(16);
-        if height >= 6 {
-            let count = format!(
-                "{} task{}",
-                tasks.len(),
-                if tasks.len() == 1 { "" } else { "s" }
-            );
-            let available = width.min(64).saturating_sub(count.len());
-            let mut header = vec![(count, p.ink)];
-            if show_scores {
-                let name = clip_text(&s.data.runs[s.run].name, available.saturating_sub(2));
-                header.push((format!("{name:>available$}"), p.muted));
-            }
-            lines.extend([header, vec![]]);
-        }
-
-        // Budget backwards in task indices, reserving a heading even for a partial suite.
-        let room = (height - lines.len()).saturating_sub(if height >= 6 { 2 } else { 0 });
-        let spaced = tasks.len() < room
-            && tasks.len()
-                + 1
-                + 2 * (1..tasks.len())
-                    .filter(|&i| suite(i - 1) != suite(i))
-                    .count()
-                <= room;
-        let selected = s.row.min(tasks.len() - 1);
-        let mut start = selected;
-        let mut used = 2;
-        while start > 0 {
-            used += 1 + usize::from(suite(start - 1) != suite(start));
-            if used > room {
-                break;
-            }
-            start -= 1;
-        }
-        let end = lines.len() + room;
-        for (i, &task) in tasks.iter().enumerate().skip(start) {
-            if lines.len() >= end {
-                break;
-            }
-            if room >= 2 && (i == start || suite(i) != suite(i - 1)) {
-                if lines.len() + 1 == end {
-                    break;
-                }
-                if spaced && i > start {
-                    lines.push(vec![]);
-                }
-                lines.push(vec![(clip_text(suite(i), width), p.muted)]);
-            }
-            let (mark, color) = if i == selected {
-                ("› ", p.accent)
+    let scores = history(s);
+    let suite = width.saturating_sub(56).max(16);
+    let difficulty = suite + 17;
+    let mut lines = vec![
+        Row::new(width, p.muted)
+            .put(&format!("  Task ({})", tasks.len()), p.muted)
+            .to(suite)
+            .put("Suite", p.muted)
+            .to(difficulty)
+            .put("Difficulty", p.muted)
+            .right("Mutants  Latest pass  Runs", p.muted)
+            .done(),
+    ];
+    let room = height
+        .saturating_sub(if height >= 22 { 11 } else { 9 })
+        .max(1);
+    for i in window(s.row, tasks.len(), room) {
+        let task = tasks[i];
+        let spec = s.data.task_details.get(task);
+        let group = s.data.suites.get(task).map_or("–", String::as_str);
+        let level = spec.and_then(|t| t.difficulty.as_deref()).unwrap_or("–");
+        let mutants = spec.map_or_else(|| "–".into(), |t| t.config.mutants.len().to_string());
+        let (mark, ink) = if i == s.row {
+            ("› ", p.accent)
+        } else {
+            ("  ", p.ink)
+        };
+        let mut row = Row::new(width, p.muted);
+        row.put(mark, ink)
+            .put(&fit(task, suite - 4), ink)
+            .to(suite)
+            .put(&fit(group, 15), p.muted)
+            .to(difficulty)
+            .put(&fit(level, 11), p.muted)
+            .to(difficulty + 13)
+            .put(&format!("{mutants:>7}"), p.ink);
+        if let Some(history) = scores.get(task.as_str()).filter(|h| h.runs > 0) {
+            let score = &history.model;
+            let color = if score.passed == score.total {
+                p.pass
+            } else if score.passed == 0 {
+                p.fail
             } else {
-                ("  ", p.ink)
+                p.warn
             };
-            let name = clip_text(
-                task,
-                (if show_scores { col } else { width }).saturating_sub(2),
+            let rate = score.passed as f64 * 100. / score.total as f64;
+            row.put(&format!("{rate:>12.0}%"), color)
+                .put(&format!("{:>6}", history.runs), p.ink);
+        } else {
+            row.right("–     0", p.muted);
+        }
+        lines.push(row.done());
+    }
+    lines.push(rule(width, p.muted));
+    let hint = if instruction(s, id).is_some() {
+        "i Expand"
+    } else {
+        ""
+    };
+    let mut header = Row::new(width, p.muted);
+    header
+        .put("Instruction   ", p.muted)
+        .put(&fit(id, width.saturating_sub(16 + hint.len())), p.accent);
+    for (i, tag) in s.data.task_tags.get(id).into_iter().flatten().enumerate() {
+        if header.used() + cols(tag) + hint.len() + 5 > width {
+            break;
+        }
+        header
+            .put(if i == 0 { "   " } else { " · " }, p.muted)
+            .put(tag, p.muted);
+    }
+    lines.push(header.right(hint, p.accent).done());
+    let detail = s.data.task_details.get(id);
+    let steps;
+    let text = match detail {
+        Some(t) if !t.instruction.trim().is_empty() => t.instruction.as_str(),
+        Some(t) if !t.config.steps.is_empty() => {
+            steps = format!(
+                "Steps: {}",
+                t.config
+                    .steps
+                    .iter()
+                    .map(|s| s.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" → ")
             );
-            let mut line = vec![(format!("{mark}{name}"), color)];
-            if show_scores && let Some((passed, total)) = scores.get(task) {
-                let score = format!("{passed}/{total} passed");
-                let pad = col + 16 - name.chars().count() - 2;
-                line.push((format!("{score:>pad$}"), p.muted));
-            }
-            if width >= 80
-                && let Some(tags) = s.data.task_tags.get(task)
-            {
-                let used: usize = line.iter().map(|(t, _)| t.chars().count()).sum();
-                line.push((" ".repeat(66usize.saturating_sub(used)), p.muted));
-                line.push((clip_text(&tags.join("  "), width - 66), p.muted));
-            }
-            lines.push(line);
+            &steps
+        }
+        Some(t) if !t.description.is_empty() => &t.description,
+        _ => "Instruction unavailable.",
+    };
+    let limit = height.saturating_sub(lines.len() + 3).min(7);
+    lines.extend(
+        preview(text, width, limit)
+            .into_iter()
+            .map(|line| vec![(line, p.ink)]),
+    );
+    let empty = History::default();
+    let history = scores.get(id.as_str()).unwrap_or(&empty);
+    let score = &history.model;
+    if history.runs > 0 {
+        lines.push(vec![
+            ("Latest scored   ".into(), p.muted),
+            (format!("{}/{} passed   ", score.passed, score.total), p.ink),
+            (crate::labels::title(s, score.latest), p.muted),
+        ]);
+    } else {
+        lines.push(vec![("No scored runs in loaded history.".into(), p.muted)]);
+    }
+    let mut checks = vec![
+        ("Oracle ".into(), p.muted),
+        (history.oracle.reference(), p.ink),
+        ("   Noop ".into(), p.muted),
+        (history.noop.reference(), p.ink),
+    ];
+    if let Some(index) = history.cancelled {
+        let status = if history.runs == 0 {
+            "Cancelled run · 0 scored for this task"
+        } else if index < score.latest {
+            "Newer run cancelled · 0 scored for this task"
+        } else if index == score.latest {
+            "Scored before cancellation"
+        } else {
+            ""
+        };
+        if !status.is_empty() {
+            checks.push((format!("   {status}"), p.warn));
         }
     }
-    if lines.len() + 2 <= height {
-        lines.extend([vec![], engines(s, width)]);
-    }
+    lines.extend([checks, engines(s, width)]);
     lines.truncate(height);
     lines
 }
@@ -541,6 +918,157 @@ fn catalog(s: &State, width: usize, height: usize) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn newest_scored_run_ignores_live_attempts_and_counts_runs_once() {
+        use tb_core::TrialStatus::{Cancelled, Failed, Passed, RunningAgent};
+        let mut s = State::default();
+        for (run, statuses) in [
+            ("active", vec![RunningAgent, Cancelled]),
+            ("recent", vec![Passed, Failed, RunningAgent]),
+            ("old", vec![Passed, Passed]),
+        ] {
+            s.data.runs.push(tb_core::RunSummary {
+                run_id: run.into(),
+                ..Default::default()
+            });
+            s.data.trials.insert(
+                run.into(),
+                statuses
+                    .into_iter()
+                    .map(|status| tb_core::TrialRecord {
+                        task_id: "a".into(),
+                        status,
+                        ..Default::default()
+                    })
+                    .collect(),
+            );
+        }
+        let h = &history(&s)["a"];
+        assert_eq!(
+            (h.model.latest, h.model.passed, h.model.total, h.runs),
+            (1, 1, 2, 2)
+        );
+        assert_eq!(h.cancelled, None);
+        s.data.runs[0].status = tb_core::RunStatus::Cancelled;
+        s.data.tasks.push("a".into());
+        let frame = catalog(&s, 92, 21)
+            .into_iter()
+            .flatten()
+            .map(|(text, _)| text)
+            .collect::<String>();
+        assert!(frame.contains("Oracle —   Noop —   Newer run cancelled"));
+        s.data.trials.get_mut("recent").unwrap()[0].harness = "oracle".into();
+        let h = &history(&s)["a"];
+        assert_eq!(h.oracle.reference(), "1/1 passed");
+        assert_eq!((h.model.passed, h.model.total), (0, 1));
+    }
+
+    #[test]
+    fn unavailable_is_not_always_unconfigured() {
+        let mut s = State::default();
+        for (kind, error) in [
+            ("ssh", "invalid SSH host \"\""),
+            (
+                "plugin",
+                "could not start plugin tb-engine-plugin: No such file or directory (os error 2)",
+            ),
+            ("docker", "permission denied"),
+            ("harbor", "engine health check timed out"),
+        ] {
+            s.data.engines.push(tb_core::EngineStatus {
+                kind: kind.into(),
+                error: Some(error.into()),
+                ..Default::default()
+            });
+        }
+        let frame = engines(&s, 92)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect::<String>();
+        assert_eq!(frame, "Down docker, harbor   Unconfigured ssh, plugin");
+    }
+
+    #[test]
+    fn preview_preserves_paragraphs_and_marks_truncation() {
+        assert_eq!(
+            preview("do this\n\nthen  this\nand more", 12, 2),
+            ["do this", "then this…"]
+        );
+        assert_eq!(preview("one two three", 8, 1), ["one two…"]);
+    }
+
+    #[test]
+    fn reader_reaches_the_last_line_and_keeps_long_tokens() {
+        let s = State::default();
+        let reader = Reader {
+            id: "test".into(),
+            text: format!("{}\n\nend", "x".repeat(180)),
+            offset: Cell::new(usize::MAX),
+        };
+        let lines = read_instruction(&s, &reader, 80, 6);
+        assert_eq!(reader.offset.get(), 2);
+        assert_eq!(lines[3][0].0, "x".repeat(20));
+        assert_eq!(lines[5][0].0, "end");
+    }
+
+    #[test]
+    fn empty_and_offline_views_hide_actions() {
+        let mut s = State::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        s.tx = Some(tx);
+        for offline in [false, true] {
+            s.offline = offline;
+            if offline {
+                s.data.tasks.push("test".into());
+                s.data.sessions.push(MineSessionSummary::default());
+            }
+            for mine in [false, true] {
+                s.catalog.mine = mine;
+                let frame = render(&s, 92, 23)
+                    .into_iter()
+                    .flatten()
+                    .map(|(t, _)| t)
+                    .collect::<String>();
+                for action in ["n Run", "c Check", "d Draft"] {
+                    assert!(!frame.contains(action), "{frame}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn session_signals_and_action_fit_both_widths() {
+        let mut s = State::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        s.tx = Some(tx);
+        s.catalog.mine = true;
+        s.data.sessions.push(MineSessionSummary {
+            title: "fix crash".into(),
+            tags: vec!["subagents".into(), "debug".into()],
+            score: 91.,
+            tool_calls: 32,
+            retries: 4,
+            ..Default::default()
+        });
+        for (w, h) in [(92, 23), (116, 31)] {
+            let frame = render(&s, w, h)
+                .into_iter()
+                .flatten()
+                .map(|(t, _)| t)
+                .collect::<String>();
+            for signal in [
+                "d Draft",
+                "Why 91.0",
+                "32 tool calls",
+                "4 retries",
+                "subagents",
+                "debug",
+            ] {
+                assert!(frame.contains(signal), "{frame}");
+            }
+        }
+    }
+
     #[test]
     fn mine_limits_are_checked_before_query_update() {
         let mut q = MineSessionsQuery::default();

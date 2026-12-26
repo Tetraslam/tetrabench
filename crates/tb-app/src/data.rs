@@ -126,6 +126,56 @@ impl Trial {
         self.rec.status == TrialStatus::Passed
     }
 
+    pub fn signal(&self, now: i64) -> String {
+        use TrialStatus::*;
+        match self.rec.status {
+            Passed => "passed".into(),
+            Queued => "queued".into(),
+            Cancelled => "cancelled".into(),
+            TimedOut => "timeout".into(),
+            Failed => {
+                let names = self
+                    .gates()
+                    .into_iter()
+                    .filter_map(|(name, g)| (!g.passed).then_some(name))
+                    .collect::<Vec<_>>();
+                if names.is_empty() {
+                    "failed".into()
+                } else {
+                    format!("fail: {}", names.join(", "))
+                }
+            }
+            Errored => {
+                let text = self.rec.error.as_deref().unwrap_or("").trim();
+                let line = text.lines().next().unwrap_or("");
+                if line.is_empty() {
+                    "error".into()
+                } else if let Some((end, _)) = line.char_indices().nth(72) {
+                    format!("err: {}…", &line[..end])
+                } else {
+                    format!("err: {line}")
+                }
+            }
+            Preparing | RunningAgent | Grading => {
+                let phase = match self.rec.status {
+                    Preparing => "preparing",
+                    Grading => "grading",
+                    _ => "running",
+                };
+                let elapsed = crate::ui::dur(self.elapsed_ms(now));
+                let Some(step) = self.steps.last() else {
+                    return format!("{phase} · {elapsed}");
+                };
+                let action = if self.rec.status == RunningAgent && !step_blank(step) {
+                    step.tool_name().unwrap_or_else(|| kind_label(step.kind()))
+                } else {
+                    phase
+                };
+                format!("step {} · {action} · {elapsed}", step.step_id)
+            }
+        }
+    }
+
     /// Gates in a stable order: failures first, then by name.
     pub fn gates(&self) -> Vec<(&str, &GateResult)> {
         let mut gates: Vec<(&str, &GateResult)> = self
@@ -150,16 +200,6 @@ pub struct Cell {
     pub cost_usd: f64,
 }
 
-impl Cell {
-    pub fn rate(&self) -> Option<f64> {
-        if self.scored > 0 {
-            Some(f64::from(self.passes) / f64::from(self.scored))
-        } else {
-            None
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct RunStats {
     pub trials: u64,
@@ -169,12 +209,22 @@ pub struct RunStats {
     pub tasks_passed: u64,
     /// Mean per-attempt pass rate.
     pub pass_at_1: f64,
-    pub pass_at_k: f64,
-    pub pass_pow_k: f64,
+    /// Tasks with at least k scored attempts, the denominator of both reliability estimates.
+    pub eligible_tasks: u64,
+    pub pass_at_k: Option<f64>,
+    pub pass_pow_k: Option<f64>,
     pub wilson: [f64; 2],
     pub cost_usd: f64,
     pub cost_per_task: f64,
     pub median_wall_ms: u64,
+}
+
+/// (pass@k, pass^k) for a task. Fewer than k observations cannot estimate either.
+pub fn reliability(n: u64, passed: u64, k: u64) -> Option<(f64, f64)> {
+    if k == 0 || n < k {
+        return None;
+    }
+    Some((pass_at_k(n, passed, k)?, pass_pow_k(n, passed, k)?))
 }
 
 impl Run {
@@ -244,20 +294,19 @@ impl Run {
             return s;
         }
         let k = u64::from(self.k.max(1));
-        let (mut at_k, mut pow_k, mut counted) = (0.0, 0.0, 0u64);
+        let (mut at_k, mut pow_k) = (0.0, 0.0);
         for &(n, c) in per_task.values() {
             s.tasks_passed += u64::from(c >= n.div_ceil(2));
-            let k = k.min(n);
-            if let (Some(a), Some(b)) = (pass_at_k(n, c, k), pass_pow_k(n, c, k)) {
+            if let Some((a, b)) = reliability(n, c, k) {
                 at_k += a;
                 pow_k += b;
-                counted += 1;
+                s.eligible_tasks += 1;
             }
         }
         s.pass_at_1 = s.passed as f64 / s.scored as f64;
-        if counted > 0 {
-            s.pass_at_k = at_k / counted as f64;
-            s.pass_pow_k = pow_k / counted as f64;
+        if s.eligible_tasks > 0 {
+            s.pass_at_k = Some(at_k / s.eligible_tasks as f64);
+            s.pass_pow_k = Some(pow_k / s.eligible_tasks as f64);
         }
         let ci = wilson_ci_95(s.passed, s.scored);
         s.wilson = [ci.low, ci.high];
@@ -297,6 +346,14 @@ impl TaskInfo {
     pub fn sound(&self) -> bool {
         self.oracle == Some(1.0) && self.noop == Some(0.0) && self.mutants.0 == self.mutants.1
     }
+}
+
+/// Inspection is independent of the ranked summary. A successful inspection can have no prompt.
+#[derive(Debug)]
+pub enum MineLoad {
+    Loading,
+    Loaded { retries: u64, tools: u64 },
+    Failed(String),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -558,24 +615,6 @@ impl Dataset {
 
     pub fn run_index(&self, id: &str) -> Option<usize> {
         self.runs.iter().position(|r| r.id == id)
-    }
-
-    /// The most recent earlier run on the same model, else the run before this one.
-    pub fn previous_of(&self, run: usize) -> Option<usize> {
-        let r = self.runs.get(run)?;
-        let earlier = |same_model: bool| {
-            self.runs
-                .iter()
-                .enumerate()
-                .filter(|(i, o)| {
-                    *i != run
-                        && o.started_unix <= r.started_unix
-                        && (!same_model || o.model == r.model)
-                })
-                .max_by_key(|(_, o)| o.started_unix)
-                .map(|(i, _)| i)
-        };
-        earlier(true).or_else(|| earlier(false))
     }
 }
 

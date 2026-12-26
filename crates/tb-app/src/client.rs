@@ -25,7 +25,8 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::app::{App, Conn};
 use crate::data::{
-    Dataset, EngineRow, Engines, Layer, MineSession, Reading, Run, Sandbox, Slot, TaskInfo, Trial,
+    Dataset, EngineRow, Engines, Layer, MineLoad, MineSession, Reading, Run, Sandbox, Slot,
+    TaskInfo, Trial,
 };
 use crate::views::trajectory::{self, find::Ask};
 
@@ -37,7 +38,7 @@ const DRAFT_TIMEOUT: Duration = Duration::from_secs(120);
 /// Notices a peer that vanished without closing the event stream.
 const KEEPALIVE: Duration = Duration::from_secs(15);
 /// Runs whose trials are fetched up front, so the matrix opens populated.
-const EAGER_RUNS: usize = 8;
+const EAGER_RUNS: usize = 16;
 const STEP_PAGE: usize = 1000;
 const STEP_CAP: usize = 50_000;
 /// The most hits the daemon's index returns for one query.
@@ -55,6 +56,7 @@ pub enum Req {
     /// A trial's trajectory, diff and verifier log.
     LoadTrial(String),
     Cancel(String),
+    ResumeRun(String),
     Launch(Box<RunSpec>),
     CheckTasks {
         tasks: Vec<String>,
@@ -105,6 +107,7 @@ pub enum Msg {
         retry_secs: f64,
     },
     Runs(Vec<RunSummary>),
+    SnapshotDone,
     Run(Box<RunDetail>, Vec<TrialRecord>),
     Trajectory {
         trial_id: String,
@@ -129,6 +132,7 @@ pub enum Msg {
     Sessions(u64, Vec<MineSessionSummary>),
     ScanFailed(u64, String),
     Session(Box<MineSessionDetail>),
+    SessionFailed(String, String),
     Drafted {
         session_id: String,
         result: MineDraftResponse,
@@ -585,6 +589,7 @@ impl Api {
                 .map(|r| (started(r, i64::MAX), r.run_id.clone()))
                 .collect();
             newest.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+            let listed = got.is_ok();
             self.deliver("runs", got, Msg::Runs);
             join_all(
                 newest
@@ -593,6 +598,9 @@ impl Api {
                     .map(|(_, id)| self.load_run(id)),
             )
             .await;
+            if listed {
+                self.out.send(Msg::SnapshotDone);
+            }
         };
         let tasks = async {
             let got = self.json(self.get("/api/tasks")).await;
@@ -703,16 +711,21 @@ impl Api {
             }
             Req::LoadRun(id) => self.load_run(&id).await,
             Req::LoadTrial(id) => self.load_trial(&id).await,
-            Req::Cancel(id) => {
+            Req::ResumeRun(ref id) | Req::Cancel(ref id) => {
+                let action = if matches!(req, Req::Cancel(_)) {
+                    "cancel"
+                } else {
+                    "resume"
+                };
                 let post = self
-                    .post(&format!("/api/runs/{}/cancel", enc(&id)))
+                    .post(&format!("/api/runs/{}/{action}", enc(id)))
                     .timeout(FETCH_TIMEOUT);
                 if let Err(e) = self.call(post).await {
                     self.out
-                        .send(Msg::Failed(format!("cancel {id}: {}", e.into_text())));
-                    // The window already shows it cancelled; put the truth back.
-                    self.load_run(&id).await;
+                        .send(Msg::Failed(format!("{action} {id}: {}", e.into_text())));
                 }
+                // A no-op resume emits no event. Read the authoritative state either way.
+                self.load_run(id).await;
             }
             Req::Launch(spec) => {
                 let post = self.post("/api/runs").timeout(FETCH_TIMEOUT).json(&spec);
@@ -740,9 +753,15 @@ impl Api {
             }
             Req::LoadSession(id) => {
                 let got = self
-                    .json(self.get(&format!("/api/mine/sessions/{}", enc(&id))))
+                    .json::<MineSessionDetail>(
+                        self.get(&format!("/api/mine/sessions/{}", enc(&id))),
+                    )
                     .await;
-                self.deliver(&format!("session {id}"), got, |s| Msg::Session(Box::new(s)));
+                self.out.send(match got {
+                    Ok(s) if s.session.session_id == id => Msg::Session(Box::new(s)),
+                    Ok(_) => Msg::SessionFailed(id, "tbd returned a different session".into()),
+                    Err(e) => Msg::SessionFailed(id, e.into_text()),
+                });
             }
             Req::LoadEngines => {
                 let health = async {
@@ -788,6 +807,7 @@ impl Api {
         const WHY: &str = "tbd is offline";
         self.out.send(match req {
             Req::Cancel(id) => Msg::Failed(format!("cancel {id}: {WHY}")),
+            Req::ResumeRun(id) => Msg::Failed(format!("resume {id}: {WHY}")),
             Req::Launch(_) => Msg::Failed(format!("launch: {WHY}")),
             Req::Draft(body) => Msg::Failed(format!("draft {}: {WHY}", body.session_id)),
             Req::Scan(scan) => Msg::ScanFailed(scan.id, WHY.into()),
@@ -798,7 +818,8 @@ impl Api {
                 error: WHY.into(),
             },
             Req::LoadEngines => Msg::EnginesFailed(WHY.into()),
-            Req::Refresh | Req::LoadRun(_) | Req::LoadTrial(_) | Req::LoadSession(_) => return,
+            Req::LoadSession(id) => Msg::SessionFailed(id.clone(), WHY.into()),
+            Req::Refresh | Req::LoadRun(_) | Req::LoadTrial(_) => return,
         });
     }
 }
@@ -881,7 +902,10 @@ impl SseParser {
 
 /// Folds one daemon message into the app.
 pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
-    app.data.now_unix = Utc::now().timestamp();
+    // Failed reconnects must not advance the last known snapshot or live trial clocks.
+    if !matches!(msg, Msg::Offline { .. }) && (!app.offline() || matches!(msg, Msg::Online(_))) {
+        app.data.now_unix = Utc::now().timestamp();
+    }
     match msg {
         Msg::Online(health) => online(app, health),
         Msg::Offline {
@@ -910,6 +934,22 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
                 app.send(Req::LoadRun(run.id.clone()));
             }
         }
+        Msg::SnapshotDone => {
+            let before = open_trial_id(app).cloned();
+            app.finish_initial_selection();
+            if open_trial_id(app) != before.as_ref() {
+                load_open_trial(app);
+            }
+            // Joining a running sweep mid-step: the next SSE event may be minutes away.
+            for trial in app.data.runs.iter().flat_map(|r| &r.trials) {
+                if trial.live()
+                    && !trial.steps_loaded
+                    && open_trial_id(app) != Some(&trial.rec.trial_id)
+                {
+                    app.send(Req::LoadTrial(trial.rec.trial_id.clone()));
+                }
+            }
+        }
         Msg::Run(detail, trials) => {
             reshape(app, |data| fold_run(data, *detail, trials));
             trajectory::on_run(app, tx);
@@ -930,6 +970,9 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
                 t.steps
                     .extend(streamed.into_iter().filter(|s| s.step_id > last));
                 if t.live() {
+                    if t.rec.status == TrialStatus::Preparing && !t.steps.is_empty() {
+                        t.rec.status = TrialStatus::RunningAgent;
+                    }
                     t.fold_step_metrics();
                 }
                 t.steps_loaded = true;
@@ -1022,7 +1065,6 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
                 return;
             }
             app.tasks.scanning = false;
-            app.tasks.asked = None;
             let mut old = std::mem::take(&mut app.data.sessions);
             for mut summary in summaries {
                 summary.score /= 100.0;
@@ -1034,14 +1076,38 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
                 s.drafted = app.tasks.drafted.get(&s.summary.session_id).cloned();
                 app.data.sessions.push(s);
             }
+            app.tasks.details.retain(|id, state| {
+                matches!(state, MineLoad::Loading)
+                    || app
+                        .data
+                        .sessions
+                        .iter()
+                        .any(|s| s.summary.session_id == *id)
+            });
         }
         Msg::Session(detail) => {
-            let Some(s) = session_mut(&mut app.data, &detail.session.session_id) else {
+            let id = detail.session.session_id;
+            let Some(s) = session_mut(&mut app.data, &id) else {
+                app.tasks.details.remove(&id);
                 return;
             };
+            app.tasks.details.insert(
+                id,
+                MineLoad::Loaded {
+                    retries: detail.session.retries,
+                    tools: detail.session.tool_calls,
+                },
+            );
             s.errors = detail.errors;
             s.diffs = detail.diffs;
             s.draft = detail.draft_preview.unwrap_or_default();
+        }
+        Msg::SessionFailed(id, error) => {
+            if app.data.sessions.iter().any(|s| s.summary.session_id == id) {
+                app.tasks.details.insert(id, MineLoad::Failed(error));
+            } else {
+                app.tasks.details.remove(&id);
+            }
         }
         Msg::Drafted { session_id, result } => {
             let dir = result.task_dir.display().to_string();
@@ -1066,6 +1132,16 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
             app.engines.answered(app.now);
         }
         Msg::Launched(id) => {
+            if !id.is_empty() {
+                // The HTTP acknowledgement and run.started can arrive in either order.
+                reshape(app, |data| {
+                    run_or_insert(data, &id, data.now_unix);
+                });
+                if let Some(index) = app.data.run_index(&id) {
+                    app.reveal_run(index);
+                    tx.scroll_into_view_in("rail-scroll", format!("run-{id}"));
+                }
+            }
             app.toast(Toast::success(format!("Launched {id}")), tx);
             app.send(Req::LoadRun(id));
         }
@@ -1110,11 +1186,15 @@ fn online(app: &mut App, health: HealthResponse) {
 fn on_event(app: &mut App, ev: DaemonEvent, tx: &mut Tx) {
     match ev {
         DaemonEvent::RunStarted(s) | DaemonEvent::RunUpdated(s) => {
-            let new = app.data.run_index(&s.run_id).is_none();
+            // A resumed run reuses trial IDs, but the daemon reset its non-passing trials.
+            let reload = app
+                .data
+                .run_index(&s.run_id)
+                .is_none_or(|i| app.data.runs[i].status.is_terminal() && !s.status.is_terminal());
             reshape(app, |data| {
                 upsert_summary(data, &s);
             });
-            if new {
+            if reload {
                 app.send(Req::LoadRun(s.run_id));
             }
         }
@@ -1340,11 +1420,22 @@ fn fold_run(data: &mut Dataset, detail: RunDetail, trials: Vec<TrialRecord>) {
         },
     );
     let run = &mut data.runs[i];
-    let first = |v: Vec<String>| v.into_iter().next().unwrap_or_default();
-    run.model = first(spec.models);
-    run.harness = first(spec.harnesses);
-    run.mod_name = first(spec.mods);
-    run.engine = spec.engine;
+    let first = |v: Vec<String>, field: fn(&TrialRecord) -> &str| {
+        v.into_iter()
+            .find(|s| !s.is_empty())
+            .unwrap_or_else(|| trials.first().map(field).unwrap_or_default().to_owned())
+    };
+    run.model = first(spec.models, |t| &t.model);
+    run.harness = first(spec.harnesses, |t| &t.harness);
+    run.mod_name = first(spec.mods, |t| &t.mod_name);
+    run.engine = if spec.engine.is_empty() {
+        trials
+            .first()
+            .map(|t| t.engine_kind.clone())
+            .unwrap_or_default()
+    } else {
+        spec.engine
+    };
     run.k = spec.k;
     run.git_sha = rec.git_sha.unwrap_or_default();
     let mut old = std::mem::take(&mut run.trials);
@@ -1353,8 +1444,7 @@ fn fold_run(data: &mut Dataset, detail: RunDetail, trials: Vec<TrialRecord>) {
         .map(|rec| {
             let known = old.iter_mut().find(|t| t.rec.trial_id == rec.trial_id);
             match known.map(std::mem::take) {
-                // The stream already said how this attempt ended; the fetch was overtaken. A
-                // local cancel is only a hope, so the daemon's word replaces that one.
+                // The stream already said how this attempt ended; the fetch was overtaken.
                 Some(t)
                     if t.scored()
                         && !rec.status.is_terminal()
@@ -1392,7 +1482,13 @@ fn carry(old: Trial, rec: TrialRecord) -> Trial {
         rec.tokens_cache_read = rec.tokens_cache_read.max(old.rec.tokens_cache_read);
         rec.cost_usd = rec.cost_usd.max(old.rec.cost_usd);
     }
-    Trial { rec, ..old }
+    // A live preview has no final verifier log or diff. Fetch both when opened after grading.
+    let steps_loaded = old.steps_loaded && !(old.live() && rec.status.is_terminal());
+    Trial {
+        rec,
+        steps_loaded,
+        ..old
+    }
 }
 
 /// How far along a live attempt is.
@@ -1919,6 +2015,7 @@ mod tests {
             "POST /api/runs/r-1/cancel" => {
                 ("409 Conflict", r#"{"error":"run already finished"}"#.into())
             }
+            "POST /api/runs/r-1/resume" => to(&summary("r-1", T0, RunStatus::Completed)),
             "POST /api/runs" => ok(json!({ "run_id": "r-9" })),
             "POST /api/tasks/check" => ok(json!([])),
             "POST /api/mine/draft" => {
@@ -1990,6 +2087,7 @@ mod tests {
 
         let got = until(&bridge, |m| {
             has(m, |m| matches!(m, Msg::Run(..)))
+                && has(m, |m| matches!(m, Msg::SnapshotDone))
                 && has(m, |m| matches!(m, Msg::Tasks(_)))
                 && has(m, |m| matches!(m, Msg::Engines(_)))
                 && has(m, |m| matches!(m, Msg::Sessions(..)))
@@ -2049,6 +2147,11 @@ mod tests {
             "{got:?}"
         );
         assert!(matches!(&got[1], Msg::Run(..)));
+
+        bridge.send(Req::ResumeRun("r-1".into()));
+        let got = until(&bridge, |m| !m.is_empty());
+        assert!(matches!(&got[0], Msg::Run(..)));
+        assert!(fake.saw("POST /api/runs/r-1/resume").is_some());
 
         let spec = RunSpec {
             tasks: vec!["@x".into()],
@@ -2116,7 +2219,9 @@ mod tests {
 
         bridge.send(Req::LoadSession("gone".into()));
         let got = until(&bridge, |m| m.len() == 1);
-        assert!(matches!(&got[0], Msg::Failed(e) if e == "session gone: 404 not found"));
+        assert!(
+            matches!(&got[0], Msg::SessionFailed(id, e) if id == "gone" && e == "404 not found")
+        );
 
         bridge.send(Req::Refresh);
         until(&bridge, |m| {
@@ -2177,15 +2282,17 @@ mod tests {
 
         bridge.send(Req::LoadRun("r".into()));
         bridge.send(Req::Cancel("r".into()));
+        bridge.send(Req::ResumeRun("r".into()));
         bridge.send(Req::CheckTasks {
             tasks: vec![],
             oracle: true,
             noop: true,
             engine: None,
         });
-        let got = until(&bridge, |m| m.len() == 2);
+        let got = until(&bridge, |m| m.len() == 3);
         assert!(matches!(&got[0], Msg::Failed(e) if e == "cancel r: tbd is offline"));
-        assert!(matches!(&got[1], Msg::CheckFailed(_)));
+        assert!(matches!(&got[1], Msg::Failed(e) if e == "resume r: tbd is offline"));
+        assert!(matches!(&got[2], Msg::CheckFailed(_)));
 
         // A poll is always answered, or the workspace would wait on it for good.
         bridge.send(Req::LoadEngines);
@@ -2310,6 +2417,54 @@ mod tests {
         );
         assert!(matches!(app.conn, Conn::Offline { attempt: 2, .. }));
         assert_eq!(app.data.runs.len(), 2);
+    }
+
+    #[test]
+    fn launch_follows_the_acknowledged_id_in_either_event_order() {
+        for early in [false, true] {
+            let mut app = app();
+            let start = || {
+                event(DaemonEvent::RunStarted(summary(
+                    "new",
+                    T1,
+                    RunStatus::Running,
+                )))
+            };
+            fold(
+                &mut app,
+                [
+                    Msg::Runs(vec![summary("old", T0, RunStatus::Completed)]),
+                    Msg::SnapshotDone,
+                ],
+            );
+            if early {
+                fold(&mut app, [start()]);
+            }
+            fold(&mut app, [Msg::Launched("new".into())]);
+            if !early {
+                fold(&mut app, [start()]);
+            }
+            assert_eq!(app.data.runs.len(), 2);
+            assert_eq!(app.data.runs[app.runs.run].id, "new");
+            assert!(app.data.runs[app.runs.run].live());
+        }
+    }
+
+    #[test]
+    fn reconnect_attempts_do_not_redate_the_last_snapshot() {
+        let mut app = app();
+        app.data.now_unix = 123;
+        for attempt in [1, 2] {
+            fold(
+                &mut app,
+                [Msg::Offline {
+                    attempt,
+                    error: "timeout".into(),
+                    retry_secs: 1.0,
+                }],
+            );
+            assert_eq!(app.data.now_unix, 123);
+        }
     }
 
     #[test]
@@ -2446,6 +2601,55 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_backfills_live_steps_and_final_artifacts_are_fetched_again() {
+        let mut app = app();
+        let (bridge, mut requests) = Bridge::tap();
+        app.bridge = Some(bridge);
+        let mut run = detail("r", T0, RunStatus::Running);
+        run.run.spec.models.clear();
+        let mut active = record("r", "active", TrialStatus::Preparing);
+        active.model = "~deepseek/deepseek-flash-latest".into();
+        fold(
+            &mut app,
+            [
+                Msg::Run(
+                    run,
+                    vec![active, record("r", "other", TrialStatus::Preparing)],
+                ),
+                Msg::SnapshotDone,
+            ],
+        );
+        assert_eq!(app.data.runs[0].model, "~deepseek/deepseek-flash-latest");
+        let asked: Vec<_> = std::iter::from_fn(|| requests.try_recv().ok()).collect();
+        for id in ["active", "other"] {
+            assert!(
+                asked
+                    .iter()
+                    .any(|r| matches!(r, Req::LoadTrial(s) if s == id))
+            );
+        }
+        fold(
+            &mut app,
+            [Msg::Trajectory {
+                trial_id: "other".into(),
+                steps: vec![step(1)],
+            }],
+        );
+        let t = &app.data.runs[0].trials[1];
+        assert_eq!(t.rec.status, TrialStatus::RunningAgent);
+        assert!(t.steps_loaded);
+        fold(
+            &mut app,
+            [event(DaemonEvent::TrialFinished(Box::new(record(
+                "r",
+                "other",
+                TrialStatus::Passed,
+            ))))],
+        );
+        assert!(!app.data.runs[0].trials[1].steps_loaded);
+    }
+
+    #[test]
     fn an_opencode_step_fills_in_under_one_id_and_the_trial_comes_alive() {
         let mut app = app();
         let preparing = record("r", "t", TrialStatus::Preparing);
@@ -2473,6 +2677,10 @@ mod tests {
         assert!(!crate::data::step_blank(&t.steps[0]));
         assert_eq!(t.steps[0].kind(), StepKind::ToolCall);
         assert_eq!(t.steps[0].tool_name(), Some("read"));
+        assert_eq!(
+            t.signal(unix(Some(T0)).unwrap() + 65),
+            "step 1 · read · 1m 05s"
+        );
         assert_eq!(t.rec.cost_usd, 0.0);
 
         fold(&mut app, [opencode_step(1, 2)]);
@@ -2631,7 +2839,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_cancel_is_put_right() {
+    fn a_resumed_run_replaces_cancelled_attempts() {
         let mut app = app();
         let running = || {
             Msg::Run(

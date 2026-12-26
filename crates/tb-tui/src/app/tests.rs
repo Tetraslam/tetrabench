@@ -2,6 +2,9 @@ use super::*;
 use opentui::testing::TestApp;
 use tb_core::{AtifStep, StepKind};
 
+mod messy;
+mod screens;
+
 fn setup() -> (TestApp, Rc<RefCell<Ui>>) {
     let app = TestApp::new(132, 38);
     let mut state = State {
@@ -9,6 +12,8 @@ fn setup() -> (TestApp, Rc<RefCell<Ui>>) {
         ..Default::default()
     };
     state.load_demo();
+    // Exercise the full candidate matrix, not the four-task live demo.
+    state.shift_run(1, false);
     let ui = mount(&app, state);
     (app, ui)
 }
@@ -42,6 +47,14 @@ fn make_live(s: &mut State) {
     t.status = tb_core::TrialStatus::RunningAgent;
     t.reward = None;
     t.ended_at = None;
+    // A different failed attempt now has priority. Keep the simulated stream selected.
+    let (_, _, attempts) = matrix::shape(s);
+    s.attempt = (0..attempts)
+        .find(|offset| {
+            s.attempt = *offset;
+            matrix::selected(s).is_some_and(|trial| trial.trial_id == id)
+        })
+        .unwrap();
 }
 
 /// `TB_TUI_FRAMES=/tmp/opencode/tb-tui-overhaul cargo test -p tb-tui print_frames`
@@ -83,14 +96,15 @@ fn print_frames() {
             let frame = snapshot(&app);
             if let Some(dir) = std::env::var_os("TB_TUI_FRAMES") {
                 std::fs::create_dir_all(&dir).unwrap();
-                let path = std::path::Path::new(&dir).join(format!("{name}-{w}x{h}.txt"));
+                // Keep demo captures separate from the history fixture's Diff.
+                let path = std::path::Path::new(&dir).join(format!("demo-{name}-{w}x{h}.txt"));
                 std::fs::write(path, &frame).unwrap();
             }
             println!("--- {name} {w}x{h} ---\n{frame}");
             assert_eq!(frame.lines().count(), usize::from(h));
             let label = match name {
                 "matrix" => "wal-torn-write",
-                "trajectory" => "authority-fencing",
+                "trajectory" => "cow-snapshot-leak",
                 "analytics" => "claude-opus",
                 "diff" => "lease-clock-skew",
                 "tasks" | "tasks-return" => "systems-hard",
@@ -242,8 +256,8 @@ fn five_views_and_focus_capture() {
     app.root().add(&scroll);
     scroll.focus();
     for (key, screen, labels) in [
-        ("1", Matrix, &["1 Matrix", "authority-fencing"][..]),
-        ("2", Screen::Trace, &["2 Trace", "failover"]),
+        ("1", Matrix, &["1 Runs", "authority-fencing"][..]),
+        ("2", Screen::Trace, &["2 Trace", "cow-snapshot-leak"]),
         ("3", Charts, &["3 Pareto", "claude-opus"]),
         (
             "4",
@@ -257,9 +271,9 @@ fn five_views_and_focus_capture() {
         ),
         ("tab", Tasks, &["Mine"]),
         ("tab", Tasks, &["5 Tasks"]),
-        ("1", Matrix, &["1 Matrix"]),
+        ("1", Matrix, &["1 Runs"]),
         ("shift+tab", Tasks, &["5 Tasks"]),
-        ("escape", Matrix, &["1 Matrix"]),
+        ("escape", Matrix, &["1 Runs"]),
     ] {
         app.press(key);
         assert!(ui.borrow().state.screen == screen, "{key}");
@@ -298,21 +312,21 @@ fn five_views_and_focus_capture() {
 fn inspect_filter_patch_and_live_tail() {
     let (app, ui) = setup();
     app.press("enter");
-    expect(&app, &["authority-fencing"]);
+    expect(&app, &["cow-snapshot-leak"]);
     let first = snapshot(&app);
     app.press("j");
     assert_ne!(snapshot(&app), first);
     app.press("k");
     assert_eq!(snapshot(&app), first);
     app.press("/");
-    app.type_text("epoch");
-    expect(&app, &["/epoch", "epoch"]);
+    app.type_text("subvolume");
+    expect(&app, &["/subvolume", "grep: subvolume"]);
     app.press("enter");
     assert!(!ui.borrow().state.searching);
     app.press("escape");
     assert_eq!(snapshot(&app), first);
     app.press("d");
-    expect(&app, &["file 1/1", "journal.rs"]);
+    expect(&app, &["file 1/1", "btrfs.rs"]);
     app.press("escape");
     app.press("shift+g");
     assert!(ui.borrow().state.follow);
@@ -354,7 +368,7 @@ fn inspect_filter_patch_and_live_tail() {
     app.press("k");
     assert!(!ui.borrow().state.follow);
     app.press("escape");
-    expect(&app, &["1 Matrix"]);
+    expect(&app, &["1 Runs"]);
 }
 
 #[test]
@@ -466,11 +480,11 @@ fn snapshots_preserve_run_identity_through_reconnect() {
     app.press("enter");
     let selected = ui.borrow().state.inspected.clone();
     post(vec![Update::Connected(false)]);
-    expect(&app, &["reconnecting", "authority-fencing"]);
+    expect(&app, &["reconnecting", "cow-snapshot-leak"]);
     let mut data = client::demo();
     data.runs.swap(0, 1);
     post(vec![Update::Connected(true), Update::Data(data)]);
-    expect(&app, &["live", "authority-fencing"]);
+    expect(&app, &["live", "cow-snapshot-leak"]);
     assert_eq!(ui.borrow().state.run, 0);
     assert_eq!(ui.borrow().state.inspected, selected);
 }
@@ -763,7 +777,7 @@ fn submit_once_then_watch_acknowledged_run_after_stale_snapshot() {
         ui.state.update(Update::Data(client::demo()));
         ui.draw(&app);
     }
-    expect(&app, &["1 Matrix", "Submitted new-id"]);
+    expect(&app, &["1 Runs", "Submitted new-id"]);
     let mut data = client::demo();
     data.runs[2].run_id = "new-id".into();
     data.runs[2].name = "fresh sweep".into();
@@ -773,6 +787,6 @@ fn submit_once_then_watch_acknowledged_run_after_stale_snapshot() {
         ui.draw(&app);
         assert_eq!(ui.state.run, 2);
     }
-    expect(&app, &["1 Matrix", "fresh sweep"]);
+    expect(&app, &["1 Runs", "fresh sweep"]);
     assert!(!snapshot(&app).contains("Submitting"));
 }

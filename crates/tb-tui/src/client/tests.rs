@@ -170,6 +170,12 @@ fn write_run(root: &std::path::Path) -> TrialRecord {
         })
         .unwrap();
     layout.write_diff(b"+line\n").unwrap();
+    std::fs::write(
+        layout.agent_log(),
+        format!("discard\n{}", "kept\n".repeat(200)),
+    )
+    .unwrap();
+    std::fs::write(layout.verifier_log(), "verifier result\n").unwrap();
     trial
 }
 
@@ -265,6 +271,11 @@ async fn offline_worker_reads_disk_and_stops() {
     .await;
     assert_eq!(trace.steps[0].output(), Some("from disk"));
     assert_eq!(trace.diff, "+line\n");
+    assert_eq!(
+        trace.agent_log.lines().collect::<Vec<_>>(),
+        vec!["kept"; 200]
+    );
+    assert_eq!(trace.verifier_log.trim(), "verifier result");
 
     commands.send(inspect("absent")).unwrap();
     wait(&mut updates, |u| {
@@ -282,10 +293,13 @@ async fn offline_worker_reads_disk_and_stops() {
             name: None,
         }),
         Command::Mine(Default::default()),
+        Command::Resume("r1".into()),
     ] {
         commands.send(command).unwrap();
         let message = wait(&mut updates, |u| match u {
-            Update::Action(text) | Update::Sessions(Err(text)) => Some(text),
+            Update::Action(text) | Update::Sessions(Err(text)) | Update::Resumed(Err(text)) => {
+                Some(text)
+            }
             _ => None,
         })
         .await;
@@ -336,6 +350,18 @@ async fn respond(mut socket: TcpStream, server: Arc<Server>) {
     }
     let request = String::from_utf8(request).unwrap();
     let path = request.split(' ').nth(1).unwrap();
+    if let Some(log) = match path {
+        "/api/trials/t1/logs?stream=agent&tail=200" => Some("agent\noutput\n"),
+        "/api/trials/t1/logs?stream=verifier&tail=200" => Some("verdict\n"),
+        _ => None,
+    } {
+        let reply = format!(
+            "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{log}",
+            log.len()
+        );
+        let _ = socket.write_all(reply.as_bytes()).await;
+        return;
+    }
     if path == "/api/events" {
         let event = DaemonEvent::RunUpdated(RunSummary {
             run_id: "live".into(),
@@ -354,7 +380,7 @@ async fn respond(mut socket: TcpStream, server: Arc<Server>) {
         let len = request
             .lines()
             .find_map(|line| line.strip_prefix("content-length: "))
-            .unwrap()
+            .unwrap_or("0")
             .parse()
             .unwrap();
         let mut body = vec![0; len];
@@ -364,6 +390,14 @@ async fn respond(mut socket: TcpStream, server: Arc<Server>) {
         vec![]
     };
     let body = match path {
+        "/api/runs/a%20b/resume" => {
+            assert!(request.starts_with("POST ") && payload.is_empty());
+            json!(RunSummary {
+                run_id: "a b".into(),
+                status: tb_core::RunStatus::Running,
+                ..Default::default()
+            })
+        }
         "/api/runs" => {
             let spec: tb_core::CreateRunRequest = serde_json::from_slice(&payload).unwrap();
             assert_eq!(spec.tasks, ["@systems-hard"]);
@@ -417,6 +451,9 @@ async fn respond(mut socket: TcpStream, server: Arc<Server>) {
         }
         "/api/trials/t1/trajectory?offset=1&limit=1000" => {
             json!({"steps": [step(2)], "next_offset": null})
+        }
+        "/api/trials/t2/trajectory?offset=0&limit=1000" => {
+            json!({"steps": [step(1)], "next_offset": null})
         }
         // Engines and the diff.
         _ => {
@@ -473,6 +510,10 @@ async fn live_worker_loads_traces_and_reconnects() {
     assert_eq!(loaded.tasks, ["a"]);
     assert_eq!(loaded.suites["a"], "systems-hard");
     assert_eq!(loaded.task_tags["a"], ["io"]);
+    assert_eq!(
+        loaded.task_details["a"].path.to_str(),
+        Some("/bench/systems-hard/a")
+    );
     assert!(loaded.error.unwrap().contains("engines: /api/engines: 404"));
     // Queue a second ranking behind the first. The audit proves the worker read
     // both commands and remained responsive while mining was in flight.
@@ -534,12 +575,27 @@ async fn live_worker_loads_traces_and_reconnects() {
             trial_id: "t1".into(),
         })
         .unwrap();
-    let steps = wait(&mut updates, |u| match u {
-        Update::Trace(_, trace) => Some(trace.steps),
+    let trace = wait(&mut updates, |u| match u {
+        Update::Trace(_, trace) => Some(trace),
         _ => None,
     })
     .await;
-    assert_eq!(steps.len(), 2);
+    assert_eq!(trace.steps.len(), 2);
+    assert_eq!(trace.agent_log, "agent\noutput\n");
+    assert_eq!(trace.verifier_log, "verdict\n");
+    commands
+        .send(Command::Inspect {
+            run_id: "live".into(),
+            trial_id: "t2".into(),
+        })
+        .unwrap();
+    let trace = wait(&mut updates, |u| match u {
+        Update::Trace(_, trace) => Some(trace),
+        _ => None,
+    })
+    .await;
+    assert_eq!(trace.steps.len(), 1);
+    assert!(trace.agent_log.is_empty() && trace.verifier_log.is_empty());
 
     commands
         .send(Command::Launch(Box::new(RunSpec {
@@ -554,6 +610,23 @@ async fn live_worker_loads_traces_and_reconnects() {
     })
     .await;
     assert_eq!(accepted.unwrap(), "new-run");
+    data(&mut updates).await;
+    let resumed = |u| match u {
+        Update::Resumed(result) => Some(result),
+        _ => None,
+    };
+    commands.send(Command::Resume("a b".into())).unwrap();
+    let summary = wait(&mut updates, resumed).await.unwrap();
+    assert_eq!(summary.status, tb_core::RunStatus::Running);
+    assert_eq!(summary.run_id, "a b");
+    data(&mut updates).await;
+    commands.send(Command::Resume("missing".into())).unwrap();
+    assert!(
+        wait(&mut updates, resumed)
+            .await
+            .unwrap_err()
+            .contains("404")
+    );
     data(&mut updates).await;
     server.drop_stream.notify_one();
     connected(&mut updates, false).await;

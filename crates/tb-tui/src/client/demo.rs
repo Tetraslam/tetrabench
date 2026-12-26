@@ -631,6 +631,7 @@ pub(crate) fn demo_trace(t: &TrialRecord) -> Trace {
         return Trace {
             steps,
             diff: diff(story, story.fix),
+            ..Default::default()
         };
     }
 
@@ -755,6 +756,7 @@ pub(crate) fn demo_trace(t: &TrialRecord) -> Trace {
         } else {
             diff(story, patch)
         },
+        ..Default::default()
     }
 }
 

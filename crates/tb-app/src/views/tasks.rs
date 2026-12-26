@@ -1,6 +1,7 @@
 //! Tasks & Mine Studio: the catalogue with proof that each task measures what it says, and the
 //! sessions in `opencode.db` worth turning into the next one.
 
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::tok::Family;
@@ -13,12 +14,13 @@ use rune_ui::{
 use super::Hint;
 use crate::app::{App, Conn, Press, View};
 use crate::client::Req;
-use crate::data::{MineSession, Run, TaskInfo};
+use crate::data::{Cell, MineLoad, MineSession, Run, TaskInfo};
 use crate::picker::shell;
 use crate::theme::verdict;
 use crate::ui::{self, PAD, ROW_H};
 
 mod options;
+mod preview;
 
 /// Panes narrower than this put the detail under the list instead of beside it.
 const SPLIT_W: f32 = 860.0;
@@ -26,10 +28,12 @@ const SUITE_H: f32 = 42.0;
 const TASK_H: f32 = 32.0;
 const SESSION_H: f32 = 48.0;
 const HEAD_H: f32 = 38.0;
-const COL_CHECK: f32 = 54.0;
-const COL_MUTANTS: f32 = 72.0;
+const COL_CHECK: f32 = 52.0;
+const COL_MUTANTS: f32 = 68.0;
+const COL_LATEST: f32 = 74.0;
+const COL_PASS: f32 = 48.0;
 const COL_SCORE: f32 = 60.0;
-const COL_DOMAIN: f32 = 70.0;
+const COL_DOMAIN: f32 = 94.0;
 
 const TASK_ROWS: &str = "task-rows";
 const SESSION_ROWS: &str = "session-rows";
@@ -49,13 +53,15 @@ pub struct State {
     /// Selected by id, so a refresh or a filter never moves the selection to a neighbour.
     task: Option<String>,
     session: Option<String>,
+    expanded_prompt: Option<String>,
+    expanded_files: Option<String>,
     search: SearchBarState,
     mine_search: SearchBarState,
     /// Heights as last laid out: the detail pane, and what stands in it over the results.
     detail_h: f32,
     above_h: f32,
-    /// The session whose detail was last asked of the daemon.
-    pub(crate) asked: Option<String>,
+    /// An absent entry has not been inspected yet.
+    pub(crate) details: HashMap<String, MineLoad>,
 }
 
 impl State {
@@ -170,10 +176,6 @@ fn selected_session(s: &App) -> Option<&MineSession> {
         .or_else(|| rows.first().copied())
 }
 
-fn task_path(t: &TaskInfo) -> String {
-    format!("benchmarks/{}/{}", t.suite, t.id)
-}
-
 /// Runs that attempted `task`, newest first, with their index in the dataset.
 fn runs_of<'a>(s: &'a App, task: &str) -> Vec<(usize, &'a Run)> {
     let mut out: Vec<(usize, &Run)> = s
@@ -187,32 +189,14 @@ fn runs_of<'a>(s: &'a App, task: &str) -> Vec<(usize, &'a Run)> {
     out
 }
 
-/// The run command in the pieces it is broken into when set on two lines.
-fn run_parts(s: &App, t: &TaskInfo) -> (String, String) {
-    let model = runs_of(s, &t.id)
-        .into_iter()
-        .map(|(_, r)| r)
-        .find(|r| r.harness != "oracle" && !r.model.is_empty())
-        .map_or_else(
-            || s.new_run.model.text.trim().to_owned(),
-            |r| r.model.clone(),
-        );
-    (
-        format!("tb run {}", shell(&task_path(t))),
-        format!("--harness opencode --model {} -k 3", shell(&model)),
-    )
-}
-
-fn check_parts(s: &App, t: &TaskInfo) -> (String, String) {
+// Use the same selector as the run sheet. A discovered task need not live under benchmarks/.
+fn task_command(s: &App, t: &TaskInfo, action: &str) -> String {
     let flag = s
         .tasks
         .options
         .engine()
         .map_or(String::new(), |e| format!(" --engine {e}"));
-    (
-        format!("tb task check {}{flag}", shell(&task_path(t))),
-        String::new(),
-    )
+    format!("tb task {action} {}{flag}", shell(&t.id))
 }
 
 fn slug(title: &str) -> String {
@@ -242,9 +226,9 @@ pub fn run_target(s: &App) -> Option<String> {
     selected_task(s).map(|t| t.id.clone())
 }
 
-fn copy_run_command(s: &mut App, tx: &mut Tx) {
-    if let Some((a, b)) = selected_task(s).map(|t| run_parts(s, t)) {
-        s.copy(format!("{a} {b}"), tx);
+fn copy_shell(s: &mut App, tx: &mut Tx) {
+    if let Some(command) = selected_task(s).map(|t| task_command(s, t, "shell")) {
+        s.copy(command, tx);
     }
 }
 
@@ -370,11 +354,11 @@ fn copy_draft_path(s: &mut App, tx: &mut Tx) {
 
 /// Asks once for a mined session's errors, diffs and distilled prompt when they are missing.
 fn load_session(s: &mut App, id: &str) {
-    if s.is_demo() || s.tasks.asked.as_deref() == Some(id) {
+    if !matches!(s.conn, Conn::Online { .. }) || s.tasks.details.contains_key(id) {
         return;
     }
-    if session(s, id).is_some_and(|m| m.draft.is_empty()) {
-        s.tasks.asked = Some(id.to_owned());
+    if session(s, id).is_some_and(|m| m.draft.trim().is_empty()) {
+        s.tasks.details.insert(id.to_owned(), MineLoad::Loading);
         s.send(Req::LoadSession(id.to_owned()));
     }
 }
@@ -447,7 +431,7 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         Press::Char('s') if s.tasks.miner => copy_draft_path(s, tx),
         Press::Enter => open_failure(s, tx),
         Press::Char('o') if !s.tasks.miner => check_selected(s, tx),
-        Press::Char('s') => copy_run_command(s, tx),
+        Press::Char('s') => copy_shell(s, tx),
         _ => return false,
     }
     true
@@ -473,7 +457,7 @@ pub fn hints(s: &App) -> Vec<Hint> {
     }
     if s.offline() {
         return vec![
-            (&["s"], "copy command"),
+            (&["s"], "copy shell"),
             (&["/"], "filter"),
             (&["Tab"], "miner"),
         ];
@@ -481,7 +465,7 @@ pub fn hints(s: &App) -> Vec<Hint> {
     vec![
         (&["n"], "run task"),
         (&["o"], "check"),
-        (&["s"], "copy command"),
+        (&["s"], "copy shell"),
     ]
 }
 
@@ -556,7 +540,7 @@ fn toolbar(s: &App, p: Paint) -> El {
             SearchBar::new(MINE_SEARCH, &s.tasks.mine_search, |s: &mut App| {
                 &mut s.tasks.mine_search
             })
-            .placeholder("Title or directory")
+            .placeholder("Title, directory or tag")
             .width(240.0)
             .build(p),
         );
@@ -735,6 +719,96 @@ fn row_inks(p: Paint, on: bool) -> (Color, Color, Color) {
 
 // ---- tab A: suites and tasks ----
 
+#[derive(Default)]
+struct Outcome {
+    cell: Cell,
+    queued: bool,
+}
+
+impl Outcome {
+    fn add(&mut self, trial: &crate::data::Trial) {
+        self.cell.total += 1;
+        self.cell.cost_usd += trial.rec.cost_usd;
+        self.cell.passes += u32::from(trial.passed());
+        self.cell.scored += u32::from(trial.scored());
+        if trial.live() {
+            self.cell.live_steps = Some(self.cell.live_steps.unwrap_or(0).max(trial.steps.len()));
+        }
+        self.queued |= trial.rec.status == tb_core::TrialStatus::Queued;
+    }
+
+    fn status(&self) -> &'static str {
+        if self.cell.live_steps.is_some() {
+            "running"
+        } else if self.queued {
+            "queued"
+        } else if self.cell.total > self.cell.scored {
+            "cancelled"
+        } else if self.cell.passes == self.cell.scored {
+            "passed"
+        } else if self.cell.passes == 0 {
+            "failed"
+        } else {
+            "mixed"
+        }
+    }
+
+    fn render(&self, p: Paint, offline: bool) -> El {
+        let mut line = row().gap(5.).center_y();
+        if self.cell.live_steps.is_some() {
+            line = line.child(ui::run_dot(p, offline, 6.));
+        }
+        if self.cell.scored == 0 {
+            let status = match self.cell.live_steps {
+                Some(n @ 1..=999) => format!("step {n}"),
+                _ => self.status().into(),
+            };
+            return line.child(figure(p, status, p.muted()));
+        }
+        let rate = f64::from(self.cell.passes) / f64::from(self.cell.scored);
+        let label = format!("{}/{}", self.cell.passes, self.cell.scored);
+        line.child(figure(p, label, ui::heat(p, Some(rate)).0))
+    }
+}
+
+struct Latest {
+    status: &'static str,
+    score: Option<(u32, u32)>,
+}
+
+/// The latest status and latest measured rate can belong to different runs.
+fn latest(runs: &[Run]) -> HashMap<String, Latest> {
+    let mut runs: Vec<_> = runs
+        .iter()
+        .filter(|r| !matches!(r.harness.as_str(), "oracle" | "noop"))
+        .collect();
+    runs.sort_by_key(|r| std::cmp::Reverse(r.started_unix));
+    let mut index = HashMap::new();
+    let mut cells: HashMap<_, Outcome> = HashMap::new();
+    for run in runs {
+        for trial in &run.trials {
+            cells.entry(&trial.rec.task_id).or_default().add(trial);
+        }
+        for (id, result) in cells.drain() {
+            let row = index.entry(id).or_insert_with(|| Latest {
+                status: result.status(),
+                score: None,
+            });
+            if row.score.is_none() && result.cell.scored > 0 {
+                row.score = Some((result.cell.passes, result.cell.scored));
+            }
+        }
+    }
+    index
+        .into_iter()
+        .map(|(id, row)| (id.clone(), row))
+        .collect()
+}
+
+fn narrow_catalogue(s: &App) -> bool {
+    (SPLIT_W..1130.).contains(&s.pane_w())
+}
+
 fn task_list(s: &App, p: Paint) -> El {
     let list: Rc<Vec<Item>> = Rc::new(items(s));
     // In short panes keep enough space under suite headings for the first task.
@@ -749,17 +823,30 @@ fn task_list(s: &App, p: Paint) -> El {
         .h(HEAD_H)
         .px(PAD)
         .center_y()
-        .child(flex(ui::eyebrow(p, "task")));
+        .child(flex(ui::eyebrow(p, "task")))
+        .child(right(
+            COL_PASS,
+            col()
+                .items_end()
+                .help("Attempts passed / scored in the latest run with results")
+                .child(ui::eyebrow(p, "last"))
+                .child(ui::eyebrow(p, "scored")),
+        ));
     for (label, w) in [
+        ("latest", COL_LATEST),
         ("oracle", COL_CHECK),
         ("noop", COL_CHECK),
-        ("mutants", COL_MUTANTS),
     ] {
         head = head.child(right(w, ui::eyebrow(p, label)));
+    }
+    if !narrow_catalogue(s) {
+        head = head.child(right(COL_MUTANTS, ui::eyebrow(p, "mutants")));
     }
     let body = if list.is_empty() {
         no_match(p, "task", s.tasks.search.query())
     } else {
+        let outcomes = latest(&s.data.runs);
+        let selected = selected_task(s).map(|t| t.id.clone());
         let (keys, rows, heights) = (Rc::clone(&list), Rc::clone(&list), Rc::clone(&list));
         let viewport = col()
             .key(TASK_ROWS)
@@ -780,7 +867,14 @@ fn task_list(s: &App, p: Paint) -> El {
                         move |s: &App, i| match rows.get(i) {
                             Some(Item::Suite(name)) => suite_row(p, name, suite_h),
                             Some(Item::Task(id)) => match s.data.task(id) {
-                                Some(t) => task_row(s, p, t, task_h),
+                                Some(t) => task_row(
+                                    s,
+                                    p,
+                                    t,
+                                    task_h,
+                                    selected.as_ref() == Some(id),
+                                    outcomes.get(id),
+                                ),
                                 None => el(),
                             },
                             None => el(),
@@ -818,8 +912,7 @@ fn suite_row(p: Paint, name: &str, height: f32) -> El {
         .child(row().grow(1.0).min_w(0.0).pb(6.5).child(ui::hrule(p)))
 }
 
-fn task_row(s: &App, p: Paint, t: &TaskInfo, height: f32) -> El {
-    let on = selected_task(s).is_some_and(|x| x.id == t.id);
+fn task_row(s: &App, p: Paint, t: &TaskInfo, height: f32, on: bool, result: Option<&Latest>) -> El {
     let (ink, muted, faint) = row_inks(p, on);
     let id = t.id.clone();
     let r = list_row(p, format!("task-{}", t.id), on, height)
@@ -835,13 +928,38 @@ fn task_row(s: &App, p: Paint, t: &TaskInfo, height: f32) -> El {
                 .color(ink)
                 .truncate(),
         ));
-    r.children(soundness(p, t, muted, faint))
+    let score = result.and_then(|r| r.score);
+    let rate = score.map(|(passed, scored)| f64::from(passed) / f64::from(scored));
+    let status = result.map_or("–", |r| r.status);
+    let status_ink = if status == "running" && !s.offline() {
+        verdict(p).live
+    } else {
+        muted
+    };
+    r.child(right(
+        COL_PASS,
+        figure(
+            p,
+            score.map_or_else(
+                || "—".into(),
+                |(passed, scored)| format!("{passed}/{scored}"),
+            ),
+            ui::heat(p, rate).0,
+        ),
+    ))
+    .child(right(COL_LATEST, figure(p, status, status_ink)))
+    .children(soundness(p, t, muted, faint, narrow_catalogue(s)))
 }
 
 /// The check triple in its three columns, or the one word that stands for it.
-fn soundness(p: Paint, t: &TaskInfo, ink: Color, faint: Color) -> Vec<El> {
+fn soundness(p: Paint, t: &TaskInfo, ink: Color, faint: Color, narrow: bool) -> Vec<El> {
     let v = verdict(p);
-    let whole = |child: El| vec![right(COL_CHECK * 2.0 + COL_MUTANTS, child)];
+    let whole = |child: El| {
+        vec![right(
+            COL_CHECK * 2.0 + if narrow { 0. } else { COL_MUTANTS },
+            child,
+        )]
+    };
     if t.checking {
         return whole(
             row()
@@ -851,24 +969,23 @@ fn soundness(p: Paint, t: &TaskInfo, ink: Color, faint: Color) -> Vec<El> {
                 .child(figure(p, "checking", v.live)),
         );
     }
-    if t.oracle.is_none() && t.noop.is_none() {
-        return whole(figure(p, "not run", ink));
-    }
     let reward = |got: Option<f64>, want: f64| match got {
-        None => figure(p, "–", faint),
+        None => figure(p, "—", faint),
         Some(r) if r == want => figure(p, ui::rate(r), ink),
         Some(r) => figure(p, ui::rate(r), v.fail),
     };
     let (killed, total) = t.mutants;
-    vec![
+    let mut checks = vec![
         right(COL_CHECK, reward(t.oracle, 1.0)),
         right(COL_CHECK, reward(t.noop, 0.0)),
-        right(
+    ];
+    if !narrow {
+        checks.push(right(
             COL_MUTANTS,
             figure(
                 p,
                 if t.oracle.is_none() {
-                    "–".to_owned()
+                    "—".to_owned()
                 } else {
                     format!("{killed}/{total}")
                 },
@@ -880,8 +997,9 @@ fn soundness(p: Paint, t: &TaskInfo, ink: Color, faint: Color) -> Vec<El> {
                     v.warn
                 },
             ),
-        ),
-    ]
+        ));
+    }
+    checks
 }
 
 /// A scrolling detail page, its position kept per item.
@@ -968,58 +1086,84 @@ fn code_spans(src: &str) -> (String, Vec<std::ops::Range<usize>>) {
     (out, spans)
 }
 
-/// A command broken over two lines the way a shell accepts it.
-fn command(p: Paint, key: &str, (head, flags): (String, String)) -> El {
-    let src = if flags.is_empty() {
-        head
-    } else {
-        format!("{head} \\\n  {flags}")
-    };
-    ui::code(p, key, &src, None, p.text())
-}
-
 fn task_detail(s: &App, p: Paint) -> El {
     let Some(t) = selected_task(s) else {
         return el().w_full().h_full();
     };
     let v = verdict(p);
     let engines = if t.engines.is_empty() {
-        "any".to_owned()
+        "unknown".to_owned()
     } else {
         t.engines.join(" ")
     };
-    let head = row()
-        .key("title-row")
+    let head = row().key("title-row").w_full().gap(12.0).center_y().child(
+        text(t.id.clone())
+            .role("heading")
+            .level(2)
+            .font(ui::title(p, 18.0))
+            .color(p.text())
+            .wrap()
+            .selectable(true)
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+    );
+    let check_label = match s.tasks.options.cases() {
+        _ if t.checking => "Checking…",
+        (false, _) => "Noop check",
+        _ => "Oracle check",
+    };
+    let actions = row()
+        .key("task-actions")
         .w_full()
-        .gap(12.0)
-        .center_y()
-        .child(
-            text(t.id.clone())
-                .role("heading")
-                .level(2)
-                .font(ui::title(p, 18.0))
-                .color(p.text())
-                .truncate()
-                .selectable(true)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            Button::new("Run")
+        .flex_wrap()
+        .gap(8.)
+        .child(ui::primary(
+            p,
+            Button::new("Run (n)")
                 .key("task-run")
                 .size(ButtonSize::Small)
                 .disabled(s.offline())
-                .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_new_run(tx))
+                .on_press_tx(|s: &mut App, tx: &mut Tx| s.open_new_run(tx)),
+        ))
+        .child(
+            Button::new(check_label)
+                .key("task-check")
+                .size(ButtonSize::Small)
+                .disabled(s.offline() || s.data.tasks.iter().any(|t| t.checking))
+                .on_press_tx(check_selected)
+                .build(p),
+        )
+        .child(
+            Button::new("Copy shell")
+                .key("task-shell")
+                .size(ButtonSize::Small)
+                .on_press_tx(copy_shell)
                 .build(p),
         );
-    let facts = row()
+    let mut facts = row()
         .key("facts")
         .w_full()
         .flex_wrap()
-        .gap(16.0)
-        .child(fact(p, "level", t.difficulty.clone()))
-        .child(fact(p, "timeout", minutes(t.timeout_secs)))
+        .gap(12.0)
+        .child(fact(
+            p,
+            "level",
+            if t.difficulty.is_empty() {
+                "–".into()
+            } else {
+                t.difficulty.clone()
+            },
+        ))
+        .child(fact(
+            p,
+            "timeout",
+            if t.timeout_secs == 0 {
+                "default".into()
+            } else {
+                minutes(t.timeout_secs)
+            },
+        ))
         .child(fact(p, "engines", engines))
         .child(fact(
             p,
@@ -1029,11 +1173,19 @@ fn task_detail(s: &App, p: Paint) -> El {
                 |at| format!("{} ago", ui::age(s.data.now_unix, at)),
             ),
         ));
+    if narrow_catalogue(s) && t.oracle.is_some() {
+        facts = facts.child(fact(
+            p,
+            "mutants",
+            format!("{}/{}", t.mutants.0, t.mutants.1),
+        ));
+    }
     let mut body = col()
         .key("above")
         .w_full()
-        .gap(PAGE_GAP)
+        .gap(12.)
         .child(head)
+        .child(actions)
         .child(facts);
     if let Some((line, ink)) = trouble(t, v.warn, v.fail, p.muted()) {
         body = body.child(
@@ -1053,10 +1205,12 @@ fn task_detail(s: &App, p: Paint) -> El {
         prose(
             p,
             "instruction-copy",
-            if t.instruction.trim().is_empty() {
+            if !t.instruction.trim().is_empty() {
+                &t.instruction
+            } else if !t.description.trim().is_empty() {
                 &t.description
             } else {
-                &t.instruction
+                "No instruction available."
             },
         ),
     ));
@@ -1070,8 +1224,6 @@ fn task_detail(s: &App, p: Paint) -> El {
             ui::dotted(p, &gates, p.text()),
         ));
     }
-    let run = run_parts(s, t);
-    let run_lines = if run.1.is_empty() { 1.0 } else { 2.0 };
     // Where each result and each command ends, so the pane can be cut between two of them.
     let above = PAGE_TOP + s.tasks.above_h;
     let mut at = above + PAGE_GAP + SECTION_HEAD_H;
@@ -1080,8 +1232,8 @@ fn task_detail(s: &App, p: Paint) -> El {
         at += RESULT_H;
         feet.push(at);
     }
-    for lines in [run_lines, 1.0] {
-        at += PAGE_GAP + SECTION_HEAD_H + 18.0 + 17.0 * lines;
+    for _ in 0..2 {
+        at += PAGE_GAP + SECTION_HEAD_H + 18.0 + 17.0;
         feet.push(at + 2.0);
     }
     let mut body = page_body()
@@ -1096,16 +1248,22 @@ fn task_detail(s: &App, p: Paint) -> El {
         .child(ui::section(
             p,
             "run-cmd",
-            "run",
+            "sandbox shell",
             Some(ui::keys(p, "run-cap", &["s"])),
-            command(p, "run-code", run),
+            ui::code(p, "run-code", &task_command(s, t, "shell"), None, p.text()),
         ))
         .child(ui::section(
             p,
             "check-cmd",
             "full check",
-            Some(ui::keys(p, "check-cap", &["o"])),
-            command(p, "check-code", check_parts(s, t)),
+            None,
+            ui::code(
+                p,
+                "check-code",
+                &task_command(s, t, "check"),
+                None,
+                p.text(),
+            ),
         ));
     if !t.tags.is_empty() {
         body = body.child(ui::tags(p, &t.tags));
@@ -1154,8 +1312,7 @@ fn trouble(t: &TaskInfo, warn: Color, fail: Color, quiet: Color) -> Option<(Stri
     }
     if t.oracle.is_none() && t.noop.is_none() {
         return Some((
-            "Never checked: nothing shows yet that the gates accept a right answer and reject a wrong one."
-                .to_owned(),
+            "Unchecked. Run an oracle check to verify the gates.".to_owned(),
             quiet,
         ));
     }
@@ -1203,32 +1360,28 @@ fn results(s: &App, p: Paint, t: &TaskInfo) -> El {
                 .color(p.muted()),
         );
     }
-    let v = verdict(p);
     let mut list = col().key("result-rows").w_full();
     for (_, r) in runs {
         let cell = r.cell(&t.id);
-        let score = match cell.live_steps {
-            Some(n) if cell.scored == 0 => row()
-                .gap(6.0)
-                .center_y()
-                .child(ui::run_dot(p, s.offline(), 6.0))
-                .child(figure(
-                    p,
-                    format!("step {n}"),
-                    if s.offline() { p.muted() } else { v.live },
-                )),
-            _ if cell.scored == 0 => figure(p, "queued", p.muted()),
-            _ => figure(
-                p,
-                format!("{}/{}", cell.passes, cell.scored),
-                ui::heat(p, cell.rate()).0,
-            ),
+        let outcome = Outcome {
+            cell,
+            queued: cell.scored == 0
+                && r.trials_for(&t.id)
+                    .any(|(_, t)| t.rec.status == tb_core::TrialStatus::Queued),
+        };
+        let score = outcome.render(p, s.offline());
+        let title = super::runs::summary::title(r);
+        let model = ui::short_model(&r.model);
+        let title = if model.is_empty() || title.contains(model) {
+            title
+        } else {
+            format!("{title} · {model}")
         };
         let (run_id, task_id) = (r.id.clone(), t.id.clone());
         list = list.child(
             interact::hover_row(row().key(format!("result-{}", r.id)), p, 0.0)
                 .role("button")
-                .label(format!("Open {} on {}", t.id, r.name))
+                .label(format!("Open {} on {}", t.id, title))
                 .w_full()
                 .h(RESULT_H)
                 .center_y()
@@ -1244,7 +1397,7 @@ fn results(s: &App, p: Paint, t: &TaskInfo) -> El {
                 })
                 .child(
                     flex(
-                        text(r.name.clone())
+                        text(title)
                             .font(ui::sans(p, 12.5, 400.0))
                             .color(p.text())
                             .truncate()
@@ -1255,15 +1408,7 @@ fn results(s: &App, p: Paint, t: &TaskInfo) -> El {
                     .items_baseline()
                     .children(super::runs::id_mark(s, p, r)),
                 )
-                .child(
-                    row().w(132.0).child(
-                        text(r.model.clone())
-                            .font(ui::fig(p, 11.5))
-                            .color(p.muted())
-                            .truncate(),
-                    ),
-                )
-                .child(right(64.0, score))
+                .child(right(COL_LATEST, score))
                 .child(right(
                     44.0,
                     figure(p, ui::age(s.data.now_unix, r.started_unix), p.muted()),
@@ -1401,36 +1546,181 @@ fn session_detail(s: &App, p: Paint) -> El {
     if m.drafted.is_none() {
         head = head.child(draft_action(s, p, m));
     }
-    let facts = row()
-        .key("facts")
-        .w_full()
-        .flex_wrap()
-        .gap(22.0)
-        .child(fact(p, "retries", ui::thousands(sum.retries)))
-        .child(fact(p, "subagents", m.subagents.to_string()))
-        .child(fact(p, "tool calls", ui::thousands(sum.tool_calls)))
-        .child(fact(p, "duration", ui::dur_coarse(sum.duration_ms)));
+    let preview = preview::Preview::parse(&m.draft);
+    let load = s.tasks.details.get(&id);
+    let retries = match load {
+        Some(MineLoad::Loaded { retries, .. }) => Some(*retries),
+        _ if s.is_demo() => Some(sum.retries),
+        _ => None,
+    };
+    let delegated = if m.subagents > 0 {
+        m.subagents.to_string()
+    } else if sum.tags.iter().any(|tag| tag == "subagents") {
+        "yes".into()
+    } else {
+        "0".into()
+    };
+    let mut facts = row().key("facts").w_full().flex_wrap().gap(16.);
+    if let Some(count) = preview.messages {
+        facts = facts.child(fact(p, "user msgs", ui::thousands(count)));
+    }
+    facts = facts
+        .child(fact(
+            p,
+            "retries",
+            retries.map_or_else(|| "—".into(), ui::thousands),
+        ))
+        .child(fact(p, "subagents", delegated))
+        .child(fact(
+            p,
+            "tool calls",
+            match load {
+                Some(MineLoad::Loaded { tools, .. }) => ui::thousands(*tools),
+                _ if s.is_demo() => ui::thousands(sum.tool_calls),
+                _ if sum.tool_calls == 0 => "–".into(),
+                _ => format!("~{}", ui::thousands(sum.tool_calls)),
+            },
+        ));
+    if let Some(failed) = preview.failed {
+        facts = facts.child(fact(p, "failed", ui::thousands(failed)));
+    }
+    let mut signals = col().w_full().gap(9.).child(facts);
+    if !sum.tags.is_empty() {
+        signals = signals.child(ui::tags(p, &sum.tags));
+    }
     let mut body = page_body().child(head);
     if m.drafted.is_some() {
         body = body.child(draft_action(s, p, m));
     } else if s.tasks.options.open {
         body = body.child(options::destination(s, p, &id));
     }
-    body = body.child(facts);
+    body = body.child(ui::section(
+        p,
+        "signals",
+        "score signals",
+        Some(figure(
+            p,
+            format!("{:.2}  ·  {}", sum.score, ui::dur_coarse(sum.duration_ms)),
+            p.muted(),
+        )),
+        signals,
+    ));
     if m.draft.trim().is_empty() {
-        let line = if matches!(s.conn, Conn::Online { .. }) {
-            "Waiting for tbd to distil this session."
-        } else {
-            "No prompt has been distilled."
+        let online = matches!(s.conn, Conn::Online { .. });
+        let line = match load {
+            Some(MineLoad::Failed(error)) => format!("Could not load session: {error}"),
+            Some(MineLoad::Loaded { .. }) => "No prompt available.".into(),
+            _ if online => "Loading the prompt and touched files…".into(),
+            _ => "No prompt available.".into(),
         };
-        body = body.child(text(line).font(ui::sans(p, 12.5, 400.0)).color(p.muted()));
-    } else {
+        let retry = (online && matches!(load, Some(MineLoad::Failed(_)))).then(|| {
+            let id = id.clone();
+            Button::new("Retry")
+                .key("retry-session")
+                .size(ButtonSize::Small)
+                .on_press(move |s: &mut App| {
+                    s.tasks.details.remove(&id);
+                    load_session(s, &id);
+                })
+                .build(p)
+        });
         body = body.child(ui::section(
             p,
             "distilled",
-            "distilled instruction",
-            None,
-            prose(p, "distilled-copy", &m.draft),
+            "distilled prompt",
+            retry,
+            text(line)
+                .font(ui::sans(p, 12.5, 400.0))
+                .color(p.muted())
+                .w_full()
+                .wrap(),
+        ));
+    } else {
+        let expanded = s.tasks.expanded_prompt.as_ref() == Some(&id);
+        let toggle = (preview.goal != preview.details).then(|| {
+            let id = id.clone();
+            Button::new(if expanded { "Show less" } else { "Full prompt" })
+                .key("toggle-prompt")
+                .size(ButtonSize::Small)
+                .on_press(move |s: &mut App| {
+                    s.tasks.expanded_prompt = (!expanded).then(|| id.clone());
+                })
+                .build(p)
+        });
+        body = body.child(ui::section(
+            p,
+            "distilled",
+            "distilled prompt",
+            toggle,
+            prose(
+                p,
+                "distilled-copy",
+                if expanded {
+                    preview.details
+                } else {
+                    &preview.goal
+                },
+            ),
+        ));
+    }
+    if !s.is_demo() {
+        let command = format!("opencode api session.diff --param sessionID={}", shell(&id));
+        let copy = command.clone();
+        body = body.child(ui::section(
+            p,
+            "source-diff",
+            "source diff",
+            Some(
+                Button::new("Copy command")
+                    .key("copy-source-diff")
+                    .size(ButtonSize::Small)
+                    .on_press_tx(move |s: &mut App, tx: &mut Tx| s.copy(copy.clone(), tx))
+                    .build(p),
+            ),
+            text(command)
+                .w_full()
+                .wrap()
+                .selectable(true)
+                .font(ui::fig(p, 12.))
+                .color(p.text()),
+        ));
+    }
+    if !m.diffs.is_empty() {
+        const FILE_LIMIT: usize = 6;
+        let expanded = s.tasks.expanded_files.as_ref() == Some(&id);
+        let mut files = col().w_full().gap(5.);
+        for d in m
+            .diffs
+            .iter()
+            .take(if expanded { m.diffs.len() } else { FILE_LIMIT })
+        {
+            files = files.child(changed_file(p, d));
+        }
+        if m.diffs.len() > FILE_LIMIT {
+            let id = id.clone();
+            let label = if expanded {
+                "Show fewer".to_owned()
+            } else {
+                format!("+{} more", m.diffs.len() - FILE_LIMIT)
+            };
+            files = files.child(
+                row().child(
+                    Button::new(label)
+                        .key("toggle-files")
+                        .size(ButtonSize::Small)
+                        .on_press(move |s: &mut App| {
+                            s.tasks.expanded_files = (!expanded).then(|| id.clone());
+                        })
+                        .build(p),
+                ),
+            );
+        }
+        body = body.child(ui::section(
+            p,
+            "files",
+            "touched files",
+            Some(figure(p, m.diffs.len().to_string(), p.muted())),
+            files,
         ));
     }
     if !m.errors.is_empty() {
@@ -1442,16 +1732,6 @@ fn session_detail(s: &App, p: Paint) -> El {
             signatures(p, &m.errors),
         ));
     }
-    if !m.diffs.is_empty() {
-        let mut files = col().w_full().gap(3.0);
-        for d in &m.diffs {
-            files = files.child(changed_file(p, d));
-        }
-        body = body.child(ui::section(p, "files", "files changed", None, files));
-    }
-    if !sum.tags.is_empty() {
-        body = body.child(ui::tags(p, &sum.tags));
-    }
     body = body.child(
         text(format!("{} · {}", sum.directory.display(), id))
             .font(ui::fig(p, 12.0))
@@ -1460,13 +1740,14 @@ fn session_detail(s: &App, p: Paint) -> El {
             .w_full()
             .selectable(true),
     );
-    // Mounted afresh for each session, so its first layout is the moment to fetch the rest.
-    ui::scroller(
-        p,
-        page(format!("session-detail-{id}"))
-            .on_layout(move |s: &mut App, _: [f32; 4]| load_session(s, &id))
-            .child(body),
-    )
+    // Mount a fresh request even if a rescan keeps the same first row and pane geometry.
+    let detail = page(format!("session-detail-{id}"));
+    if load.is_none() && m.draft.trim().is_empty() && matches!(s.conn, Conn::Online { .. }) {
+        body = body
+            .key(format!("pending-{}", s.tasks.scan_id))
+            .on_layout(move |s: &mut App, _: [f32; 4]| load_session(s, &id));
+    }
+    ui::scroller(p, detail.child(body))
 }
 
 /// Error lines in a well, wrapped: the end of a message is often the part that names the cause.
@@ -1496,12 +1777,20 @@ fn signatures(p: Paint, errors: &[String]) -> El {
 
 /// A path with its line counts, when it carries them, against the right edge.
 fn changed_file(p: Paint, line: &str) -> El {
-    let (path, counts) = line.split_once("  ").unwrap_or((line, ""));
+    let (path, counts) = line
+        .rsplit_once("  ")
+        .filter(|(_, counts)| {
+            counts
+                .split_whitespace()
+                .all(|n| n.starts_with(['+', '-']) && n[1..].parse::<u64>().is_ok())
+        })
+        .unwrap_or((line, ""));
     let mut r = row().w_full().gap(12.0).child(
         text(path.to_owned())
             .font(ui::fig(p, 12.0))
             .color(p.text())
-            .truncate()
+            .wrap()
+            .selectable(true)
             .grow(1.0)
             .shrink()
             .min_w(0.0),
@@ -1513,7 +1802,7 @@ fn changed_file(p: Paint, line: &str) -> El {
             Some(b'-') => v.fail,
             _ => p.muted(),
         };
-        r = r.child(right(32.0, figure(p, n.replace('-', "\u{2212}"), ink)));
+        r = r.child(figure(p, n.replace('-', "\u{2212}"), ink));
     }
     r
 }
@@ -1534,7 +1823,17 @@ fn draft_action(s: &App, p: Paint, m: &MineSession) -> El {
         .key("drafted")
         .w_full()
         .gap(4.0)
-        .child(ui::eyebrow(p, "drafted to"))
+        .child(
+            ui::eyebrow(
+                p,
+                if s.is_demo() {
+                    "demo draft"
+                } else {
+                    "drafted on tbd"
+                },
+            )
+            .color(verdict(p).pass),
+        )
         .child(
             text(path.clone())
                 .font(ui::fig(p, 12.5))
@@ -1544,19 +1843,243 @@ fn draft_action(s: &App, p: Paint, m: &MineSession) -> El {
                 .selectable(true),
         )
         .child(
-            row().pt(4.0).child(
-                Button::new("Copy path")
-                    .key("copy-draft")
-                    .size(ButtonSize::Small)
-                    .on_press_tx(|s: &mut App, tx: &mut Tx| copy_draft_path(s, tx))
-                    .build(p),
-            ),
+            row()
+                .pt(4.0)
+                .gap(8.)
+                .child(
+                    Button::new("Copy path")
+                        .key("copy-draft")
+                        .size(ButtonSize::Small)
+                        .on_press_tx(|s: &mut App, tx: &mut Tx| copy_draft_path(s, tx))
+                        .build(p),
+                )
+                .child(
+                    Button::new("Copy check command")
+                        .key("copy-draft-check")
+                        .size(ButtonSize::Small)
+                        .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                            if let Some(path) = selected_session(s).and_then(|m| m.drafted.as_ref())
+                            {
+                                s.copy(format!("tb task check {}", shell(path)), tx);
+                            }
+                        })
+                        .build(p),
+                ),
         )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_is_only_offered_after_a_failed_inspection() {
+        use crate::client::{Bridge, Msg, apply};
+        let mut app = App::demo();
+        app.view = View::Tasks;
+        app.tasks.show_miner();
+        app.conn = Conn::Online {
+            version: "test".into(),
+        };
+        let (bridge, mut requests) = Bridge::tap();
+        app.bridge = Some(bridge);
+        app.data.sessions.clear();
+        let summary = tb_core::MineSessionSummary {
+            session_id: "s1".into(),
+            title: "Inspect this".into(),
+            tags: vec!["subagents".into()],
+            ..Default::default()
+        };
+        apply(
+            &mut app,
+            Msg::Sessions(0, vec![summary.clone()]),
+            &mut Tx::default(),
+        );
+        let mut rt = rune::Runtime::new(
+            app,
+            crate::app::view,
+            (960., 640.),
+            rune::Env::new(true, 2.),
+        );
+        let shown = |rt: &rune::Runtime<App>, text: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| !e.exiting && e.text.as_deref() == Some(text))
+        };
+        rt.frame(0.);
+        rt.frame(0.1);
+        assert!(matches!(requests.try_recv(), Ok(Req::LoadSession(id)) if id == "s1"));
+        assert!(shown(&rt, "—") && !shown(&rt, "0") && !shown(&rt, "Retry"));
+        rt.update(|s, tx| {
+            apply(
+                s,
+                Msg::SessionFailed("s1".into(), "request timed out".into()),
+                tx,
+            )
+        });
+        rt.frame(0.2);
+        assert!(shown(&rt, "Could not load session: request timed out") && shown(&rt, "Retry"));
+        rt.click("retry-session");
+        rt.frame(0.3);
+        assert!(matches!(requests.try_recv(), Ok(Req::LoadSession(id)) if id == "s1"));
+        assert!(shown(&rt, "Loading the prompt and touched files…") && !shown(&rt, "Retry"));
+        let detail = tb_core::MineSessionDetail {
+            session: tb_core::MineSessionSummary {
+                tool_calls: 42,
+                ..summary
+            },
+            ..Default::default()
+        };
+        rt.update(|s, tx| apply(s, Msg::Session(Box::new(detail)), tx));
+        rt.frame(0.4);
+        assert!(shown(&rt, "No prompt available.") && !shown(&rt, "Retry"));
+        assert!(shown(&rt, "0") && shown(&rt, "42"));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn first_mined_session_requests_detail_without_a_click() {
+        let mut app = App::demo();
+        app.view = View::Tasks;
+        app.tasks.show_miner();
+        app.conn = Conn::Online {
+            version: "test".into(),
+        };
+        let summaries = std::mem::take(&mut app.data.sessions)
+            .into_iter()
+            .map(|m| m.summary)
+            .collect();
+        let (bridge, mut requests) = crate::client::Bridge::tap();
+        app.bridge = Some(bridge);
+        let mut rt = rune::Runtime::new(
+            app,
+            crate::app::view,
+            (960., 640.),
+            rune::Env::new(true, 2.),
+        );
+        rt.frame(0.);
+        rt.update(|s, tx| crate::client::apply(s, crate::client::Msg::Sessions(0, summaries), tx));
+        let id = selected_session(&rt.state)
+            .unwrap()
+            .summary
+            .session_id
+            .clone();
+        rt.frame(0.1);
+        rt.frame(0.2);
+        let mut loads = vec![];
+        while let Ok(request) = requests.try_recv() {
+            if let Req::LoadSession(session_id) = request {
+                loads.push(session_id);
+            }
+        }
+        assert_eq!(loads, std::slice::from_ref(&id));
+        let detail = tb_core::MineSessionDetail {
+            session: selected_session(&rt.state).unwrap().summary.clone(),
+            draft_preview: Some("Fix the regression.".into()),
+            diffs: (0..167).map(|i| format!("file-{i}.rs")).collect(),
+            ..Default::default()
+        };
+        rt.update(|s, tx| {
+            crate::client::apply(s, crate::client::Msg::Session(Box::new(detail)), tx)
+        });
+        rt.frame(0.3);
+        let shown = |s: &str| {
+            rt.elements()
+                .iter()
+                .any(|e| e.text.as_deref().is_some_and(|t| t.contains(s)))
+        };
+        assert!(shown("Fix the regression."));
+        assert!(shown(&format!("sessionID={id}")));
+        assert!(shown("+161 more") && !shown("file-6.rs"));
+    }
+
+    #[test]
+    fn studio_actions_are_visible_at_960() {
+        for miner in [false, true] {
+            let mut app = App::demo();
+            app.view = View::Tasks;
+            app.tasks.miner = miner;
+            let mut rt = rune::Runtime::new(
+                app,
+                crate::app::view,
+                (960., 640.),
+                rune::Env::new(true, 2.),
+            );
+            rt.frame(0.);
+            rt.frame(0.5);
+            let keys: &[&str] = if miner {
+                &["draft-task", "distilled-copy"]
+            } else {
+                &["task-run", "task-check", "task-shell", "instruction-copy"]
+            };
+            for &key in keys {
+                let element = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("missing {key}"));
+                assert!(
+                    element.visible[2] >= element.rect[2] - 0.5
+                        && element.visible[3] >= element.rect[3].min(26.) - 0.5,
+                    "{key}: {element:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn latest_is_per_task_and_excludes_audits_and_unscored_attempts() {
+        use tb_core::TrialStatus::*;
+        let run = |started_unix, harness: &str, attempts: &[(&str, tb_core::TrialStatus)]| Run {
+            started_unix,
+            harness: harness.into(),
+            trials: attempts
+                .iter()
+                .map(|&(id, status)| {
+                    let mut t = crate::data::Trial::default();
+                    t.rec.task_id = id.into();
+                    t.rec.status = status;
+                    t
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let rows = latest(&[
+            run(5, "codex", &[("a", Cancelled), ("c", Cancelled)]),
+            run(
+                2,
+                "codex",
+                &[
+                    ("a", Passed),
+                    ("a", Cancelled),
+                    ("a", Failed),
+                    ("a", Grading),
+                ],
+            ),
+            run(1, "opencode", &[("b", Queued), ("a", Passed)]),
+            run(3, "oracle", &[("a", Passed), ("b", Passed)]),
+            run(4, "noop", &[("b", Failed)]),
+            run(6, "opencode", &[("b", Cancelled)]),
+        ]);
+        assert_eq!(
+            (rows["a"].score, rows["a"].status),
+            (Some((1, 2)), "cancelled")
+        );
+        assert_eq!((rows["b"].score, rows["b"].status), (None, "cancelled"));
+        assert_eq!(rows["c"].score, None);
+    }
+
+    #[test]
+    fn shell_uses_the_discovered_id_without_guessing_a_path() {
+        let task = TaskInfo {
+            id: "mine's task".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            task_command(&App::demo(), &task, "shell"),
+            "tb task shell 'mine'\\''s task'"
+        );
+    }
 
     #[test]
     fn slugs_are_path_safe() {

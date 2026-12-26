@@ -1,5 +1,8 @@
 use super::{KeyCode, KeyEvent, Line, State};
-use crate::launch::{ENGINES, HARNESSES};
+use crate::{
+    charts::clip_text,
+    launch::{ENGINES, FALLBACK_MODEL, HARNESSES},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
@@ -217,6 +220,11 @@ fn cycle(current: &str, choices: &[&str], delta: isize) -> String {
     choices[(index as isize + delta).rem_euclid(choices.len() as isize) as usize].into()
 }
 
+pub(super) fn input_tail(text: &str, width: usize) -> String {
+    let start = text.chars().count().saturating_sub(width.saturating_sub(1));
+    format!("{}▏", text.chars().skip(start).collect::<String>())
+}
+
 impl Settings {
     pub(super) fn open(s: &State) -> Self {
         let draft = Preferences {
@@ -241,7 +249,7 @@ impl Settings {
             FIELDS[self.row].0,
             K | Concurrency | Timeout | Model | Preview
         ) {
-            "↑↓ field   i edit   Enter save   Esc cancel"
+            "↑↓ field   ←→ change   i replace   Enter save   Esc cancel"
         } else {
             "↑↓ field   ←→ change   Enter save   Esc cancel"
         }
@@ -367,10 +375,15 @@ impl Settings {
         let colors = s.palette();
         let p = &self.draft;
         let spec = p.spec(&s.defaults);
-        let indent = " ".repeat(w.saturating_sub(56) / 2);
-        let mut lines = vec![vec![]; h.saturating_sub(FIELDS.len() + 5) / 2];
+        let indent = " ".repeat(w.saturating_sub(72) / 2);
+        let width = w.saturating_sub(2 * indent.len() + 2);
+        let grouped = h >= FIELDS.len() + 9;
+        let mut lines = vec![vec![]; h.saturating_sub(FIELDS.len() + 9) / 2];
         if h >= 4 {
-            lines.push(vec![(format!("{indent}  Settings"), colors.ink)]);
+            lines.push(vec![
+                (format!("{indent}  Settings"), colors.ink),
+                ("   ·   tui.json".into(), colors.muted),
+            ]);
             lines.push(vec![]);
         }
         let room = h.saturating_sub(lines.len() + usize::from(h > 1));
@@ -380,9 +393,35 @@ impl Settings {
             .skip((self.row + 1).saturating_sub(room))
             .take(room)
         {
+            if grouped
+                && let Some(section) = match field {
+                    Theme => Some("Display"),
+                    K => Some("Launch defaults"),
+                    Metric => Some("Views"),
+                    _ => None,
+                }
+            {
+                if i > 0 {
+                    lines.push(vec![]);
+                }
+                lines.push(vec![(format!("{indent}  {section}"), colors.accent)]);
+            }
             let active = i == self.row;
+            let overridden = grouped
+                && width >= 48
+                && !(active && self.input.is_some())
+                && match field {
+                    K => p.k.is_some(),
+                    Concurrency => p.concurrency.is_some(),
+                    Timeout => p.timeout_secs.is_some(),
+                    Engine => p.engine.is_some(),
+                    Harness => p.harness.is_some(),
+                    Model => p.model.is_some(),
+                    _ => false,
+                };
+            let available = width.saturating_sub(18 + 10 * usize::from(overridden));
             let value = if active && let Some(text) = &self.input {
-                format!("{text}▏")
+                input_tail(text, available)
             } else {
                 match field {
                     Theme => p.theme.clone(),
@@ -396,7 +435,7 @@ impl Settings {
                         .map_or_else(|| "task default".into(), |t| t.to_string()),
                     Engine => spec.engine.clone(),
                     Harness => spec.harnesses.join(", "),
-                    Model if spec.models.is_empty() => "auto".into(),
+                    Model if spec.models.is_empty() => FALLBACK_MODEL.into(),
                     Model => spec.models.join(", "),
                     Metric => p.matrix_metric.clone(),
                     Scale => p.pareto_scale.clone(),
@@ -408,35 +447,60 @@ impl Settings {
             } else {
                 ("  ", colors.muted)
             };
-            lines.push(vec![
+            let value = clip_text(&value.replace(char::is_control, " "), available);
+            let mut line = vec![
                 (format!("{indent}{mark}{label:<18}"), color),
                 (
-                    crate::charts::clip_text(&value, w.saturating_sub(indent.len() + 20)),
-                    colors.ink,
+                    format!("{value:<available$}"),
+                    if active { colors.accent } else { colors.ink },
                 ),
-            ]);
+            ];
+            if overridden {
+                line.push(("  override".into(), colors.muted));
+            }
+            lines.push(line);
         }
         if lines.len() + 1 < h {
             lines.push(vec![]);
         }
         let (note, color) = if let Some(error) = &self.error {
             (error.as_str(), colors.warn)
-        } else if matches!(FIELDS[self.row].0, Concurrency) {
-            ("0 auto   1–256 workers   Backspace inherit", colors.muted)
-        } else if matches!(FIELDS[self.row].0, Timeout) {
-            (
-                "0 task default   10–14400 seconds   Backspace inherit",
-                colors.muted,
-            )
-        } else if self.input.is_some() {
-            ("Enter a replacement value", colors.muted)
         } else {
-            (
-                "Backspace resets a launch field to its project default",
-                colors.muted,
-            )
+            let note = match FIELDS[self.row].0 {
+                Theme => "Theme changes take effect when you save.",
+                Chart => "Auto detects terminal graphics support.",
+                K => "1–999 attempts per task and configuration",
+                Concurrency => "0 auto   1–256 workers",
+                Timeout => "0 task default   10–14400 seconds",
+                Model => "Use a model ID or cycle through recent models.",
+                Harness | Engine => "Applies to new runs only.",
+                Metric => "Starting metric for the run matrix.",
+                Scale => "Starting axis scale for the Pareto chart.",
+                Preview => "Number of lines shown in each trace preview.",
+            };
+            (note, colors.muted)
         };
-        lines.push(vec![(format!("{indent}  {note}"), color)]);
+        let reset = if self.error.is_none()
+            && self.input.is_none()
+            && matches!(
+                FIELDS[self.row].0,
+                K | Concurrency | Timeout | Engine | Harness | Model
+            ) {
+            "   Backspace reset"
+        } else {
+            ""
+        };
+        lines.push(vec![(
+            format!(
+                "{indent}  {}",
+                clip_text(
+                    &format!("{note}{reset}").replace(char::is_control, " "),
+                    width
+                )
+            ),
+            color,
+        )]);
+        lines.truncate(h);
         lines
     }
 }
@@ -445,6 +509,31 @@ impl Settings {
 mod tests {
     use super::*;
     use opentui::testing::TestApp;
+
+    #[test]
+    fn long_model_edit_shows_cursor_and_reset_restores_inheritance() {
+        for (w, h) in [(96, 28), (120, 36)] {
+            let app = TestApp::new(w, h);
+            let ui = crate::app::mount(&app, State::default());
+            app.press(",");
+            for _ in 0..7 {
+                app.press("tab");
+            }
+            app.press("i");
+            app.type_text(&format!("provider/{}-variant", "a".repeat(90)));
+            let contains = |text: &str| {
+                let frame = app.render();
+                (0..h).any(|i| frame.row(i.into()).contains(text))
+            };
+            assert!(contains("-variant▏"));
+            app.press("enter");
+            assert!(contains("override"));
+            app.press("backspace");
+            assert!(!contains("override"));
+            app.press("escape");
+            assert!(ui.borrow().state.launch_defaults().models.is_empty());
+        }
+    }
 
     #[test]
     fn settings_round_trip_into_views_and_launch() {

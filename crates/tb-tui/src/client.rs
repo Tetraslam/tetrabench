@@ -29,6 +29,8 @@ pub(crate) struct Data {
     pub trials: HashMap<String, Vec<TrialRecord>>,
     pub tasks: Vec<String>,
     pub task_tags: HashMap<String, Vec<String>>,
+    pub task_details: HashMap<String, TaskSpec>,
+    pub from_disk: bool,
     pub suite_names: Vec<String>,
     /// Task ID to the name of the directory containing it.
     pub suites: HashMap<String, String>,
@@ -42,6 +44,8 @@ pub(crate) struct Data {
 pub(crate) struct Trace {
     pub steps: Vec<AtifStep>,
     pub diff: String,
+    pub agent_log: String,
+    pub verifier_log: String,
 }
 
 #[derive(Debug)]
@@ -50,6 +54,7 @@ pub(crate) enum Command {
     Mine(tb_core::MineSessionsQuery),
     Draft(tb_core::MineDraftRequest),
     Launch(Box<tb_core::RunSpec>),
+    Resume(String),
     Refresh,
     Inspect { run_id: String, trial_id: String },
 }
@@ -59,6 +64,7 @@ pub(crate) enum Update {
     Action(String),
     Sessions(Result<Vec<MineSessionSummary>, String>),
     Launched(Result<String, String>),
+    Resumed(Result<RunSummary, String>),
     /// Replaces everything loaded so far.
     Data(Data),
     /// Trial ID and its full trace, replacing any steps streamed earlier.
@@ -109,12 +115,14 @@ impl TuiDataSource {
 
     async fn load_disk(&self) -> Data {
         let dir = self.runs_dir.clone();
-        tokio::task::spawn_blocking(move || disk::load(&dir))
+        let mut data = tokio::task::spawn_blocking(move || disk::load(&dir))
             .await
             .unwrap_or_else(|error| Data {
                 error: Some(format!("reading runs: {error}")),
                 ..Default::default()
-            })
+            });
+        data.from_disk = true;
+        data
     }
 
     pub(crate) async fn trace(&self, run_id: &str, trial_id: &str) -> anyhow::Result<Trace> {
@@ -140,6 +148,7 @@ enum Done {
     Checked(anyhow::Result<String>),
     Drafted(anyhow::Result<String>),
     Launched(anyhow::Result<String>),
+    Resumed(anyhow::Result<RunSummary>),
     Loaded(Box<Data>),
     Mined(anyhow::Result<Vec<MineSessionSummary>>),
     Traced(String, anyhow::Result<Trace>),
@@ -209,6 +218,13 @@ pub(crate) async fn worker(
                     };
                     jobs.spawn(async move { Done::Launched(daemon.launch(&spec).await) });
                 }
+                Some(Command::Resume(id)) => {
+                    let Some(daemon) = source.daemon.clone() else {
+                        send(Update::Resumed(Err("Offline · start tbd to resume runs".into())));
+                        continue;
+                    };
+                    jobs.spawn(async move { Done::Resumed(daemon.resume(&id).await) });
+                }
                 Some(Command::Refresh) => {
                     state.refresh(&source, &mut jobs);
                     state.mine(&source, &mut jobs);
@@ -250,6 +266,11 @@ pub(crate) async fn worker(
                         state.refresh(&source, &mut jobs);
                     }
                     send(Update::Launched(result.map_err(|e| format!("{e:#}"))));
+                }
+                Ok(Done::Resumed(result)) => {
+                    // Even a timed-out request may have reached the scheduler.
+                    state.refresh(&source, &mut jobs);
+                    send(Update::Resumed(result.map_err(|e| format!("{e:#}"))));
                 }
                 Ok(Done::Loaded(mut data)) => {
                     data.sessions.clone_from(&state.sessions);
@@ -371,7 +392,14 @@ impl Data {
             })
             .collect();
         self.tasks = tasks.iter().map(|task| task.id.clone()).collect();
-        self.task_tags = tasks.into_iter().map(|task| (task.id, task.tags)).collect();
+        self.task_tags = tasks
+            .iter()
+            .map(|task| (task.id.clone(), task.tags.clone()))
+            .collect();
+        self.task_details = tasks
+            .into_iter()
+            .map(|task| (task.id.clone(), task))
+            .collect();
     }
 }
 

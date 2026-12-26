@@ -3,6 +3,7 @@
 
 mod controls;
 pub mod find;
+mod patch;
 
 use rune::{
     Color, El, GrowthSpec, Key, KeyEvent, ScrollSpec, Shape, Span, TextEdit, TextHighlight, Tx,
@@ -93,6 +94,8 @@ pub struct State {
     pub wrap: bool,
     pub wall_time: bool,
     expand_all: bool,
+    log_step: Option<usize>,
+    show_generated: bool,
     trace: Trace,
     rollouts: Rollouts,
     rollout_search: SearchBarState,
@@ -123,6 +126,8 @@ impl Default for State {
             wrap: true,
             wall_time: false,
             expand_all: false,
+            log_step: None,
+            show_generated: false,
             trace: Trace::All,
             rollouts: Rollouts::All,
             rollout_search: SearchBarState::default(),
@@ -212,7 +217,7 @@ fn group_key(i: usize) -> String {
 /// a long series. Preserve the trial order used by the bracket keys.
 fn rollout_groups(trials: &[Trial]) -> impl Iterator<Item = std::ops::Range<usize>> {
     trials
-        .chunk_by(|a, b| a.rec.task_id == b.rec.task_id)
+        .chunk_by(|a, b| a.rec.task_id == b.rec.task_id && a.rec.model == b.rec.model)
         .flat_map(|task| task.chunks(3))
         .scan(0, |index, attempts| {
             let start = *index;
@@ -811,16 +816,23 @@ pub fn view(s: &App, p: Paint) -> El {
     let body = match s.traj.tab {
         Tab::Timeline => timeline(s, p, trial),
         Tab::Verifier => lit(s, p, verifier(p, trial)),
-        Tab::Diff => lit(s, p, diff_tab(p, trial)),
+        Tab::Diff => lit(s, p, patch::view(p, trial, s.traj.show_generated)),
         Tab::Logs => logs(s, p, trial),
     };
     let mut main = col()
-        .key("traj-body")
+        .key(format!("traj-body-{}", s.traj.tab.id()))
+        .instant_changes()
         .grow(1.0)
         .shrink()
         .min_w(0.0)
         .min_h(0.0)
         .children((s.traj.tab == Tab::Timeline).then(|| controls::trace(s, p)))
+        .children(
+            (matches!(s.traj.tab, Tab::Timeline | Tab::Diff)
+                && trial.rec.status.is_terminal()
+                && !trial.passed())
+            .then(|| failure_line(p, trial, s.data.now_unix)),
+        )
         .children(find::strip(s, p))
         .child(body);
     if trial.live() {
@@ -871,17 +883,28 @@ fn glyph_button(p: Paint, key: &str, glyph: &str, said: &str, on: bool) -> El {
     }
 }
 
+fn run_title(run: &Run) -> String {
+    let title = super::runs::summary::title(run);
+    if title.is_empty() || title.eq_ignore_ascii_case("all") {
+        let count = run.task_ids().len();
+        format!("{count} task{}", if count == 1 { "" } else { "s" })
+    } else {
+        title
+    }
+}
+
 /// Which run this is, and the way to the ones either side of it.
 fn run_picker(s: &App, p: Paint, at: usize, run: &Run) -> El {
     let n = s.data.runs.len();
     let st = run.stats();
     let score = if st.scored == 0 {
-        format!("{} queued", st.trials)
+        format!("{} unscored", st.trials)
     } else {
         format!("{}/{} pass", st.passed, st.scored)
     };
+    let title = run_title(run);
     let mut name = row().gap(7.0).items_baseline().min_w(0.0).child(
-        text(run.name.clone())
+        text(title.clone())
             .font(ui::title(p, 13.5))
             .color(p.text())
             .truncate()
@@ -903,7 +926,7 @@ fn run_picker(s: &App, p: Paint, at: usize, run: &Run) -> El {
     row()
         .key("run-picker")
         .role("group")
-        .label(format!("Run {}", run.name))
+        .label(format!("Run {title}"))
         .w_full()
         .h(ui::BAR_H + 12.0)
         .pl(ui::PAD - 4.0)
@@ -959,7 +982,11 @@ fn rollouts(s: &App, p: Paint) -> El {
     let live = run.trials.iter().filter(|t| t.live()).count();
     let mut tally = row().gap(8.0).center_y();
     if live > 0 {
-        tally = tally.child(ui::word(p, &format!("{live} live"), v.live));
+        tally = tally.child(if s.offline() {
+            ui::word(p, &format!("{live} stale"), p.muted())
+        } else {
+            ui::word(p, &format!("{live} live"), v.live)
+        });
     }
     tally = tally.child(ui::word(p, &n.to_string(), p.muted()));
     let label = row()
@@ -1060,9 +1087,13 @@ fn rollouts(s: &App, p: Paint) -> El {
 fn rollout_mark(s: &App, p: Paint, t: &Trial) -> El {
     let v = verdict(p);
     let slot = |mark: El| row().w(14.0).h(14.0).center().child(mark);
+    let glyph =
+        |symbol: &'static str, ink| slot(text(symbol).font(ui::fig_strong(p, 14.0)).color(ink));
     match t.rec.status {
         _ if t.live() && s.offline() => slot(ui::stale_dot(p, 12.0)),
-        _ if t.live() => slot(
+        TrialStatus::Preparing => glyph("P", v.live),
+        TrialStatus::Grading => glyph("G", v.live),
+        TrialStatus::RunningAgent => slot(
             row()
                 .key("live-ring")
                 .size(12.0, 12.0)
@@ -1071,13 +1102,17 @@ fn rollout_mark(s: &App, p: Paint, t: &Trial) -> El {
                 .center()
                 .child(ui::live_dot(v.live, 5.0)),
         ),
-        TrialStatus::Passed => slot(ui::dot(v.pass, 7.0)),
-        TrialStatus::Failed => slot(ui::dot(v.fail, 7.0)),
+        TrialStatus::Passed => slot(icon(&icons::CHECK, 14.0).color(v.pass).a11y_hidden()),
+        TrialStatus::Failed => glyph("×", v.fail),
         TrialStatus::TimedOut => slot(icon(&icons::CLOCK, 13.0).color(v.warn).a11y_hidden()),
-        TrialStatus::Errored => slot(text("!").font(ui::fig_strong(p, 14.0)).color(v.fail)),
-        TrialStatus::Cancelled => slot(ui::dot(v.warn, 7.0)),
-        _ => slot(el().size(7.0, 7.0).radius(3.5).border(1.0, p.faint())),
+        TrialStatus::Errored => glyph("!", v.fail),
+        TrialStatus::Cancelled => slot(el().size(8.0, 8.0).fill(p.muted())),
+        TrialStatus::Queued => slot(el().size(8.0, 8.0).radius(4.0).border(1.0, p.muted())),
     }
+}
+
+fn task_name(id: &str) -> &str {
+    id.rsplit('/').find(|part| !part.is_empty()).unwrap_or(id)
 }
 
 fn rollout_row(
@@ -1096,14 +1131,48 @@ fn rollout_row(
     else {
         return el();
     };
-    let mut shown = trials.iter().filter(|t| s.traj.includes(t));
-    let Some(lead) = shown.clone().find(|t| t.live()).or_else(|| shown.next()) else {
+    let shown = trials.iter().filter(|t| s.traj.includes(t));
+    let selected = s
+        .traj
+        .trial
+        .and_then(|(r, i)| (r == run && indices.contains(&i)).then(|| &trials[i - indices.start]))
+        .filter(|t| s.traj.includes(t));
+    let Some(lead) = selected
+        .or_else(|| shown.clone().find(|t| t.live()))
+        .or_else(|| shown.clone().find(|t| t.scored() && !t.passed()))
+        .or_else(|| shown.clone().next())
+    else {
         return el();
     };
-    let task = &lead.rec.task_id;
-    let on = s.traj.trial.is_some_and(|(r, i)| {
-        r == run && indices.contains(&i) && s.traj.includes(&trials[i - indices.start])
-    });
+    let on = selected.is_some();
+    let (word, ink, live) = status_word(p, lead);
+    let (word, ink) = if live && s.offline() {
+        ("stale", p.muted())
+    } else {
+        (word, ink)
+    };
+    let (label, ink) = if shown.clone().all(|t| t.scored())
+        && shown.clone().any(|t| t.passed() != lead.passed())
+    {
+        (
+            format!(
+                "{}/{} passed",
+                shown.clone().filter(|t| t.passed()).count(),
+                shown.clone().count()
+            ),
+            verdict(p).warn,
+        )
+    } else if shown.clone().any(|t| t.rec.status != lead.rec.status) {
+        (format!("a{} {word}", lead.rec.attempt), ink)
+    } else {
+        (word.to_owned(), ink)
+    };
+    let model = ui::short_model(&lead.rec.model);
+    let model = if model.is_empty() {
+        &lead.rec.harness
+    } else {
+        model
+    };
     let mut line = row()
         .key(group_key(group))
         .w_full()
@@ -1113,17 +1182,31 @@ fn rollout_row(
         .center_y()
         .child(rollout_target(
             interact::hover_row(
-                row().h(30.0).grow(1.0).shrink().min_w(0.0).center_y(),
+                col().h(40.0).grow(1.0).shrink().min_w(0.0).pt(2.0).gap(2.0),
                 p,
                 0.0,
             )
             .child(
-                text(task.clone())
+                text(task_name(&lead.rec.task_id).to_owned())
                     .font(if on { p.strong() } else { p.row_title() })
                     .color(if on { p.accent() } else { p.text() })
                     .truncate()
-                    .shrink()
-                    .min_w(0.0),
+                    .w_full(),
+            )
+            .child(
+                row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(ui::word(p, &label, ink))
+                    .child(
+                        text(model.to_owned())
+                            .font(ui::fig(p, 11.5))
+                            .color(p.muted())
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    ),
             ),
             p,
             lead,
@@ -1140,19 +1223,20 @@ fn rollout_row(
 fn rollout_target(target: El, p: Paint, t: &Trial) -> El {
     let (word, _, _) = status_word(p, t);
     let id = t.rec.trial_id.clone();
+    let label = format!(
+        "{} · {} · a{} · {word}",
+        t.rec.task_id, t.rec.model, t.rec.attempt
+    );
     target
         .press(p.k.c.pressed)
         .role("button")
-        .label(format!(
-            "{} attempt {}, {word}",
-            t.rec.task_id, t.rec.attempt
-        ))
+        .label(label.clone())
         .on_press(move |s: &mut App, tx: &mut Tx| {
             if let Some((r, t)) = client::locate_any(&s.data, &id) {
                 open_rollout(s, r, t, tx);
             }
         })
-        .help(format!("{} · a{} · {word}", t.rec.task_id, t.rec.attempt))
+        .help(label)
 }
 
 fn rollout_attempt(s: &App, p: Paint, run: usize, i: usize, t: &Trial, shared: bool) -> El {
@@ -1270,13 +1354,13 @@ fn status_word(p: Paint, t: &Trial) -> (&'static str, Color, bool) {
     match t.rec.status {
         TrialStatus::Passed => ("pass", v.pass, false),
         TrialStatus::Failed => ("fail", v.fail, false),
-        TrialStatus::TimedOut => ("timed out", v.fail, false),
+        TrialStatus::TimedOut => ("timed out", v.warn, false),
         TrialStatus::Errored => ("error", v.fail, false),
         TrialStatus::Cancelled => ("cancelled", p.muted(), false),
         TrialStatus::Preparing => ("preparing", v.live, true),
         TrialStatus::RunningAgent => ("running", v.live, true),
         TrialStatus::Grading => ("grading", v.live, true),
-        _ => ("queued", p.faint(), false),
+        TrialStatus::Queued => ("queued", p.muted(), false),
     }
 }
 
@@ -1284,7 +1368,7 @@ fn head(s: &App, p: Paint, run: &Run, trial: &Trial) -> El {
     let rec = &trial.rec;
     let siblings: Vec<(usize, &Trial)> = run.trials_for(&rec.task_id).collect();
     let railed = rollouts_shown(s);
-    let task = text(rec.task_id.clone())
+    let task = text(task_name(&rec.task_id).to_owned())
         .role("heading")
         .level(1)
         .font(ui::title(p, 16.0))
@@ -1297,13 +1381,20 @@ fn head(s: &App, p: Paint, run: &Run, trial: &Trial) -> El {
     let identity = if railed {
         task
     } else {
+        let model = ui::short_model(&rec.model);
+        let title = run_title(run);
+        let context = if title.contains(model) {
+            title
+        } else {
+            format!("{model} · {title}")
+        };
         col().shrink().min_w(0.0).child(task).child(
-            text(format!("{} · {}", ui::short_id(&run.id), run.name))
+            text(format!("{} · {context}", ui::short_id(&run.id)))
                 .key("traj-run")
                 .font(ui::fig(p, 11.0))
                 .color(p.muted())
                 .truncate()
-                .help(format!("{} · {}", run.id, run.name)),
+                .help(format!("{} · {} · {}", run.id, rec.model, run.name)),
         )
     };
     let mut header = row()
@@ -1321,7 +1412,11 @@ fn head(s: &App, p: Paint, run: &Run, trial: &Trial) -> El {
         header = header.child(ui::word(p, &format!("a{}", rec.attempt), p.muted()));
     }
     let (word, ink, live) = status_word(p, trial);
-    let ink = if live && s.offline() { p.muted() } else { ink };
+    let (word, ink) = if live && s.offline() {
+        ("stale", p.muted())
+    } else {
+        (word, ink)
+    };
     let mut state = row()
         .key("verdict")
         .gap(7.0)
@@ -1504,11 +1599,98 @@ fn quiet_line(p: Paint, copy: &str, live: bool) -> El {
     )
 }
 
+fn failure_line(p: Paint, trial: &Trial, now: i64) -> El {
+    let (_, ink, _) = status_word(p, trial);
+    let mut reason = trial.signal(now);
+    let detail = match trial.rec.status {
+        TrialStatus::Failed => trial
+            .gates()
+            .into_iter()
+            .find_map(|(_, g)| {
+                if g.passed {
+                    None
+                } else {
+                    g.message.as_deref().filter(|m| !m.trim().is_empty())
+                }
+            })
+            .or(trial.rec.error.as_deref())
+            .or_else(|| trial.verifier_log.lines().find(|l| l.starts_with("FAIL"))),
+        TrialStatus::Errored => None,
+        _ => trial.rec.error.as_deref(),
+    };
+    if let Some(message) = detail.filter(|e| !e.trim().is_empty()) {
+        reason.push_str(" · ");
+        reason.push_str(&ui::diagnostic(message));
+    }
+    let link = |key: &'static str, label: String| {
+        ui::tactile(
+            row()
+                .key(key)
+                .role("button")
+                .label(label.clone())
+                .px(6.0)
+                .h(24.0)
+                .center(),
+            p,
+        )
+        .child(
+            text(label)
+                .font(ui::sans(p, 12.5, 550.0))
+                .color(p.accent())
+                .nowrap(),
+        )
+    };
+    row()
+        .key("failure-line")
+        .w_full()
+        .h(ACTIVITY_H)
+        .px(ui::PAD)
+        .gap(8.0)
+        .center_y()
+        .fill(ink.alpha(0.06))
+        .child(
+            text(reason.replace(['\n', '\r'], " "))
+                .font(ui::fig_strong(p, 12.0))
+                .color(ink)
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
+                .help(reason),
+        )
+        .children(
+            trial
+                .steps
+                .iter()
+                .position(|step| step.kind() == StepKind::Error)
+                .map(|i| {
+                    link("first-error", format!("Error at step {}", i + 1)).on_press(
+                        move |s: &mut App, tx: &mut Tx| {
+                            s.traj.tab = Tab::Timeline;
+                            controls::set_trace(s, Trace::All, tx);
+                            select(s, i, tx);
+                        },
+                    )
+                }),
+        )
+        .child(
+            link("open-verifier", "Verifier →".into()).on_press(|s: &mut App, tx: &mut Tx| {
+                s.traj.tab = Tab::Verifier;
+                if let Some((_, t)) = current(s) {
+                    tx.scroll_to_instant(scroll_key(t, Tab::Verifier), 0.0, 0.0);
+                }
+            }),
+        )
+}
+
 fn timeline(s: &App, p: Paint, trial: &Trial) -> El {
     if trial.steps.is_empty() {
         return match trial.rec.status {
             TrialStatus::Queued => quiet_line(p, "queued, no steps yet", false),
-            _ if trial.live() => quiet_line(p, "sandbox is up, waiting for the first step", true),
+            TrialStatus::Cancelled => quiet_line(p, "cancelled, no steps recorded", false),
+            TrialStatus::Preparing => quiet_line(p, "preparing the sandbox", true),
+            TrialStatus::Grading => quiet_line(p, "verifier is running", true),
+            TrialStatus::RunningAgent => quiet_line(p, "waiting for the first step", true),
             _ if !trial.steps_loaded => quiet_line(p, "loading trajectory", true),
             _ => quiet_line(p, "no steps recorded", false),
         };
@@ -1604,7 +1786,7 @@ fn step_row(s: &App, p: Paint, i: usize, selection: usize) -> El {
         .key(row_key(i))
         .w_full()
         .px(ui::PAD)
-        .py(17.0)
+        .py(12.0)
         .items_start();
     // Rows are append-only within a trial, so the index is the step's identity.
     let mut line = if on {
@@ -1669,8 +1851,9 @@ fn step_row(s: &App, p: Paint, i: usize, selection: usize) -> El {
 
     // One word of several is not a match, so only a step that has them all lights up.
     let terms = Terms::parse(if hit { s.traj.query() } else { "" });
+    let live = blank && current(s).is_some_and(|(_, t)| t.live());
     let mut body = if blank {
-        waiting(p, awaited, current(s).is_some_and(|(_, t)| t.live()))
+        waiting(p, awaited, live)
     } else {
         step_body(p, step, on, &s.traj, &terms)
     }
@@ -1684,8 +1867,10 @@ fn step_row(s: &App, p: Paint, i: usize, selection: usize) -> El {
     line.child(gutter)
         .child(
             row().w(KIND_W + 16.0).pl(16.0).child(
-                text(if blank {
+                text(if live {
                     "working"
+                } else if blank {
+                    "empty"
                 } else {
                     data::kind_label(kind)
                 })
@@ -1858,7 +2043,11 @@ fn trail(p: Paint, step: &AtifStep, on: bool) -> El {
         return c;
     };
     if let Some(usd) = m.cost_usd.filter(|&v| v > 0.0) {
-        c = c.child(quiet(ui::usd(usd)));
+        c = c.child(quiet(if usd < 0.001 {
+            "<$0.001".into()
+        } else {
+            ui::usd(usd)
+        }));
     }
     if on {
         for (n, unit) in [(m.prompt_tokens, "in"), (m.completion_tokens, "out")] {
@@ -1972,9 +2161,9 @@ fn args_of(call: &ToolCall) -> Args {
     for (k, v) in named {
         let val = data::value_text(v);
         match k.as_str() {
-            "patch" | "diff" => args.patch = Some(val),
-            "command" | "content" => blocks.push(val),
-            "path" | "file_path" => rest.push(val),
+            "patch" | "diff" | "patchText" => args.patch = Some(val),
+            "command" | "cmd" | "content" => blocks.push(val),
+            "path" | "file_path" | "filePath" => rest.push(val),
             "pattern" | "query" => rest.insert(0, val),
             _ if val.contains('\n') => blocks.push(format!("{k}:\n{val}")),
             _ => rest.push(format!("{k} {val}")),
@@ -2070,6 +2259,9 @@ fn step_body(p: Paint, step: &AtifStep, on: bool, state: &State, terms: &Terms) 
         .as_deref()
         .filter(|r| !r.trim().is_empty())
     {
+        if !step.tool_calls.is_empty() {
+            c = c.child(ui::eyebrow(p, "Reasoning"));
+        }
         c = c.child(prose(
             p,
             r,
@@ -2078,7 +2270,9 @@ fn step_body(p: Paint, step: &AtifStep, on: bool, state: &State, terms: &Terms) 
         ));
     }
     let message = message_text(step);
-    if !message.trim().is_empty() {
+    if !message.trim().is_empty()
+        && step.reasoning_content.as_deref().map(str::trim) != Some(message.trim())
+    {
         let ink = match kind {
             StepKind::Error => verdict(p).fail,
             StepKind::System => second_ink(p, on),
@@ -2121,8 +2315,11 @@ fn call_block(p: Paint, n: usize, call: &ToolCall, on: bool) -> El {
         .child(
             text(call.function_name.clone())
                 .font(ui::fig_strong(p, 13.0))
-                .color(p.text())
-                .nowrap(),
+                .color(p.accent())
+                .min_w((call.function_name.chars().count() as f32 * 8.0 + 1.0).min(210.0))
+                .max_w(210.0)
+                .truncate()
+                .help(call.function_name.clone()),
         );
     // At rest a call is one line: the command itself, or what it was pointed at.
     let mut line = args.rest;
@@ -2160,7 +2357,7 @@ fn call_block(p: Paint, n: usize, call: &ToolCall, on: bool) -> El {
         c = c.child(full(p, &format!("args-{n}"), b, p.text()));
     }
     if let Some(patch) = &args.patch {
-        c = c.child(ui::diff(p, &format!("patch-{n}"), patch, Some(MAX_LINES)));
+        c = c.child(patch::block(p, &format!("patch-{n}"), patch, MAX_LINES));
     }
     c
 }
@@ -2184,7 +2381,9 @@ fn no_gates(p: Paint, trial: &Trial) -> El {
         TrialStatus::Grading => "verifier is running",
         TrialStatus::Queued => "nothing to verify yet",
         _ if trial.live() => "verifier runs when the agent stops",
-        TrialStatus::TimedOut => "agent timed out, verifier did not run",
+        TrialStatus::TimedOut => "timed out, no gates recorded",
+        TrialStatus::Cancelled => "cancelled, no gates recorded",
+        _ if trial.rec.reward.is_some() => "no gates recorded",
         _ => "no verifier result",
     };
     text(copy)
@@ -2197,11 +2396,27 @@ fn no_gates(p: Paint, trial: &Trial) -> El {
 fn gate_tally(p: Paint, gates: &[(&str, &GateResult)]) -> Option<El> {
     let passed = gates.iter().filter(|(_, g)| g.passed).count();
     (!gates.is_empty()).then(|| {
-        text(format!("{passed}/{}", gates.len()))
+        text(format!("{passed}/{} passed", gates.len()))
             .font(ui::fig(p, 11.5))
             .color(p.muted())
             .nowrap()
     })
+}
+
+fn measurement(value: Option<f64>, unit: Option<&str>) -> String {
+    match (value, unit) {
+        (None, _) => "—".into(),
+        (Some(n), None | Some("")) => ui::number(n),
+        (Some(n), Some(u)) => format!("{} {u}", ui::number(n)),
+    }
+}
+
+fn readings(g: &GateResult) -> (String, String) {
+    let unit = g.unit.as_deref();
+    (
+        measurement(g.value, unit),
+        measurement(g.threshold, unit.filter(|u| !u.starts_with("of "))),
+    )
 }
 
 fn rail(p: Paint, run: &Run, trial: &Trial, now: i64) -> El {
@@ -2222,17 +2437,23 @@ fn rail(p: Paint, run: &Run, trial: &Trial, now: i64) -> El {
                     text((*name).to_owned())
                         .font(ui::fig(p, 12.0))
                         .color(p.text())
-                        .truncate()
+                        .wrap()
                         .grow(1.0)
                         .shrink()
                         .min_w(0.0),
                 )
                 .child(gate_word(p, g)),
         );
-        let reading = ui::gate_reading(g);
-        if !reading.is_empty() {
+        if g.value.is_some() || g.threshold.is_some() {
+            let (observed, threshold) = readings(g);
             let ink = if g.passed { p.muted() } else { v.fail };
-            item = item.child(ui::word(p, &reading, ink));
+            item = item.child(
+                text(format!("{observed} · threshold {threshold}"))
+                    .font(ui::fig(p, 11.5))
+                    .color(ink)
+                    .wrap()
+                    .w_full(),
+            );
         }
         if let Some(m) = g.message.as_ref().filter(|_| !g.passed) {
             item = item.child(
@@ -2257,6 +2478,7 @@ fn rail(p: Paint, run: &Run, trial: &Trial, now: i64) -> El {
     }
 
     let source = match rec.cost_source.as_str() {
+        "" | "none" if rec.cost_usd > 0.0 => "not recorded".to_owned(),
         "" | "none" => "unpriced".to_owned(),
         other => format!("from {other}"),
     };
@@ -2292,12 +2514,18 @@ fn rail(p: Paint, run: &Run, trial: &Trial, now: i64) -> El {
                 .gap(18.0)
                 .child(
                     text(
-                        [&run.name, &rec.model, &rec.harness, &rec.engine_kind]
-                            .into_iter()
-                            .map(String::as_str)
-                            .filter(|s| !s.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" · "),
+                        [
+                            &run_title(run),
+                            &rec.task_id,
+                            &rec.model,
+                            &rec.harness,
+                            &rec.engine_kind,
+                        ]
+                        .into_iter()
+                        .map(String::as_str)
+                        .filter(|s| !s.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" · "),
                     )
                     .font(ui::fig(p, 12.0))
                     .wrap()
@@ -2427,44 +2655,66 @@ fn verifier(p: Paint, trial: &Trial) -> El {
         table = table.child(no_gates(p, trial));
     }
     // Gates that only pass or fail leave no column for a reading.
-    let measured = gates.iter().any(|(_, g)| !ui::gate_reading(g).is_empty());
+    let measured = gates
+        .iter()
+        .any(|(_, g)| g.value.is_some() || g.threshold.is_some());
+    let column = |value: String, ink| {
+        text(value)
+            .font(ui::fig(p, 12.0))
+            .color(ink)
+            .wrap()
+            .w(106.0)
+    };
+    if measured {
+        table = table.child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .pb(6.0)
+                .child(row().grow(1.0).child(ui::word(p, "Gate", p.muted())))
+                .child(column("Observed".into(), p.muted()))
+                .child(column("Threshold".into(), p.muted())),
+        );
+    }
     for (i, (name, g)) in gates.iter().enumerate() {
         if i > 0 {
             table = table.child(ui::hrule(p));
         }
         let ink = if g.passed { p.text() } else { v.fail };
+        let (observed, threshold) = readings(g);
         table = table.child(
             row()
                 .key(format!("vgate-{name}"))
                 .w_full()
                 .min_h(ui::ROW_H + 2.0)
-                .gap(14.0)
+                .gap(12.0)
                 .center_y()
                 .child(row().w(34.0).child(gate_word(p, g)))
                 .child(
                     text((*name).to_owned())
                         .font(ui::fig(p, 12.0))
                         .color(p.text())
-                        .truncate()
-                        .w(210.0),
-                )
-                .children(measured.then(|| {
-                    text(ui::gate_reading(g))
-                        .font(ui::fig(p, 12.0))
-                        .color(ink)
-                        .truncate()
-                        .w(190.0)
-                }))
-                .child(
-                    text(g.message.clone().unwrap_or_default())
-                        .font(ui::sans(p, 12.5, 400.0))
-                        .color(if g.passed { p.muted() } else { v.fail })
                         .wrap()
                         .grow(1.0)
                         .shrink()
-                        .min_w(0.0),
-                ),
+                        .min_w(0.0)
+                        .selectable(true),
+                )
+                .children(measured.then(|| column(observed, ink)))
+                .children(measured.then(|| column(threshold, p.muted()))),
         );
+        if let Some(message) = g.message.as_ref().filter(|m| !m.trim().is_empty()) {
+            table = table.child(
+                row().w_full().pl(46.0).pb(8.0).child(
+                    text(message.clone())
+                        .font(ui::sans(p, 12.5, 400.0))
+                        .color(if g.passed { p.muted() } else { v.fail })
+                        .wrap()
+                        .selectable(true)
+                        .w_full(),
+                ),
+            );
+        }
     }
     let mut body = col().child(ui::section(
         p,
@@ -2473,6 +2723,15 @@ fn verifier(p: Paint, trial: &Trial) -> El {
         gate_tally(p, &gates),
         table,
     ));
+    if let Some(error) = trial.rec.error.as_deref().filter(|e| !e.trim().is_empty()) {
+        body = body.child(ui::section(
+            p,
+            "v-error",
+            "Trial error",
+            None,
+            full(p, "trial-error", error, v.fail),
+        ));
+    }
     if !trial.verifier_log.trim().is_empty() {
         body = body.child(ui::section(
             p,
@@ -2485,50 +2744,65 @@ fn verifier(p: Paint, trial: &Trial) -> El {
     page(p, trial, Tab::Verifier, body)
 }
 
-fn diff_tab(p: Paint, trial: &Trial) -> El {
-    if trial.diff.trim().is_empty() {
-        return quiet_line(p, "no workspace changes", false);
-    }
-    page(
-        p,
-        trial,
-        Tab::Diff,
-        col().child(ui::diff(p, "workspace-diff", &trial.diff, Some(MAX_LINES))),
-    )
+/// Index once per frame rather than walking from byte zero for each visible log row.
+fn log_offsets(src: &str) -> Vec<usize> {
+    let mut offset = 0;
+    src.split_inclusive('\n')
+        .map(|line| {
+            let at = offset;
+            offset += line.len();
+            at
+        })
+        .collect()
 }
 
-/// The verifier's output, the agent's log rebuilt from its steps, one line each, then what the
-/// agent's process printed as it streamed.
 fn logs(s: &App, p: Paint, trial: &Trial) -> El {
-    let verifier = trial.verifier_log.lines().count().max(1);
-    let steps = trial.steps.len().max(1);
-    let raw = trial.agent_log.lines().count();
-    // A heading each; a missing verifier log or trace still gets a line saying so.
-    let n = 2 + verifier + steps + if raw > 0 { 1 + raw } else { 0 };
+    let verifier = log_offsets(&trial.verifier_log);
+    let raw = log_offsets(&trial.agent_log);
+    let section = |n: usize| n + usize::from(n > 0);
+    let n = section(verifier.len()) + section(raw.len()) + section(trial.steps.len());
+    if n == 0 {
+        return quiet_line(
+            p,
+            if trial.live() {
+                "waiting for log output"
+            } else {
+                "no logs recorded"
+            },
+            trial.live(),
+        );
+    }
+    let lines = col().key("log-lines").w_full();
+    // Short logs fit a single layout pass. Avoid replacing the timeline's
+    // virtual stack with a second virtual stack during the same paint.
+    let lines = if n <= 128 {
+        lines.children(
+            (0..n)
+                .map(|i| log_row(s, p, i, &verifier, &raw))
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        lines.growth(GrowthSpec::default()).virtual_rows(
+            n,
+            LOG_ROW,
+            |_: &App, i| format!("log-{i}").into(),
+            move |s: &App, i| log_row(s, p, i, &verifier, &raw),
+        )
+    };
     let viewport = col()
         .key(scroll_key(trial, Tab::Logs))
+        .instant_changes()
         .w_full()
         .grow(1.0)
         .min_h(0.0)
         .scroll(ScrollSpec {
             stick_bottom: s.traj.follow && trial.live(),
         })
-        .child(
-            col()
-                .key("log-lines")
-                .w_full()
-                .growth(GrowthSpec::default())
-                .virtual_rows(
-                    n,
-                    LOG_ROW,
-                    |_: &App, i| format!("log-{i}").into(),
-                    move |s: &App, i| log_row(s, p, i),
-                ),
-        );
+        .child(lines);
     scrolled(p, viewport)
 }
 
-fn log_row(s: &App, p: Paint, i: usize) -> El {
+fn log_row(s: &App, p: Paint, mut i: usize, verifier: &[usize], raw: &[usize]) -> El {
     let Some((_, trial)) = current(s) else {
         return el();
     };
@@ -2546,55 +2820,65 @@ fn log_row(s: &App, p: Paint, i: usize) -> El {
             .child(row().grow(1.0).min_w(0.0).child(ui::hrule(p)))
     };
     let line = || row().w_full().h(LOG_ROW).px(ui::PAD).gap(14.0).center_y();
-    let quiet = |copy: &str| line().child(text(copy.to_owned()).font(f).color(p.muted()).nowrap());
-    let plain = |l: &str, ink: Color| {
-        line().child(
-            text(l.to_owned())
-                .font(f)
-                .color(ink)
-                .truncate()
-                .selectable(true),
-        )
-    };
-    let body = trial.verifier_log.lines().count().max(1);
-    if i == 0 {
-        return head("Verifier log");
-    }
-    if i <= body {
-        let Some(l) = trial.verifier_log.lines().nth(i - 1) else {
-            return quiet(match trial.rec.status {
-                TrialStatus::Grading => "verifier is running",
-                _ if trial.live() => "verifier runs when the agent stops",
-                _ => "no output",
-            });
+    // Keep the step index ahead of verbose NDJSON and live follow on the stream.
+    let sections = [
+        (
+            "Verifier log",
+            verifier.len(),
+            Some((verifier, trial.verifier_log.as_str())),
+        ),
+        ("Step index", trial.steps.len(), None),
+        (
+            "Agent output",
+            raw.len(),
+            Some((raw, trial.agent_log.as_str())),
+        ),
+    ];
+    for (title, count, log) in sections {
+        if count == 0 {
+            continue;
+        }
+        if i > count {
+            i -= count + 1;
+            continue;
+        }
+        if i == 0 {
+            return head(title);
+        }
+        i -= 1;
+        let Some((offsets, src)) = log else {
+            break;
         };
-        let ink = if l.starts_with("FAIL") {
-            v.fail
-        } else {
-            p.muted()
+        let Some(l) = src.get(offsets[i]..).and_then(|s| s.lines().next()) else {
+            return el();
         };
-        return plain(l, ink);
-    }
-    if i == body + 1 {
-        return head("Agent log");
-    }
-    let steps = trial.steps.len().max(1);
-    if i > body + 1 + steps {
-        // The stream: what the agent's own process printed.
-        return match i - body - 2 - steps {
-            0 => head("Agent output"),
-            at => match trial.agent_log.lines().nth(at - 1) {
-                Some(l) => plain(l, p.muted()),
-                None => el(),
-            },
+        let ink = match l
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_matches(['[', ']', ':'])
+        {
+            "ERROR" | "FAIL" | "FAILED" | "error" => v.fail,
+            "WARN" | "WARNING" | "warning" => v.warn,
+            "PASS" => v.pass,
+            _ => p.text(),
         };
+        return line()
+            .child(text((i + 1).to_string()).font(f).color(p.muted()).w(44.0))
+            .child(
+                text(l.to_owned())
+                    .font(f)
+                    .color(ink)
+                    .truncate()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .help(l.to_owned())
+                    .selectable(true),
+            );
     }
-    let Some(step) = trial.steps.get(i - body - 2) else {
-        return quiet(if trial.live() {
-            "waiting for the first step"
-        } else {
-            "no steps"
-        });
+    let Some(step) = trial.steps.get(i) else {
+        return el();
     };
     let clock = step
         .timestamp
@@ -2606,10 +2890,22 @@ fn log_row(s: &App, p: Paint, i: usize) -> El {
         );
     let kind = step.kind();
     let blank = data::step_blank(step);
-    line()
+    let finished_blank = blank && !trial.live();
+    let expanded = s.traj.log_step == Some(i);
+    let mut entry = ui::tactile(line(), p)
+        .key(format!("log-step-{i}"))
+        .role("button")
+        .label(format!("Toggle step {}", i + 1))
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            s.traj.log_step = (!expanded).then_some(i);
+            tx.instant();
+        })
+        .child(text((i + 1).to_string()).font(f).color(p.muted()).w(44.0))
         .child(text(clock).font(f).color(p.muted()).nowrap().w(62.0))
         .child(
-            text(if blank {
+            text(if finished_blank {
+                "empty"
+            } else if blank {
                 "working"
             } else {
                 data::kind_label(kind)
@@ -2620,19 +2916,51 @@ fn log_row(s: &App, p: Paint, i: usize) -> El {
             .w(54.0),
         )
         .child(
-            text(log_line(step))
-                .font(f)
-                .color(if kind == StepKind::Error {
-                    v.fail
-                } else {
-                    p.muted()
-                })
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0)
-                .selectable(true),
-        )
+            text(if finished_blank {
+                "no output recorded".to_owned()
+            } else {
+                log_line(step)
+            })
+            .font(f)
+            .color(if kind == StepKind::Error {
+                v.fail
+            } else {
+                p.text()
+            })
+            .truncate()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+        );
+    entry = entry.child(ui::word(p, if expanded { "−" } else { "+" }, p.muted()));
+    if !expanded {
+        return entry;
+    }
+    let detail = data::step_text(step);
+    col().w_full().child(entry).child(
+        col()
+            .w_full()
+            .px(ui::PAD)
+            .py(8.0)
+            .child(full(p, "log-detail", &detail, p.text()))
+            .child(
+                ui::tactile(
+                    row()
+                        .key("open-log-step")
+                        .role("button")
+                        .label("Open in timeline")
+                        .h(26.0)
+                        .center_y(),
+                    p,
+                )
+                .child(ui::word(p, "Timeline →", p.accent()))
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    s.traj.tab = Tab::Timeline;
+                    controls::set_trace(s, Trace::All, tx);
+                    select(s, i, tx);
+                }),
+            ),
+    )
 }
 
 fn log_line(step: &AtifStep) -> String {
@@ -2695,6 +3023,38 @@ mod tests {
     fn click(rt: &mut Runtime<App>, key: &str) {
         rt.click(key);
         rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn verdict_links_open_the_first_error_and_full_verifier_at_both_widths() {
+        for size in [WINDOW, (960.0, 640.0)] {
+            let mut rt = Runtime::new(App::demo(), app::view, size, Env::new(true, 2.0));
+            rt.state.view = View::Trajectory;
+            let (r, t) = rt.state.traj.trial.unwrap();
+            let trial = &mut rt.state.data.runs[r].trials[t];
+            trial.rec.status = TrialStatus::Errored;
+            trial.rec.error = Some("runner crashed\nexit 42".into());
+            trial.steps = vec![
+                AtifStep::new(1, StepKind::Thinking, "start"),
+                AtifStep::new(2, StepKind::Error, "stop"),
+            ];
+            rt.frame(0.0);
+            assert!(says(&rt, "failure-line", "runner crashed"));
+            assert!(!says(&rt, "failure-line", "exit 42"));
+            click(&mut rt, "first-error");
+            assert_eq!(selected(&rt.state), 1);
+            click(&mut rt, "open-verifier");
+            assert_eq!(rt.state.traj.tab, Tab::Verifier);
+            assert!(says(&rt, "v-error", "exit 42"));
+            rt.update(|s, _| {
+                s.traj.tab = Tab::Timeline;
+                let rec = &mut s.data.runs[r].trials[t].rec;
+                rec.status = TrialStatus::Cancelled;
+                rec.error = None;
+            });
+            rt.frame(0.0);
+            assert!(says(&rt, "failure-line", "cancelled"));
+        }
     }
 
     #[test]
@@ -2762,6 +3122,41 @@ mod tests {
         assert_eq!(state.trial, Some((r, t + 1)));
         assert_eq!(state.preview_lines, 3);
         assert!(!state.wrap && state.wall_time);
+    }
+
+    #[test]
+    fn rollout_names_and_states_survive_mixed_models() {
+        let mut rt = demo();
+        let (r, _) = rt.state.traj.trial.unwrap();
+        rt.update(|s, _| {
+            s.traj.open(r, 0, false);
+            let trials = &mut s.data.runs[r].trials;
+            trials.truncate(3);
+            for (trial, (model, status)) in trials.iter_mut().zip([
+                ("vendor/alpha-latest", TrialStatus::Cancelled),
+                ("vendor/beta", TrialStatus::Queued),
+                ("vendor/gamma", TrialStatus::TimedOut),
+            ]) {
+                trial.rec.task_id = "suite/example".into();
+                trial.rec.model = model.into();
+                trial.rec.status = status;
+            }
+        });
+        rt.frame(0.0);
+        for (i, (name, status)) in [
+            ("alpha", "cancelled"),
+            ("beta", "queued"),
+            ("gamma", "timed out"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let key = group_key(i);
+            assert!(says(&rt, &key, "example") && !says(&rt, &key, "suite/"));
+            assert!(says(&rt, &key, name) && !says(&rt, &key, "vendor/"));
+            assert!(says(&rt, &key, status));
+        }
+        assert!(!says(&rt, "run-picker", "queued"));
     }
 
     #[test]
@@ -3226,6 +3621,77 @@ mod tests {
         rt.update(|s, _| scene_live(s));
         rt.frame(0.0);
         assert_run(&rt);
+    }
+
+    #[test]
+    fn mixed_attempts_report_the_ratio_and_patch_preserves_the_failure_reason() {
+        let mut rt = demo();
+        let (r, t) = rt.state.traj.trial.unwrap();
+        rt.update(|s, _| {
+            let run = &mut s.data.runs[r];
+            run.name = "all".into();
+            let mut failed = run.trials[t].clone();
+            failed.rec.status = TrialStatus::Failed;
+            let reward = failed.rec.reward.as_mut().unwrap();
+            reward.gates.clear();
+            reward.gates.insert(
+                "latency".into(),
+                GateResult {
+                    passed: false,
+                    value: Some(99.0),
+                    threshold: Some(50.0),
+                    unit: Some("ms".into()),
+                    message: Some("request budget exceeded".into()),
+                },
+            );
+            let mut pass = failed.clone();
+            pass.rec.status = TrialStatus::Passed;
+            run.trials = vec![pass.clone(), pass, failed];
+            s.traj.open(r, 2, false);
+            s.traj.tab = Tab::Diff;
+        });
+        rt.frame(0.0);
+        assert!(says(&rt, &group_key(0), "2/3 passed"));
+        assert!(says(&rt, "failure-line", "latency"));
+        assert!(says(&rt, "failure-line", "request budget exceeded"));
+        click(&mut rt, "open-verifier");
+        assert!(says(&rt, "vgate-latency", "99 ms"));
+        assert!(says(&rt, "vgate-latency", "50 ms"));
+    }
+
+    #[test]
+    fn generated_patches_are_folded_after_source_and_can_be_revealed() {
+        let mut rt = demo();
+        let (r, t) = rt.state.traj.trial.unwrap();
+        rt.update(|s,_| {
+            s.data.runs[r].trials[t].diff = "diff --git a/x.pyc b/x.pyc\nGIT binary patch\nliteral 42\nencoded\ndiff --git a/x.py b/x.py\n@@ -1 +1 @@\n-before\n+after".into();
+            s.traj.tab = Tab::Diff;
+        });
+        rt.frame(0.0);
+        assert!(says(&rt, "workspace-diff", "+after"));
+        assert!(!says(&rt, "workspace-diff", "encoded"));
+        click(&mut rt, "binary-files");
+        assert!(says(&rt, "workspace-diff", "encoded"));
+        click(&mut rt, "binary-files");
+        assert!(!says(&rt, "workspace-diff", "encoded"));
+    }
+
+    #[test]
+    fn log_steps_expand_in_place_and_can_open_the_matching_step() {
+        let mut rt = demo();
+        let (r, t) = rt.state.traj.trial.unwrap();
+        rt.update(|s, _| {
+            let trial = &mut s.data.runs[r].trials[t];
+            trial.steps[1] = AtifStep::new(2, StepKind::Error, "short\nfull diagnostics");
+            trial.agent_log.clear();
+            s.traj.tab = Tab::Logs;
+        });
+        rt.frame(0.0);
+        click(&mut rt, "log-step-1");
+        assert!(says(&rt, "log-lines", "full diagnostics"));
+        click(&mut rt, "open-log-step");
+        assert_eq!(rt.state.traj.tab, Tab::Timeline);
+        assert_eq!(selected(&rt.state), 1);
     }
 
     #[test]

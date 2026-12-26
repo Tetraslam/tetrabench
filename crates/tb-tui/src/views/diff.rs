@@ -1,5 +1,6 @@
 use super::matrix::{cols, fit};
 use crate::app::{Line, State};
+use crate::{charts, labels};
 use opentui::prelude::KeyEvent;
 use tb_core::{
     Interval, RunDiff, TaskOutcome, TrialRecord, TrialStatus, paired_bootstrap_diff_with_level,
@@ -17,6 +18,9 @@ pub(crate) struct Options {
 
 #[derive(Default, Copy, Clone)]
 struct Summary {
+    means: [f64; 2],
+    lower: usize,
+    higher: usize,
     delta: f64,
     ci: Interval,
     p: f64,
@@ -40,7 +44,7 @@ impl Metric {
     }
     fn label(self) -> (&'static str, &'static str, usize, f64) {
         match self {
-            Self::Pass => ("pass", "pp", 1, 100.),
+            Self::Pass => ("pass", "pts", 1, 100.),
             Self::Cost => ("cost", "USD", 4, 1.),
             Self::Wall => ("wall", "s", 1, 1.),
         }
@@ -51,11 +55,69 @@ const SAMPLES: [usize; 4] = [5000, 10000, 25000, 1000];
 const LEVELS: [usize; 3] = [95, 99, 90];
 const SEED: u64 = 4740;
 
+/// Prefer a sweep over a smoke test, then the selected candidate, then recency.
+pub(crate) fn auto_select(s: &mut State) {
+    let mut scored: Vec<_> = (0..s.data.runs.len())
+        .filter(|&i| labels::scored(s, i) > 0)
+        .collect();
+    scored.sort_by_cached_key(|&i| {
+        let rows = s.records(i);
+        (
+            rows.iter().all(|t| t.task_id == rows[0].task_id),
+            i != s.run,
+        )
+    });
+    for (pos, &b) in scored.iter().enumerate() {
+        let tasks: std::collections::HashSet<_> = s
+            .records(b)
+            .iter()
+            .filter(|t| charts::verdict(t).is_some())
+            .map(|t| t.task_id.as_str())
+            .collect();
+        for &a in &scored[pos + 1..] {
+            if s.records(a)
+                .iter()
+                .any(|t| charts::verdict(t).is_some() && tasks.contains(t.task_id.as_str()))
+                && labels::comparable(s, a, b)
+            {
+                s.base = a;
+                s.run = b;
+                return;
+            }
+        }
+    }
+    // Leave two distinct sides available for manual comparison.
+    s.run = scored
+        .first()
+        .copied()
+        .unwrap_or(s.run.min(s.data.runs.len().saturating_sub(1)));
+    s.base = scored
+        .get(1)
+        .copied()
+        .unwrap_or_else(|| (s.run + 1) % s.data.runs.len().max(1));
+}
+
 pub(crate) fn compute(s: &State) -> RunDiff {
     let o = &s.comparison;
     let draws = SAMPLES[o.samples];
     let level = LEVELS[o.level];
-    let d = RunDiff::compute(s.records(s.base), s.trials(), draws, SEED);
+    let mut d = RunDiff::compute(s.records(s.base), s.trials(), draws, SEED);
+    // The app drills into d.tasks[row]. Reorder the actual slice, not its projection.
+    let flips = d.regressions + d.improvements;
+    let tail = &mut d.tasks[flips..];
+    tail.sort_by_key(|t| match t.b.pass_rate().total_cmp(&t.a.pass_rate()) {
+        std::cmp::Ordering::Less => 0,
+        std::cmp::Ordering::Greater => 1,
+        std::cmp::Ordering::Equal => 2,
+    });
+    let lower = tail.partition_point(|t| t.b.pass_rate() < t.a.pass_rate());
+    let higher = tail[lower..].partition_point(|t| t.b.pass_rate() > t.a.pass_rate());
+    let mut means = [0.; 2];
+    for t in &d.tasks {
+        means[0] += t.a.pass_rate();
+        means[1] += t.b.pass_rate();
+    }
+    let means = means.map(|v| 100. * v / d.tasks.len().max(1) as f64);
     let mut b = d.pass_rate.clone();
     if o.metric != Metric::Pass || level != 95 {
         let mut tasks: Vec<_> = d.tasks.iter().collect();
@@ -67,6 +129,9 @@ pub(crate) fn compute(s: &State) -> RunDiff {
         b = paired_bootstrap_diff_with_level(&pairs, draws, SEED, level as f64 / 100.);
     }
     o.summary.set(Summary {
+        means,
+        lower,
+        higher,
         delta: b.delta,
         ci: b.ci95,
         p: b.p_value,
@@ -136,7 +201,7 @@ pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
     true
 }
 
-/// Pick a reproducible example of the task verdict, preferring a scored trial.
+/// A passing majority can hide a failed gate. Open that attempt first.
 pub(crate) fn example<'a>(
     rows: &'a [TrialRecord],
     id: &str,
@@ -144,7 +209,8 @@ pub(crate) fn example<'a>(
 ) -> Option<&'a TrialRecord> {
     rows.iter().filter(|t| t.task_id == id).min_by_key(|t| {
         (
-            !t.status.is_terminal() || t.status == TrialStatus::Cancelled,
+            charts::verdict(t).is_none(),
+            !(charts::verdict(t) == Some(false) && labels::reason(t).is_some()),
             (t.status == TrialStatus::Passed) != passed,
             &t.model,
             t.attempt,
@@ -154,11 +220,32 @@ pub(crate) fn example<'a>(
 }
 
 pub(crate) fn len(s: &State) -> usize {
+    let summary = s.comparison.summary.get();
+    let changes = s.diff.regressions + s.diff.improvements + summary.lower + summary.higher;
     if s.unchanged {
         s.diff.tasks.len()
     } else {
-        s.diff.regressions + s.diff.improvements
+        changes
     }
+}
+
+fn signed(value: f64, precision: usize) -> String {
+    if value.abs() < 0.5 * 10f64.powi(-(precision as i32)) {
+        format!("{:.*}", precision, 0.)
+    } else {
+        format!("{value:+.precision$}")
+    }
+}
+
+fn cost(value: f64) -> String {
+    signed(
+        value,
+        if value != 0. && value.abs() < 0.00005 {
+            6
+        } else {
+            4
+        },
+    )
 }
 
 pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
@@ -173,7 +260,7 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
         let mut lines = vec![
             vec![(
                 format!(
-                    "Choose run {}    ↑ ↓ move    Enter select    Esc cancel",
+                    "Choose run {}    passed / scored    ↑ ↓ move    Enter select    Esc cancel",
                     if a { "A" } else { "B" }
                 ),
                 p.muted,
@@ -189,13 +276,40 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
                 " "
             };
             let mark = if i == row { "›" } else { " " };
+            let records = s.records(i);
+            let n = labels::scored(s, i);
+            let score = if n == 0 {
+                "unscored".to_owned()
+            } else {
+                let passed = records
+                    .iter()
+                    .filter(|t| t.status == TrialStatus::Passed)
+                    .count();
+                format!("{passed}/{n}  {:>3.0}%", 100. * passed as f64 / n as f64)
+            };
+            let mut title = labels::title(s, i);
+            if let Some(first) = records.first()
+                && records.iter().all(|t| t.task_id == first.task_id)
+                && !title.ends_with("(1 task)")
+            {
+                title.push_str(" (1t)");
+            }
             lines.push(vec![(
-                format!(
-                    "{mark} {side}  {:<24}  {}",
-                    fit(&r.run_id, 24),
-                    fit(&r.name, width.saturating_sub(31))
+                fit(
+                    &format!(
+                        "{mark} {side}  {score:>15}  #{:<3} {:<9}  {title}",
+                        i + 1,
+                        r.status.as_str()
+                    ),
+                    width,
                 ),
-                if i == row { p.accent } else { p.ink },
+                if i == row {
+                    p.accent
+                } else if n == 0 {
+                    p.muted
+                } else {
+                    p.ink
+                },
             )]);
         }
         return lines;
@@ -208,17 +322,32 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     }
     let d = &s.diff;
     let b = &d.pass_rate;
-    let name_width = width.saturating_sub(30) / 2;
-    let names = vec![
-        ("A ".into(), p.muted),
-        (fit(&runs[s.base].name, name_width), p.ink),
-        ("  →  B ".into(), p.muted),
-        (fit(&runs[s.run].name, name_width), p.ink),
-        ("    a/b pick   s swap".into(), p.muted),
-    ];
+    let [a, candidate] = [("A", s.base), ("B", s.run)].map(|(side, i)| {
+        let r = &runs[i];
+        let n = labels::scored(s, i);
+        let total = r.total.max(s.records(i).len() as u64);
+        let passed = s
+            .records(i)
+            .iter()
+            .filter(|t| t.status == TrialStatus::Passed)
+            .count();
+        let rate = if n > 0 {
+            format!("{:.1}%", passed as f64 * 100. / n as f64)
+        } else {
+            "—".into()
+        };
+        let prefix = format!(
+            "{side} #{:<3} {:<9}  overall {rate:>6}  {n}/{total} scored   ",
+            i + 1,
+            r.status.as_str()
+        );
+        let title = fit(&labels::title(s, i), width.saturating_sub(cols(&prefix)));
+        vec![(prefix, p.muted), (title, p.ink)]
+    });
     if b.n_pairs == 0 {
         return vec![
-            names,
+            a,
+            candidate,
             vec![(
                 "No shared scored tasks. Choose a different run with a or b.".into(),
                 p.warn,
@@ -227,52 +356,82 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     }
     let summary = o.summary.get();
     let (metric, unit, prec, scale) = o.metric.label();
-    let secondary = if o.metric == Metric::Pass && width >= 80 {
-        format!(
-            "   {:+.4} USD/task   {:+.1} s/task",
-            d.cost_delta_usd,
-            d.wall_delta_ms / 1000.
-        )
+    let flips = d.regressions + d.improvements;
+    let mut counts = Vec::new();
+    for (n, direction) in [
+        (summary.lower + d.regressions, "lower"),
+        (summary.higher + d.improvements, "higher"),
+    ] {
+        if n > 0 {
+            counts.push(format!(
+                "{n} {direction} rate{}",
+                if n == 1 { "" } else { "s" }
+            ));
+        }
+    }
+    if counts.is_empty() {
+        counts.push("All rates unchanged".into());
+    }
+    counts.push(format!(
+        "{flips} verdict flip{}",
+        if flips == 1 { "" } else { "s" }
+    ));
+    let excluded = d.only_in_a.len() + d.only_in_b.len();
+    if excluded > 0 {
+        counts.push(format!("{excluded} excluded"));
+    }
+    let color = if b.delta < 0. {
+        p.fail
+    } else if b.delta > 0. {
+        p.pass
     } else {
-        String::new()
+        p.ink
+    };
+    let [ma, mb] = summary.means;
+    let secondary = match o.metric {
+        Metric::Pass => format!(
+            "{} USD/attempt   {} s/attempt",
+            cost(d.cost_delta_usd),
+            signed(d.wall_delta_ms / 1000., 1)
+        ),
+        _ => format!(
+            "Δ {metric} {} {unit}/attempt",
+            signed(scale * summary.delta, prec)
+        ),
     };
     let mut out = vec![
         vec![
-            (
-                format!("Δ {metric} {:+.prec$} {unit}", scale * summary.delta),
-                p.ink,
-            ),
+            (format!("Paired task means   {ma:.1}% → {mb:.1}%   "), p.ink),
+            (format!("{} pts", signed(b.delta * 100., 1)), color),
+            (format!("   {} shared tasks", b.n_pairs), p.muted),
+        ],
+        vec![
+            (counts.join(" · "), p.ink),
+            ("   50% to pass".into(), p.muted),
+        ],
+        a,
+        candidate,
+        vec![
+            (secondary, p.ink),
             (
                 format!(
-                    "{secondary}   {} shared tasks    {}k draws",
-                    b.n_pairs,
+                    "   {}k draws   m metric   i CI   r draws",
                     SAMPLES[o.samples] / 1000
                 ),
                 p.muted,
             ),
         ],
-        names,
         vec![(
             format!(
-                "{}% CI [{:+.prec$}, {:+.prec$}] {unit}   p={:.4}    m metric   i CI   r draws   flips at 50% pass",
+                "{metric}  {}% bootstrap CI [{}, {}] {unit}   sign-flip p={:.4}",
                 LEVELS[o.level],
-                scale * summary.ci.low,
-                scale * summary.ci.high,
+                signed(scale * summary.ci.low, prec),
+                signed(scale * summary.ci.high, prec),
                 summary.p
             ),
             p.muted,
         )],
     ];
-    if !d.only_in_a.is_empty() || !d.only_in_b.is_empty() {
-        out.push(vec![(
-            format!(
-                "Excluded: {} only in A, {} only in B",
-                d.only_in_a.len(),
-                d.only_in_b.len()
-            ),
-            p.muted,
-        )]);
-    }
 
     // RunDiff orders flips first, so visible indices also identify inspect targets.
     let tasks = &d.tasks[..len(s)];
@@ -284,26 +443,45 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
         .max()
         .unwrap_or(0)
         .clamp(22, 48)
-        .min(width.saturating_sub(39));
+        .min(width.saturating_sub(59));
+    let mut failures = std::collections::HashMap::new();
+    for (side, trials) in [("A", s.records(s.base)), ("B", s.trials())] {
+        for t in trials.iter().filter(|t| charts::verdict(t) == Some(false)) {
+            let key = (side, t.task_id.as_str());
+            failures.entry(key).or_insert_with(Vec::new).push(t);
+        }
+    }
+    for rows in failures.values_mut() {
+        rows.sort_by_key(|t| {
+            (
+                labels::reason(t).is_none(),
+                &t.model,
+                t.attempt,
+                &t.trial_id,
+            )
+        });
+    }
     let mut rows = Vec::new();
     let mut cursor = 0;
     let mut first = 0;
     for (label, count, color) in [
         ("Regressions", d.regressions, p.fail),
         ("Improvements", d.improvements, p.pass),
+        ("Lower rates · same verdict", summary.lower, p.fail),
+        ("Higher rates · same verdict", summary.higher, p.pass),
         (
-            "Unchanged verdict",
-            d.unchanged_pass + d.unchanged_fail,
+            "Unchanged rates",
+            d.tasks.len() - flips - summary.lower - summary.higher,
             p.muted,
         ),
     ] {
-        let mut heading = vec![(
-            format!("{label}  {count}"),
-            if count == 0 { p.muted } else { color },
-        )];
-        if label == "Unchanged verdict" && count > 0 {
+        if count == 0 {
+            continue;
+        }
+        let mut heading = vec![(format!("{label}  {count}"), color)];
+        if label == "Unchanged rates" {
             heading.push((
-                if s.unchanged {
+                if tasks.len() == d.tasks.len() {
                     "   u hide"
                 } else {
                     "   u show"
@@ -321,7 +499,15 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
             }
             let name = fit(&t.task_id, w);
             let (a, b) = (o.metric.value(&t.a) * scale, o.metric.value(&t.b) * scale);
-            let suffix = if o.metric == Metric::Pass { "%" } else { "" };
+            let values = if o.metric == Metric::Pass {
+                format!(
+                    "{:>5} → {:<5}",
+                    format!("{}/{}", t.a.passes, t.a.trials),
+                    format!("{}/{}", t.b.passes, t.b.trials)
+                )
+            } else {
+                format!("  {a:>8.prec$}→{b:>8.prec$}")
+            };
             let mut line = vec![
                 (
                     format!(
@@ -331,12 +517,9 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
                     ),
                     if on { p.accent } else { p.ink },
                 ),
+                (values, p.ink),
                 (
-                    format!("  {a:>8.prec$}{suffix} → {b:>8.prec$}{suffix}"),
-                    p.ink,
-                ),
-                (
-                    format!("  {:>+8.prec$} {unit}", b - a),
+                    format!(" {:>6} {unit}", signed(b - a, prec)),
                     if o.metric == Metric::Pass {
                         color
                     } else {
@@ -344,12 +527,37 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
                     },
                 ),
             ];
-            if width >= w + 64 && o.metric == Metric::Pass {
+            let sides = if t.b.pass_rate() > t.a.pass_rate() {
+                ["A", "B"]
+            } else {
+                ["B", "A"]
+            };
+            if let Some((side, failed)) = sides
+                .into_iter()
+                .find_map(|side| failures.get(&(side, t.task_id.as_str())).map(|r| (side, r)))
+            {
+                let used: usize = line.iter().map(|(text, _)| cols(text)).sum();
+                let attempt = failed[0];
+                let reason =
+                    labels::reason(attempt).unwrap_or_else(|| attempt.status.as_str().to_owned());
+                let note = format!("  {side} #{}: {reason}", attempt.attempt);
+                if on && (failed.len() > 1 || cols(&note) + used > width) {
+                    rows.push(line);
+                    for attempt in failed {
+                        let reason = labels::reason(attempt)
+                            .unwrap_or_else(|| attempt.status.as_str().to_owned());
+                        let note = format!("    {side} #{}: {reason}", attempt.attempt);
+                        rows.push(vec![(fit(&note, width), p.muted)]);
+                    }
+                    continue;
+                }
+                line.push((fit(&note, width.saturating_sub(used)), p.muted));
+            } else if width >= w + 66 && o.metric == Metric::Pass {
                 line.push((
                     format!(
-                        "  {:>+7.3} USD  {:>+6.1} s",
-                        t.b.mean_cost_usd - t.a.mean_cost_usd,
-                        (t.b.mean_wall_ms - t.a.mean_wall_ms) / 1000.
+                        "  {:>9} USD  {:>6} s",
+                        cost(t.b.mean_cost_usd - t.a.mean_cost_usd),
+                        signed((t.b.mean_wall_ms - t.a.mean_wall_ms) / 1000., 1)
                     ),
                     p.muted,
                 ));
@@ -369,6 +577,149 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn skips_dead_runs_and_disjoint_scores_and_shows_the_failed_gate() {
+        use crate::charts::tests::trial;
+        let mut s = State::default();
+        for (id, left, right) in [
+            ("smoke", TrialStatus::Cancelled, TrialStatus::Cancelled),
+            ("partial", TrialStatus::Passed, TrialStatus::Cancelled),
+            ("candidate", TrialStatus::Cancelled, TrialStatus::Failed),
+            ("baseline", TrialStatus::Cancelled, TrialStatus::Passed),
+        ] {
+            let mut rows = vec![trial(id, "left", false, 0.), trial(id, "right", false, 0.)];
+            rows[0].status = left;
+            rows[1].status = right;
+            if right == TrialStatus::Failed {
+                rows[1].reward = Some(
+                    tb_core::RewardRecord::parse_json(
+                        r#"{"reward":0,"gates":{"atomicity":{"passed":false}}}"#,
+                    )
+                    .unwrap(),
+                );
+            }
+            s.data.runs.push(tb_core::RunSummary {
+                run_id: id.into(),
+                passed: u64::from(left == TrialStatus::Passed || right == TrialStatus::Passed),
+                ..Default::default()
+            });
+            s.data.trials.insert(id.into(), rows);
+        }
+        for id in ["probe1", "probe2"] {
+            s.data.runs.push(tb_core::RunSummary {
+                run_id: id.into(),
+                ..Default::default()
+            });
+            s.data
+                .trials
+                .insert(id.into(), vec![trial(id, "left", true, 0.)]);
+        }
+        s.run = 4;
+        auto_select(&mut s);
+        assert_eq!((s.base, s.run), (3, 2));
+        s.diff = compute(&s);
+        for (width, height) in [(92, 25), (116, 33)] {
+            for picker in [None, Some((true, 3))] {
+                s.comparison.picker = picker;
+                let lines = render(&s, width, height);
+                assert!(lines.len() <= height);
+                let text = lines
+                    .into_iter()
+                    .map(|line| {
+                        let line = line.into_iter().map(|(part, _)| part).collect::<String>();
+                        assert!(cols(&line) <= width, "{line}");
+                        line
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if picker.is_some() {
+                    assert!(text.contains("1/1") && text.contains("2 tasks"), "{text}");
+                } else {
+                    assert!(
+                        text.contains("1 lower rate · 1 verdict flip")
+                            && text.contains("atomicity"),
+                        "{text}"
+                    );
+                }
+            }
+        }
+        s.comparison.picker = None;
+        let rows = s.data.trials.get_mut("candidate").unwrap();
+        rows[1].attempt = 3;
+        rows.push(trial("candidate", "right", true, 0.));
+        s.diff = compute(&s);
+        assert_eq!(s.diff.unchanged_pass, 1);
+        assert_eq!(len(&s), 1);
+        assert_eq!(example(s.trials(), "right", true).unwrap().attempt, 3);
+        assert!(
+            render(&s, 92, 25)
+                .iter()
+                .flatten()
+                .any(|(text, _)| text.contains("B #3: atomicity"))
+        );
+    }
+
+    #[test]
+    fn paired_means_exclude_unshared_tasks_and_rate_changes_keep_drilldown_order() {
+        use crate::charts::tests::trial;
+        let mut s = State::default();
+        for id in ["base", "new"] {
+            let mut rows = Vec::new();
+            for task in 0..8 {
+                for attempt in 1..=3 {
+                    let pass =
+                        attempt != 3 || !(task == 1 || (id == "new" && matches!(task, 3 | 6)));
+                    let mut row = trial(id, &format!("task-{task}"), pass, 0.1);
+                    row.attempt = attempt;
+                    rows.push(row);
+                }
+            }
+            if id == "new" {
+                rows.push(trial(id, "unshared", false, 0.1));
+            }
+            s.data.runs.push(tb_core::RunSummary {
+                run_id: id.into(),
+                ..Default::default()
+            });
+            s.data.trials.insert(id.into(), rows);
+        }
+        s.run = 1;
+        for metric in [Metric::Pass, Metric::Cost, Metric::Wall] {
+            s.comparison.metric = metric;
+            s.diff = compute(&s);
+            assert_eq!(len(&s), 2);
+            for (i, id) in ["task-3", "task-6"].into_iter().enumerate() {
+                s.row = i;
+                assert_eq!(s.diff.tasks[s.row].task_id, id);
+                let lines = render(&s, 92, 25);
+                let text = lines
+                    .iter()
+                    .flatten()
+                    .map(|(t, _)| t.as_str())
+                    .collect::<String>();
+                for part in [
+                    "95.8% → 87.5%   -8.3 pts",
+                    "2 lower rates · 0 verdict flips",
+                    "1 excluded",
+                    "84.0%",
+                    &format!("› {id}"),
+                ] {
+                    assert!(text.contains(part), "{part}: {text}");
+                }
+                if metric == Metric::Pass {
+                    assert!(text.contains("3/3 → 2/3"));
+                }
+            }
+        }
+        s.unchanged = true;
+        assert_eq!(len(&s), 8);
+        assert!(
+            s.diff.tasks[2..]
+                .iter()
+                .all(|t| t.a.pass_rate() == t.b.pass_rate())
+        );
+    }
+
     #[test]
     fn metric_switch_keeps_the_same_pairs_and_pass_verdicts() {
         use crate::charts::tests::trial;

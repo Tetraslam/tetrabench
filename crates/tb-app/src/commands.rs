@@ -2,6 +2,7 @@
 
 use crate::app::{App, Dialog, View};
 use crate::ui;
+use crate::views::runs::summary::title;
 use rune::{El, Tx, el};
 use rune_ui::{DirectionTheme, Paint, PaletteItem, icons};
 
@@ -52,19 +53,17 @@ pub fn style_palette(node: &mut El, p: Paint, selected: Option<&str>) {
 }
 
 pub fn items(s: &App) -> Vec<PaletteItem> {
-    let mut out: Vec<PaletteItem> = View::ALL
-        .into_iter()
-        .map(|v| {
-            let (digit, chord) = (
-                v.digit().to_string(),
-                v.chord().to_ascii_uppercase().to_string(),
-            );
-            PaletteItem::new(format!("go:{}", v.key()), v.title(), "Go to")
-                .icon(v.icon())
-                .keys(&[digit.as_str()])
-                .aliases(&[format!("g {chord}").as_str(), v.key()])
-        })
-        .collect();
+    let destinations = View::ALL.into_iter().map(|v| {
+        let (digit, chord) = (
+            v.digit().to_string(),
+            v.chord().to_ascii_uppercase().to_string(),
+        );
+        PaletteItem::new(format!("go:{}", v.key()), v.title(), "Go to")
+            .icon(v.icon())
+            .keys(&[digit.as_str()])
+            .aliases(&[format!("g {chord}").as_str(), v.key()])
+    });
+    let mut out = Vec::new();
     // Offline these stay listed, and say what they are waiting on.
     let needs_tbd = |item: PaletteItem| {
         if s.offline() {
@@ -78,7 +77,7 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
             .icon(&icons::PLUS)
             .keys(&["N"])
             .aliases(&["launch", "start", "tb run"]),
-        PaletteItem::new("compare", "Compare with the previous run", "Bench")
+        PaletteItem::new("compare", "Compare runs on shared tasks", "Bench")
             .icon(&icons::LAYOUT_RIGHT)
             .keys(&["D"])
             .aliases(&["diff", "regression"]),
@@ -105,7 +104,16 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
             .keys(&["X"])
             .aliases(&["stop", "kill"]),
         );
+    } else if s.can_resume() {
+        out.push(
+            needs_tbd(
+                PaletteItem::new("resume", "Resume the selected run", "Bench")
+                    .subtitle("Confirm in Runs to retry unfinished and failed trials"),
+            )
+            .aliases(&["retry", "restart"]),
+        );
     }
+    out.extend(destinations);
     out.extend([
         PaletteItem::new(
             "toggle-mode",
@@ -148,19 +156,25 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
         PaletteItem::new(format!("theme:{}", t.id()), t.label(), "Experimental")
             .icon(&icons::PALETTE)
     }));
-    for (i, r) in s.data.runs.iter().enumerate() {
+    for r in &s.data.runs {
         let st = r.stats();
         out.push(
-            PaletteItem::new(format!("run:{i}"), format!("{}  {}", r.id, r.name), "Runs")
+            PaletteItem::new(format!("run:{}", r.id), title(r), "Runs")
                 .subtitle(format!(
-                    "{} · {} · {}/{} · {}",
-                    r.model,
-                    r.harness,
-                    st.passed,
-                    st.scored,
-                    ui::usd(st.cost_usd)
+                    "{} · {} · {} · {} · #{}",
+                    r.status.as_str(),
+                    ui::short_model(&r.model),
+                    if r.live() {
+                        format!("{}/{} done", st.scored, st.trials)
+                    } else if st.scored > 0 {
+                        format!("{}/{} passed", st.passed, st.scored)
+                    } else {
+                        "unscored".to_owned()
+                    },
+                    ui::usd(st.cost_usd),
+                    ui::short_id(&r.id)
                 ))
-                .aliases(&[r.model.as_str(), r.harness.as_str()]),
+                .aliases(&[&r.id, &r.name, &r.model, &r.harness]),
         );
     }
     out
@@ -171,12 +185,9 @@ pub fn run(s: &mut App, id: &str, tx: &mut Tx) {
         s.go(view);
         return;
     }
-    if let Some(i) = id
-        .strip_prefix("run:")
-        .and_then(|v| v.parse::<usize>().ok())
-    {
-        s.select_run(i.min(s.data.runs.len().saturating_sub(1)));
-        s.go(View::Runs);
+    if let Some(i) = id.strip_prefix("run:").and_then(|v| s.data.run_index(v)) {
+        s.reveal_run(i);
+        tx.scroll_into_view_in("rail-scroll", format!("run-{}", s.data.runs[i].id));
         return;
     }
     match id {
@@ -191,7 +202,14 @@ pub fn run(s: &mut App, id: &str, tx: &mut Tx) {
             s.go(View::Tasks);
             s.tasks.show_miner();
         }
-        "cancel" => s.press_cancel(tx),
+        "cancel" => {
+            s.go(View::Runs);
+            s.press_cancel(tx);
+        }
+        "resume" => {
+            s.go(View::Runs);
+            s.resume_selected(tx);
+        }
         "toggle-mode" => {
             let next = !s.ws.is_dark();
             s.set_dark(next, tx);

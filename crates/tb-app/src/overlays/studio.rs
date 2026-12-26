@@ -2,9 +2,19 @@ use super::*;
 use crate::app::HARNESSES;
 use crate::picker::DOTAGENTS;
 
+pub(super) fn compact(s: &App) -> bool {
+    s.new_run.advanced && s.win.get().1 < 810.
+}
+
 pub(super) fn panes(s: &App, p: Paint) -> (El, El) {
     let n = &s.new_run;
-    let gap = if s.win.get().1 < 720. { 10. } else { 16. };
+    let gap = if compact(s) {
+        4.
+    } else if s.win.get().1 < 720. {
+        10.
+    } else {
+        16.
+    };
     let mut tasks = col()
         .key("targets")
         .gap(gap)
@@ -60,10 +70,19 @@ pub(super) fn panes(s: &App, p: Paint) -> (El, El) {
         );
     }
     if n.takes_model() {
-        settings = settings.child(mods(n, p));
+        settings = settings.child(mods(n, p, compact(s)));
+    } else if n.harnesses().any(|i| HARNESSES[i] == "oracle") {
+        settings = settings.child(
+            text("Oracle runs the task’s reference solution without a model or mods.")
+                .font(p.meta())
+                .color(p.muted())
+                .wrap(),
+        );
     }
     if n.advanced {
-        tasks = tasks.child(limits(n, p)).child(metadata(n, p));
+        tasks = tasks
+            .child(limits(n, p, compact(s)))
+            .child(metadata(n, p, compact(s)));
     }
     (tasks, settings)
 }
@@ -115,6 +134,20 @@ fn models(s: &App, p: Paint) -> El {
             .on_press(move |s: &mut App| s.new_run.toggle_model(&m))
         })
         .collect();
+    let suggestions = chips("model-chips", models);
+    let suggestions = if compact(s) {
+        ui::scroller(
+            p,
+            col()
+                .key("model-options")
+                .w_full()
+                .h(CHIP_H)
+                .scroll(ScrollSpec::default())
+                .child(suggestions),
+        )
+    } else {
+        suggestions
+    };
     col()
         .key("new-run-model-pane")
         .w_full()
@@ -123,7 +156,7 @@ fn models(s: &App, p: Paint) -> El {
             TextField::new("new-run-model", &n.model, |s: &mut App| {
                 &mut s.new_run.model
             })
-            .label(if n.advanced {
+            .label(if n.advanced || selected.len() > 1 {
                 "Models · comma separated"
             } else {
                 "Model"
@@ -135,7 +168,7 @@ fn models(s: &App, p: Paint) -> El {
             )
             .build(p),
         )
-        .child(chips("model-chips", models))
+        .child(suggestions)
 }
 
 fn flag(p: Paint, key: &str, title: &str, on: bool, access: fn(&mut NewRun) -> &mut bool) -> El {
@@ -155,13 +188,17 @@ fn flag(p: Paint, key: &str, title: &str, on: bool, access: fn(&mut NewRun) -> &
         })
 }
 
-fn limits(n: &NewRun, p: Paint) -> El {
-    let mut workers =
-        row()
-            .key("workers")
-            .center_y()
-            .gap(8.)
-            .child(flag(p, "auto-j", "Auto", n.auto, |n| &mut n.auto));
+fn limits(n: &NewRun, p: Paint, compact: bool) -> El {
+    let mut workers = row().key("workers").center_y().gap(8.).child(
+        flag(
+            p,
+            "auto-j",
+            if compact { "Auto workers" } else { "Auto" },
+            n.auto,
+            |n| &mut n.auto,
+        )
+        .help("Use the daemon’s concurrency limit"),
+    );
     if !n.auto {
         workers = workers.child(
             n.concurrency
@@ -171,13 +208,20 @@ fn limits(n: &NewRun, p: Paint) -> El {
                 .w(62.),
         );
     }
-    let mut timeout = row().key("timeout").center_y().gap(8.).child(flag(
-        p,
-        "task-default",
-        "Task default",
-        n.task_default,
-        |n| &mut n.task_default,
-    ));
+    let mut timeout = row().key("timeout").center_y().gap(8.).child(
+        flag(
+            p,
+            "task-default",
+            if compact {
+                "Task timeout"
+            } else {
+                "Task default"
+            },
+            n.task_default,
+            |n| &mut n.task_default,
+        )
+        .help("Use each task’s own timeout"),
+    );
     if !n.task_default {
         timeout = timeout.child(
             n.timeout
@@ -190,19 +234,20 @@ fn limits(n: &NewRun, p: Paint) -> El {
                 .w(86.),
         );
     }
-    row()
-        .key("limits")
-        .w_full()
-        .gap(18.)
-        .flex_wrap()
-        .child(choice(p, "concurrency", "Concurrency", workers))
-        .child(choice(p, "duration", "Timeout", timeout))
+    let limits = row().key("limits").w_full().gap(18.).flex_wrap();
+    if compact {
+        limits.child(workers).child(timeout)
+    } else {
+        limits
+            .child(choice(p, "concurrency", "Concurrency", workers))
+            .child(choice(p, "duration", "Timeout", timeout))
+    }
 }
 
-fn metadata(n: &NewRun, p: Paint) -> El {
+fn metadata(n: &NewRun, p: Paint, compact: bool) -> El {
     col()
         .key("metadata")
-        .gap(10.)
+        .gap(if compact { 5. } else { 10. })
         .w_full()
         .child(
             row()
@@ -231,57 +276,77 @@ fn metadata(n: &NewRun, p: Paint) -> El {
                 ),
         )
         .child(
-            choice(
-                p,
-                "run-labels",
-                "Tags · Enter to add",
-                n.tags.build(p, "run-tags", "Add a tag", |s: &mut App| {
-                    &mut s.new_run.tags
-                }),
-            )
-            .w_full(),
+            row()
+                .w_full()
+                .gap(12.)
+                .center_y()
+                .child(
+                    choice(
+                        p,
+                        "run-labels",
+                        "Tags · Enter to add",
+                        n.tags.build(p, "run-tags", "Add a tag", |s: &mut App| {
+                            &mut s.new_run.tags
+                        }),
+                    )
+                    .grow(1.)
+                    .flex_basis(0.)
+                    .min_w(0.),
+                )
+                .child(flag(p, "run-notify", "Notify on finish", n.notify, |n| {
+                    &mut n.notify
+                })),
         )
-        .child(flag(
-            p,
-            "run-notify",
-            "Notify when finished",
-            n.notify,
-            |n| &mut n.notify,
-        ))
 }
 
-fn mods(n: &NewRun, p: Paint) -> El {
-    let mut pane = col().key("new-run-mod-pane").w_full().gap(9.).child(
-        row()
-            .key("stack-controls")
-            .w_full()
-            .center_y()
-            .gap(10.)
-            .flex_wrap()
-            .child(ui::eyebrow(
-                p,
-                if n.advanced || !n.alternatives.is_empty() {
-                    "Mod baseline"
-                } else {
-                    "Mods"
-                },
-            ))
-            .child(
-                Segmented::new("mod", &MODS, Some(n.mods))
-                    .label("Mod stack")
-                    .compact(true)
-                    .segment_help(1, DOTAGENTS)
-                    .segment_help(2, "Layer paths with +, base first")
-                    .on_pick(|s: &mut App, i, tx| {
-                        s.new_run.mods = i;
-                        s.new_run.mod_error = None;
-                        if MODS[i] == "custom" {
-                            tx.focus_when_shown(MOD_INPUT, false);
-                        }
-                    })
-                    .build(p),
-            ),
-    );
+fn mods(n: &NewRun, p: Paint, compact: bool) -> El {
+    let mut controls = row()
+        .key("stack-controls")
+        .w_full()
+        .center_y()
+        .gap(10.)
+        .flex_wrap()
+        .child(ui::eyebrow(
+            p,
+            if n.advanced || !n.alternatives.is_empty() {
+                "Mod baseline"
+            } else {
+                "Mods"
+            },
+        ))
+        .child(
+            Segmented::new("mod", &MODS, Some(n.mods))
+                .label("Mod stack")
+                .compact(true)
+                .segment_help(1, DOTAGENTS)
+                .segment_help(2, "Layer paths with +, base first")
+                .on_pick(|s: &mut App, i, tx| {
+                    s.new_run.mods = i;
+                    s.new_run.mod_error = None;
+                    if MODS[i] == "custom" {
+                        tx.focus_when_shown(MOD_INPUT, false);
+                    }
+                })
+                .build(p),
+        );
+    if n.advanced {
+        controls = controls.child(
+            Button::new("Add alternative")
+                .key("add-variant")
+                .size(ButtonSize::Small)
+                .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                    let variants = &mut s.new_run.alternatives;
+                    tx.focus_when_shown(format!("stack-{}-input", variants.len()), false);
+                    variants.push(rune::TextEdit::new(""));
+                })
+                .build(p),
+        );
+    }
+    let mut pane = col()
+        .key("new-run-mod-pane")
+        .w_full()
+        .gap(if compact { 5. } else { 9. })
+        .child(controls);
     if MODS[n.mods] == "custom" {
         pane = pane.child(
             TextField::new("new-run-mod", &n.mod_path, |s: &mut App| {
@@ -322,31 +387,6 @@ fn mods(n: &NewRun, p: Paint) -> El {
                     ),
             );
         }
-        pane = pane.child(
-            row()
-                .key("add-stack")
-                .gap(10.)
-                .center_y()
-                .w_full()
-                .child(
-                    Button::new("Add alternative")
-                        .key("add-variant")
-                        .size(ButtonSize::Small)
-                        .on_press_tx(|s: &mut App, tx: &mut Tx| {
-                            let variants = &mut s.new_run.alternatives;
-                            tx.focus_when_shown(format!("stack-{}-input", variants.len()), false);
-                            variants.push(rune::TextEdit::new(""));
-                        })
-                        .build(p),
-                )
-                .child(
-                    text("Join layers with +, base first")
-                        .font(p.meta())
-                        .color(p.muted())
-                        .wrap()
-                        .shrink(),
-                ),
-        );
         if n.mods != 0 || !n.alternatives.is_empty() {
             pane = pane
                 .child(
@@ -378,19 +418,31 @@ fn mods(n: &NewRun, p: Paint) -> El {
                         ),
                 )
                 .child(
-                    TextField::new("mod-set", &n.set, |s: &mut App| &mut s.new_run.set)
-                        .label("Set on final layer")
-                        .placeholder("path=value")
-                        .build(p),
-                )
-                .child(flag(
-                    p,
-                    "mod-strip",
-                    "Strip missing secrets",
-                    n.strip,
-                    |n| &mut n.strip,
-                ));
+                    row()
+                        .w_full()
+                        .gap(12.)
+                        .center_y()
+                        .child(
+                            TextField::new("mod-set", &n.set, |s: &mut App| &mut s.new_run.set)
+                                .label("Set on final layer")
+                                .placeholder("path=value")
+                                .build(p)
+                                .flex_basis(0.)
+                                .grow(1.)
+                                .min_w(0.),
+                        )
+                        .child(flag(
+                            p,
+                            "mod-strip",
+                            "Strip missing secrets",
+                            n.strip,
+                            |n| &mut n.strip,
+                        )),
+                );
         }
     }
-    pane.child(modal::field_error(p, "mod-error", n.mod_error))
+    pane.children(
+        n.current_mod_error()
+            .map(|msg| modal::field_error(p, "mod-error", Some(msg))),
+    )
 }

@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rune::{Color, El, LineCap, ScrollSpec, Shape, Tx, canvas, col, el, row, text};
 use rune_ui::{EmptyState, Paint, Picker, PickerOption, PickerState, Segmented, icons};
-use tb_core::{ParetoPoint, pareto_frontier, pass_at_k, pass_pow_k, wilson_ci_95};
+use tb_core::{ParetoPoint, RunStatus, TrialStatus, pareto_frontier, wilson_ci_95};
 
 use super::Hint;
 use crate::app::{App, Press, View};
-use crate::data::{Dataset, Run, RunStats, Trial};
+use crate::data::{Dataset, Run, RunStats, Trial, reliability as task_reliability};
 use crate::theme::verdict;
 use crate::ui;
 
@@ -37,6 +37,7 @@ pub struct State {
     wilson: bool,
     oracle: bool,
     running: bool,
+    singles: bool,
     suite: Option<String>,
     picker: PickerState,
 }
@@ -50,6 +51,7 @@ impl Default for State {
             wilson: true,
             oracle: false,
             running: true,
+            singles: false,
             suite: None,
             picker: PickerState::default(),
         }
@@ -162,42 +164,51 @@ struct Item<'a> {
     ci: Option<[f64; 2]>,
     stats: RunStats,
     label: String,
+    total_tasks: usize,
+    measured_tasks: u64,
+}
+
+impl Item<'_> {
+    fn complete(&self) -> bool {
+        self.run.status == RunStatus::Completed
+            && self.stats.scored == self.stats.trials
+            && self.measured_tasks == self.total_tasks as u64
+    }
+    fn coverage(&self) -> String {
+        format!("{}/{} tasks", self.measured_tasks, self.total_tasks)
+    }
+    fn attempts(&self) -> String {
+        let cancelled = self
+            .run
+            .trials
+            .iter()
+            .filter(|t| t.rec.status == TrialStatus::Cancelled)
+            .count();
+        let mut copy = format!("{}/{} passed", self.stats.passed, self.stats.scored);
+        if cancelled > 0 {
+            copy.push_str(&format!(" · {cancelled} cancelled"));
+        }
+        copy
+    }
 }
 
 fn is_oracle(r: &Run) -> bool {
     r.harness == "oracle" || r.model == "oracle"
 }
 
-/// Model names, told apart by age (or id, when ages tie) where two runs share one.
-fn labels(d: &Dataset) -> Vec<String> {
-    let base = |r: &Run| {
-        if r.model.is_empty() {
-            r.id.clone()
-        } else {
-            r.model.clone()
-        }
-    };
-    let age = |r: &Run| ui::age(d.now_unix, r.started_unix);
-    d.runs
-        .iter()
-        .enumerate()
-        .map(|(i, r)| {
-            let twins: Vec<&Run> = d
-                .runs
-                .iter()
-                .enumerate()
-                .filter(|(j, o)| *j != i && base(o) == base(r))
-                .map(|(_, o)| o)
-                .collect();
-            if twins.is_empty() {
-                base(r)
-            } else if twins.iter().all(|o| age(o) != age(r)) {
-                format!("{} · {}", base(r), age(r))
-            } else {
-                format!("{} · {}", base(r), r.id)
-            }
-        })
-        .collect()
+#[derive(Default)]
+struct Counts {
+    unscored: usize,
+    ineligible: usize,
+    singles: usize,
+}
+
+fn run_label(run: &Run) -> String {
+    let model = ui::short_model(&run.model);
+    let model = if model.is_empty() { &run.name } else { model };
+    let id = ui::short_id(&run.id);
+    let suffix = id.get(id.len().saturating_sub(4)..).unwrap_or(id);
+    format!("{model} #{suffix}")
 }
 
 // Keep traces and log buffers out of the filtered projection. Run::stats and all
@@ -236,19 +247,24 @@ fn project<'a>(d: &'a Dataset, r: &'a Run, suite: Option<&str>) -> Cow<'a, Run> 
     })
 }
 
-fn items<'a>(d: &'a Dataset, st: &State) -> (Vec<Item<'a>>, Vec<Item<'a>>) {
+fn items<'a>(d: &'a Dataset, st: &State) -> (Vec<Item<'a>>, Vec<Item<'a>>, Counts) {
+    let mut counts = Counts::default();
     let all = d
         .runs
         .iter()
-        .zip(labels(d))
         .enumerate()
-        .filter(|(_, (r, _))| st.running || !r.live())
-        .filter_map(|(index, (r, label))| {
+        .filter(|(_, r)| st.running || !r.live())
+        .filter_map(|(index, r)| {
             let run = project(d, r, st.suite.as_deref());
             if st.suite.is_some() && run.trials.is_empty() {
                 return None;
             }
             let stats = run.stats();
+            if stats.scored == 0 {
+                counts.unscored += 1;
+                return None;
+            }
+            let label = run_label(r);
             let x = match st.x_axis {
                 1 => stats.cost_usd,
                 2 => stats.median_wall_ms as f64,
@@ -261,11 +277,25 @@ fn items<'a>(d: &'a Dataset, st: &State) -> (Vec<Item<'a>>, Vec<Item<'a>>) {
                 }
                 _ => stats.cost_per_task,
             };
-            let y = match st.y_axis {
+            let Some(y) = (match st.y_axis {
                 1 => stats.pass_at_k,
                 2 => stats.pass_pow_k,
-                _ => stats.pass_at_1,
+                _ => Some(stats.pass_at_1),
+            }) else {
+                counts.ineligible += 1;
+                return None;
             };
+            let measured_tasks = if st.y_axis == 0 {
+                stats.tasks
+            } else {
+                stats.eligible_tasks
+            };
+            let total_tasks = run
+                .trials
+                .iter()
+                .map(|t| &t.rec.task_id)
+                .collect::<BTreeSet<_>>()
+                .len();
             let ci = if !st.wilson {
                 None
             } else if st.y_axis == 0 {
@@ -273,18 +303,17 @@ fn items<'a>(d: &'a Dataset, st: &State) -> (Vec<Item<'a>>, Vec<Item<'a>>) {
             } else {
                 // A task is one any/all observation. With more than k trials
                 // the combinatorial estimator isn't a binary observation.
-                let counts = tally(&run);
-                counts
-                    .values()
-                    .all(|&(n, _)| n <= u64::from(run.k.max(1)))
-                    .then(|| {
-                        let successes = counts
-                            .values()
-                            .filter(|&&(n, c)| if st.y_axis == 1 { c > 0 } else { c == n })
-                            .count();
-                        let interval = wilson_ci_95(successes as u64, stats.tasks);
-                        [interval.low, interval.high]
-                    })
+                let k = u64::from(run.k.max(1));
+                let mut counts = tally(&run);
+                counts.retain(|_, (n, _)| *n >= k);
+                counts.values().all(|&(n, _)| n == k).then(|| {
+                    let successes = counts
+                        .values()
+                        .filter(|&&(n, c)| if st.y_axis == 1 { c > 0 } else { c == n })
+                        .count();
+                    let interval = wilson_ci_95(successes as u64, measured_tasks);
+                    [interval.low, interval.high]
+                })
             };
             Some(Item {
                 index,
@@ -294,16 +323,20 @@ fn items<'a>(d: &'a Dataset, st: &State) -> (Vec<Item<'a>>, Vec<Item<'a>>) {
                 x,
                 y,
                 ci,
+                total_tasks,
+                measured_tasks,
             })
         });
     let (oracle, mut rest): (Vec<_>, Vec<_>) = all.partition(|i| !st.oracle && is_oracle(&i.run));
-    rest.sort_by(|a, b| {
-        (a.stats.scored == 0)
-            .cmp(&(b.stats.scored == 0))
-            .then(a.x.total_cmp(&b.x))
-            .then(a.index.cmp(&b.index))
-    });
-    (rest, oracle)
+    // Never hide the whole dataset, or discard a one-task suite projection.
+    if st.suite.is_none() && rest.iter().any(|i| i.stats.tasks > 1) {
+        counts.singles = rest.iter().filter(|i| i.stats.tasks == 1).count();
+        if !st.singles {
+            rest.retain(|i| i.stats.tasks > 1);
+        }
+    }
+    rest.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.index.cmp(&b.index)));
+    (rest, oracle, counts)
 }
 
 /// Where the highlight is in `rest`.
@@ -312,16 +345,13 @@ fn highlighted(s: &State, rest: &[Item]) -> Option<usize> {
         .as_ref()
         .and_then(|id| rest.iter().position(|i| &i.run.id == id))
         .or_else(|| {
-            let best = |live: bool| {
-                rest.iter()
-                    .enumerate()
-                    .filter(|(_, i)| i.stats.scored > 0 && i.run.live() == live)
-                    .max_by(|a, b| a.1.y.total_cmp(&b.1.y))
-                    .map(|(at, _)| at)
-            };
-            best(false).or_else(|| best(true))
+            rest.iter()
+                .enumerate()
+                .filter(|(_, i)| i.complete())
+                .max_by(|a, b| a.1.y.total_cmp(&b.1.y).then(b.1.x.total_cmp(&a.1.x)))
+                .map(|(at, _)| at)
+                .or_else(|| (!rest.is_empty()).then_some(0))
         })
-        .or_else(|| (!rest.is_empty()).then_some(0))
 }
 
 /// The slice of `n` rows that fits in `max` and holds `at`.
@@ -342,7 +372,7 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         tx.instant();
         return true;
     }
-    let (rest, _) = items(&s.data, &s.pareto);
+    let (rest, _, _) = items(&s.data, &s.pareto);
     let Some(at) = highlighted(&s.pareto, &rest) else {
         return false;
     };
@@ -393,21 +423,45 @@ pub fn hints(s: &App) -> Vec<Hint> {
 
 pub fn view(s: &App, p: Paint) -> El {
     let (pane_w, pane_h) = (s.pane_w(), s.pane_h());
-    let (rest, oracle) = items(&s.data, &s.pareto);
+    let (rest, oracle, counts) = items(&s.data, &s.pareto);
     let at = highlighted(&s.pareto, &rest);
     let tasks = rest
         .iter()
         .flat_map(|i| &i.run.trials)
+        .filter(|t| t.scored())
         .map(|t| &t.rec.task_id)
         .collect::<BTreeSet<_>>()
         .len();
     let runs = rest.len();
     let mut layer = Vec::new();
-    let context = format!(
+    let mut context = format!(
         "{runs} {} · {tasks} {}",
         if runs == 1 { "run" } else { "runs" },
         if tasks == 1 { "task" } else { "tasks" },
     );
+    if counts.unscored > 0 {
+        context.push_str(&format!(" · {} unscored hidden", counts.unscored));
+    }
+    if counts.ineligible > 0 {
+        context.push_str(&format!(" · {} below k hidden", counts.ineligible));
+    }
+    let mut actions = Vec::new();
+    if counts.singles > 0 {
+        let action = if s.pareto.singles { "Hide" } else { "Show" };
+        let noun = if counts.singles == 1 { "run" } else { "runs" };
+        let copy = format!("{action} {} single-task {noun}", counts.singles);
+        actions.push(
+            ui::tactile(row(), p)
+                .key("pareto-singles")
+                .role("button")
+                .label(copy.clone())
+                .h(28.)
+                .px(8.)
+                .center_y()
+                .on_press(|s: &mut App| s.pareto.singles = !s.pareto.singles)
+                .child(ui::word(p, &copy, p.text())),
+        );
+    }
     let root = col()
         .key("pareto")
         .w_full()
@@ -418,31 +472,40 @@ pub fn view(s: &App, p: Paint) -> El {
             "pareto-head",
             View::Pareto.title(),
             &context,
-            vec![],
+            actions,
         ))
         .child(controls(s, p, &mut layer))
         .child(ui::hrule(p));
 
-    if rest.iter().all(|i| i.stats.scored == 0) {
+    if rest.is_empty() {
         let running = s.data.runs.iter().any(Run::live);
         return root.children(layer).child(
             col().w_full().grow(1.0).center().child(
-                EmptyState::new("pareto-empty", &icons::CHART, "Nothing scored yet")
-                    .description(
-                        if s.data
-                            .runs
-                            .iter()
-                            .any(|r| r.trials.iter().any(Trial::scored))
-                        {
-                            "Try another suite or include oracle and running runs."
-                        } else if running {
-                            "The first graded attempt draws the first point."
-                        } else {
-                            "Figures need at least one graded attempt. Start a run to draw them."
-                        },
-                    )
-                    .hint(&["N"])
-                    .build(p),
+                EmptyState::new(
+                    "pareto-empty",
+                    &icons::CHART,
+                    if counts.ineligible > 0 {
+                        "Not enough attempts for k"
+                    } else {
+                        "Nothing scored yet"
+                    },
+                )
+                .description(if counts.ineligible > 0 {
+                    "Select pass@1 or wait for k scored attempts on one task."
+                } else if s
+                    .data
+                    .runs
+                    .iter()
+                    .any(|r| r.trials.iter().any(Trial::scored))
+                {
+                    "Try another suite or include oracle and running runs."
+                } else if running {
+                    "The first graded attempt draws the first point."
+                } else {
+                    "Figures need at least one graded attempt. Start a run to draw them."
+                })
+                .hint(&["N"])
+                .build(p),
             ),
         );
     }
@@ -480,14 +543,18 @@ pub fn view(s: &App, p: Paint) -> El {
             .child(ui::word(p, "other runs", p.muted()))
     });
     // Off the axis, so the runs' rows stand level with the same runs' in Reliability.
-    let reference = oracle.iter().find(|o| o.stats.scored > 0).map(|o| {
-        ui::word(
-            p,
-            &format!("oracle median {}", ui::dur(o.stats.median_wall_ms)),
-            p.muted(),
-        )
-        .mr(12.)
-    });
+    let reference = oracle
+        .iter()
+        .filter(|o| o.complete())
+        .max_by_key(|o| o.run.started_unix)
+        .map(|o| {
+            ui::word(
+                p,
+                &format!("oracle median {}", ui::dur(o.stats.median_wall_ms)),
+                p.muted(),
+            )
+            .mr(12.)
+        });
     let multiples = [
         ui::section(
             p,
@@ -781,11 +848,11 @@ fn place(
 }
 
 /// Non-dominated runs on accuracy and cost alone, cheapest first, as positions in `rest`.
-fn frontier(rest: &[Item], with_live: bool) -> Vec<usize> {
+fn frontier(rest: &[Item]) -> Vec<usize> {
     let points: Vec<ParetoPoint> = rest
         .iter()
         .enumerate()
-        .filter(|(_, i)| i.stats.scored > 0 && (with_live || !i.run.live()))
+        .filter(|(_, i)| i.complete())
         .map(|(at, i)| ParetoPoint {
             id: at.to_string(),
             accuracy: i.y,
@@ -827,20 +894,17 @@ fn hero(
     let (left, right, top, base) = (42.0, w - 14.0, 36.0, plot_h - 52.0);
     let y = |a: f64| base - a.clamp(0.0, 1.0) as f32 * (base - top);
 
-    let drawn: Vec<(usize, &Item)> = rest
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| i.stats.scored > 0)
-        .collect();
+    let drawn: Vec<_> = rest.iter().enumerate().collect();
     let costs: Vec<f64> = drawn.iter().map(|(_, i)| i.x).collect();
     let under = |i: &Item| {
         let mut line = format!("{:.2}  {}", i.y, s.pareto.format_x(i.x));
-        if i.run.live() {
-            line.push_str(if s.offline() {
-                "  was running"
-            } else {
-                "  running"
-            });
+        if !i.complete() {
+            let status = match i.run.status {
+                RunStatus::Running if s.offline() => "was running",
+                RunStatus::Completed => "partial",
+                status => status.as_str(),
+            };
+            line.push_str(&format!("  {status} · {}", i.coverage()));
         }
         line
     };
@@ -854,15 +918,9 @@ fn hero(
     let of = |ids: &[usize]| -> Vec<[f32; 2]> {
         ids.iter().filter_map(|&i| rest.get(i)).map(&xy).collect()
     };
-    let on_solid = frontier(rest, false);
-    let on_any = frontier(rest, true);
+    let on_solid = frontier(rest);
     let solid_line = steps(&of(&on_solid));
-    let live_line = if on_any == on_solid {
-        Vec::new()
-    } else {
-        steps(&of(&on_any))
-    };
-    let hi = at.and_then(|a| rest.get(a)).filter(|i| i.stats.scored > 0);
+    let hi = at.and_then(|a| rest.get(a));
 
     let mut shape = Shape::new();
     let mut marks = Vec::new();
@@ -961,7 +1019,7 @@ fn hero(
     ));
     if let Some(o) = oracle
         .iter()
-        .filter(|o| o.stats.scored > 0)
+        .filter(|o| o.complete())
         .max_by_key(|o| o.run.started_unix)
     {
         let oy = y(o.y);
@@ -1009,7 +1067,7 @@ fn hero(
     let ink_of = |n: usize, i: &Item| {
         if chosen(i) {
             v.live
-        } else if on_any.contains(&n) {
+        } else if on_solid.contains(&n) {
             p.text()
         } else {
             p.faint()
@@ -1024,17 +1082,20 @@ fn hero(
         };
         let [lo, up] = interval.map(y);
         let ink = ink_of(*n, i).alpha(0.6);
-        shape = shape.line([x, lo], [x, up], 1.0, LineCap::Butt, ink);
+        shape = if i.complete() {
+            shape.line([x, lo], [x, up], 1.0, LineCap::Butt, ink)
+        } else {
+            dashed(shape, &[[x, lo], [x, up]], ink)
+        };
         for end in [lo, up] {
             shape = shape.line([x - 3.0, end], [x + 3.0, end], 1.0, LineCap::Butt, ink);
         }
         whiskers.push([x - 9.0, up - 4.0, 18.0, lo - up + 8.0]);
     }
-    shape = dashed(shape, &live_line, p.muted());
     if solid_line.len() > 1 {
         shape = shape.stroke(solid_line.clone(), 1.75, p.text());
     }
-    for pair in solid_line.windows(2).chain(live_line.windows(2)) {
+    for pair in solid_line.windows(2) {
         let [a, b] = [pair[0], pair[1]];
         soft.push([
             a[0].min(b[0]) - 2.0,
@@ -1045,15 +1106,18 @@ fn hero(
     }
 
     let mut pulses = Vec::new();
-    for (n, i) in &drawn {
+    // A selected point stays visible even when several runs coincide.
+    let mut dots = drawn.clone();
+    dots.sort_by_key(|(_, i)| chosen(i));
+    for (n, i) in &dots {
         let [x, py] = xy(i);
         let ink = ink_of(*n, i);
         solid.push([x - 6.0, py - 6.0, 12.0, 12.0]);
         let r = if chosen(i) { 5.0 } else { 4.0 };
         shape = disc(shape, [x, py], r, ink);
-        if i.run.live() {
+        if !i.complete() {
             shape = disc(shape, [x, py], r - 1.5, p.spec.bg_window);
-            if !s.offline() {
+            if i.run.live() && !s.offline() {
                 pulses.push(ui::live_dot(v.live, 3.0).absolute(x - 1.5, py - 1.5));
             }
         }
@@ -1061,10 +1125,15 @@ fn hero(
 
     // Frontier runs are labelled first, then the rest, so crowding costs the least.
     let mut order: Vec<&(usize, &Item)> = drawn.iter().collect();
-    order.sort_by_key(|(n, i)| (hi.is_none_or(|h| h.index != i.index), !on_any.contains(n)));
+    order.sort_by_key(|(n, i)| (hi.is_none_or(|h| h.index != i.index), !on_solid.contains(n)));
+    let extra = |i: &Item| (!i.complete()).then(|| i.attempts());
     let boxes: Vec<([f32; 2], [f32; 2])> = order
         .iter()
-        .map(|(_, i)| (xy(i), [label_w(i), 2.0 * LINE]))
+        .map(|(_, i)| {
+            let (w, h) =
+                extra(i).map_or((label_w(i), 2.), |s| (label_w(i).max(mono_w(&s, FIG)), 3.));
+            (xy(i), [w, h * LINE])
+        })
         .collect();
     let spots = place_all(
         &boxes,
@@ -1084,7 +1153,7 @@ fn hero(
         };
         let (name, figs) = if chosen(i) {
             (v.live, p.text())
-        } else if on_any.contains(n) {
+        } else if on_solid.contains(n) {
             (p.text(), p.muted())
         } else {
             (p.muted(), p.muted())
@@ -1111,12 +1180,13 @@ fn hero(
                 .child(
                     flush(col().w_full())
                         .child(line(i.label.clone(), name))
-                        .child(line(under(i), figs)),
+                        .child(line(under(i), figs))
+                        .children(extra(i).map(|s| line(s, figs))),
                 ),
         );
     }
     // The dots answer the pointer too, over a target larger than the mark.
-    for (_, i) in &drawn {
+    for (_, i) in &dots {
         let [x, py] = xy(i);
         marks.push(
             pick(p, el(), &i.run)
@@ -1125,6 +1195,21 @@ fn hero(
                 .size(20.0, 20.0)
                 .radius(10.0),
         );
+    }
+    let copy = if let Some(best) = on_solid.last().and_then(|&n| rest.get(n)) {
+        format!(
+            "Completed frontier · {} · {} {} at {} · {}",
+            best.label,
+            Y[s.pareto.y_axis],
+            ui::rate(best.y),
+            s.pareto.format_x(best.x),
+            best.coverage()
+        )
+    } else {
+        "No completed runs · partial results are unranked".to_owned()
+    };
+    if mono_w(&copy, NOTE) + 120. <= w {
+        marks.push(at_left(p, copy, left, base + 32., NOTE, p.text()));
     }
     marks.push(at_right(
         p,
@@ -1160,15 +1245,9 @@ fn hero(
         } else {
             String::new()
         };
-        let full = format!(
-            "{}  {}/{} passed{ci}  median {}",
-            i.run.harness,
-            i.stats.passed,
-            i.stats.scored,
-            ui::dur(i.stats.median_wall_ms),
-        );
-        let short = format!("{}/{} passed", i.stats.passed, i.stats.scored);
-        [full, short]
+        let short = format!("{}  {}", i.label, i.attempts());
+        let full = format!("{short}{ci}  median {}", ui::dur(i.stats.median_wall_ms));
+        [full, short, i.label.clone()]
             .into_iter()
             .find(|r| mono_w(r, 11.5) + 270.0 <= w)
     });
@@ -1191,7 +1270,7 @@ fn pick(p: Paint, target: El, run: &Run) -> El {
     let id = run.id.clone();
     ui::tactile(target, p)
         .role("button")
-        .label(format!("Highlight {}", run.name))
+        .label(format!("Highlight {} · {}", run.name, run.id))
         .on_press(move |s: &mut App, tx: &mut Tx| {
             if s.pareto.highlight.as_ref() == Some(&id) {
                 if let Some(i) = s.data.run_index(&id) {
@@ -1237,17 +1316,19 @@ fn tally(run: &Run) -> BTreeMap<&str, (u64, u64)> {
 /// k is measured on the same tasks.
 fn curves(run: &Run) -> Vec<(f64, f64)> {
     let tally = tally(run);
-    let most = tally.values().map(|t| t.0).max().unwrap_or(0);
-    let k = u64::from(run.k.max(1)).min(most);
+    let k = u64::from(run.k.max(1));
     let full: Vec<(u64, u64)> = tally.into_values().filter(|t| t.0 >= k).collect();
     if full.is_empty() {
         return Vec::new();
     }
-    let mean = |f: fn(u64, u64, u64) -> Option<f64>, k: u64| {
-        full.iter().filter_map(|&(n, c)| f(n, c, k)).sum::<f64>() / full.len() as f64
-    };
     (1..=k)
-        .map(|k| (mean(pass_at_k, k), mean(pass_pow_k, k)))
+        .map(|k| {
+            let (any, all) = full
+                .iter()
+                .filter_map(|&(n, c)| task_reliability(n, c, k))
+                .fold((0., 0.), |(a, b), (x, y)| (a + x, b + y));
+            (any / full.len() as f64, all / full.len() as f64)
+        })
         .collect()
 }
 
@@ -1262,19 +1343,25 @@ fn name_w(items: &[Item], w: f32) -> f32 {
 
 fn name(p: Paint, i: &Item, chosen: bool, y: f32, w: f32) -> El {
     let ink = if chosen { verdict(p).live } else { p.muted() };
+    let line = |s: &str| {
+        text(s.to_owned())
+            .font(ui::fig(p, NOTE))
+            .color(ink)
+            .truncate()
+    };
+    let content = match i.label.rsplit_once(' ') {
+        Some((model, id)) if mono_w(&i.label, NOTE) > w - 8. => {
+            col().w_full().child(line(model)).child(line(id))
+        }
+        _ => line(&i.label),
+    };
     pick(p, row(), &i.run)
         .key(format!("name-{}", i.run.id))
-        // A press target taller than its 16 pt line, centred on it.
-        .absolute(0.0, y - 4.0)
+        .absolute(0.0, y - 8.0)
         .w(w - 8.0)
-        .h(24.0)
+        .h(32.0)
         .center_y()
-        .child(
-            text(i.label.clone())
-                .font(ui::fig(p, NOTE))
-                .color(ink)
-                .truncate(),
-        )
+        .child(content)
 }
 
 fn frame(key: &str, [w, h]: [f32; 2], shape: Shape, marks: Vec<El>) -> El {
@@ -1323,7 +1410,14 @@ fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) ->
         let any: Vec<[f32; 2]> = c.iter().enumerate().map(|(k, c)| [x(k), y(c.0)]).collect();
         let all: Vec<[f32; 2]> = c.iter().enumerate().map(|(k, c)| [x(k), y(c.1)]).collect();
         let Some(&(at, pow)) = c.last() else {
-            marks.push(at_left(p, "nothing scored", x0, mid - 8.0, NOTE, p.muted()));
+            marks.push(at_left(
+                p,
+                format!("need k = {}", i.run.k),
+                x0,
+                mid - 8.0,
+                NOTE,
+                p.muted(),
+            ));
             continue;
         };
         if c.len() == 1 {
@@ -1634,12 +1728,59 @@ mod tests {
     }
 
     #[test]
+    fn sparse_runs_are_counted_and_single_task_runs_can_be_restored() {
+        let mut d = crate::demo::dataset();
+        let mut st = State::default();
+        d.runs[0].trials.clear();
+        d.runs[1].trials.truncate(1);
+        for r in &mut d.runs {
+            r.model = "provider/same-latest".to_owned();
+        }
+        let (rest, _, counts) = items(&d, &st);
+        assert_eq!((counts.unscored, counts.singles), (1, 1));
+        assert!(rest.iter().all(|i| i.stats.tasks > 1));
+        assert!(rest.iter().all(|i| i.label.starts_with("same #")));
+        st.singles = true;
+        let (shown, _, _) = items(&d, &st);
+        assert_eq!(shown.len(), rest.len() + 1);
+        d.runs.truncate(2);
+        let (only, _, _) = items(&d, &State::default());
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].label, "same #0418");
+    }
+
+    #[test]
+    fn partial_runs_never_displace_completed_results() {
+        let mut d = crate::demo::messy();
+        let st = State::default();
+        let (rest, _, _) = items(&d, &st);
+        let best = highlighted(&st, &rest).unwrap();
+        assert_eq!(frontier(&rest), vec![best]);
+        assert_eq!(rest[best].label, "deepseek-flash #554d");
+        let cancelled = rest.iter().find(|i| i.index == 2).unwrap();
+        assert_eq!(cancelled.coverage(), "8/17 tasks");
+        assert_eq!(cancelled.attempts(), "20/21 passed · 30 cancelled");
+        assert!(!cancelled.complete());
+        d.runs
+            .retain(|r| r.live() || r.status == RunStatus::Cancelled);
+        let (partial, _, _) = items(&d, &st);
+        assert!(frontier(&partial).is_empty());
+        for run in &mut d.runs {
+            run.k = 4;
+            assert!(curves(run).is_empty());
+        }
+        let (hidden, _, counts) = items(&d, &State { y_axis: 2, ..st });
+        assert!(hidden.is_empty());
+        assert_eq!(counts.ineligible, 2);
+    }
+
+    #[test]
     fn the_frontier_climbs_and_leaves_the_oracle_out() {
         let d = crate::demo::dataset();
-        let (rest, oracle) = items(&d, &State::default());
+        let (rest, oracle, _) = items(&d, &State::default());
         assert_eq!(oracle.len(), 1);
         assert_eq!(rest.len() + oracle.len(), d.runs.len());
-        let on = frontier(&rest, false);
+        let on = frontier(&rest);
         assert!(!on.is_empty());
         for pair in on.windows(2) {
             assert!(rest[pair[0]].stats.pass_at_1 < rest[pair[1]].stats.pass_at_1);
@@ -1674,7 +1815,7 @@ mod tests {
         let st = &rt.state.pareto;
         assert_eq!((st.x_axis, st.y_axis), (2, 1));
         assert!(st.suite.is_some() && st.oracle && !st.running && !st.wilson);
-        let (shown, reference) = items(&rt.state.data, st);
+        let (shown, reference, _) = items(&rt.state.data, st);
         assert!(reference.is_empty() && !shown.is_empty());
         assert!(shown.iter().all(|i| i.ci.is_none() && !i.run.live()));
     }
@@ -1717,12 +1858,16 @@ mod tests {
         .enumerate()
         {
             st.x_axis = x;
-            for (y, rate) in [stats.pass_at_1, stats.pass_at_k, stats.pass_pow_k]
-                .into_iter()
-                .enumerate()
+            for (y, rate) in [
+                stats.pass_at_1,
+                stats.pass_at_k.unwrap(),
+                stats.pass_pow_k.unwrap(),
+            ]
+            .into_iter()
+            .enumerate()
             {
                 st.y_axis = y;
-                let (shown, reference) = items(&d, &st);
+                let (shown, reference, _) = items(&d, &st);
                 assert!(reference.is_empty());
                 assert!(shown.iter().any(|i| is_oracle(&i.run)));
                 assert!(shown.iter().all(|i| !i.run.live()));
@@ -1743,7 +1888,10 @@ mod tests {
             assert_eq!(c.len(), r.k as usize);
             assert!(c.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 >= w[1].1));
             let (last, s) = (c[c.len() - 1], r.stats());
-            assert!((last.0 - s.pass_at_k).abs() < 1e-9 && (last.1 - s.pass_pow_k).abs() < 1e-9);
+            assert!(
+                (last.0 - s.pass_at_k.unwrap()).abs() < 1e-9
+                    && (last.1 - s.pass_pow_k.unwrap()).abs() < 1e-9
+            );
         }
         assert!(curves(&Run::default()).is_empty());
     }

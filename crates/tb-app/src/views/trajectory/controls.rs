@@ -50,7 +50,11 @@ impl State {
                 .windows(q.len())
                 .any(|w| w.eq_ignore_ascii_case(q))
         };
-        accepted && (q.is_empty() || contains(&trial.rec.task_id) || contains(&trial.rec.trial_id))
+        accepted
+            && (q.is_empty()
+                || contains(&trial.rec.task_id)
+                || contains(&trial.rec.model)
+                || contains(&trial.rec.trial_id))
     }
 }
 
@@ -102,7 +106,7 @@ pub(super) fn rollouts(s: &App, p: Paint) -> El {
         .always_open(true)
         .shortcut_hint("")
         .width(128.0)
-        .placeholder("Filter tasks")
+        .placeholder("Task or model")
         .build(p),
     )
 }

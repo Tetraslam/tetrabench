@@ -296,6 +296,27 @@ impl NewRun {
         None
     }
 
+    pub fn current_mod_error(&self) -> Option<&'static str> {
+        self.mod_error
+            .and_then(|_| self.stack_error().map(|(_, msg)| msg))
+    }
+
+    /// A collapsed editor still runs the full draft. Flag anything the simple
+    /// controls cannot show, including the profile omitted from the CLI.
+    pub fn has_advanced_options(&self, defaults: &crate::settings::Defaults) -> bool {
+        let spec = self.spec();
+        spec.harnesses.len() > 1
+            || spec.models.len() > 1
+            || spec.mods.len() > 1
+            || !self.params().is_empty()
+            || spec.profile.is_some()
+            || !self.name.text.trim().is_empty()
+            || !spec.tags.is_empty()
+            || spec.notify != defaults.notify
+            || spec.timeout_secs != defaults.timeout
+            || spec.concurrency != defaults.concurrency
+    }
+
     pub fn error_input(&self) -> String {
         if self.error == Some(NO_TARGET) {
             return crate::overlays::FILTER_INPUT.into();

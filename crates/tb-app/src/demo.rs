@@ -3,6 +3,9 @@
 
 use std::collections::BTreeMap;
 
+mod messy;
+pub use messy::messy;
+
 use serde_json::json;
 use tb_core::{
     AtifStep, DbStats, GateResult, MineSessionSummary, Observation, ObservationResult,
@@ -11,8 +14,7 @@ use tb_core::{
 };
 
 use crate::data::{
-    Dataset, EngineRow, Engines, History, Layer, MineSession, Reading, Run, Sandbox, Slot,
-    TaskInfo, Trial,
+    Dataset, EngineRow, Engines, History, Layer, MineSession, Reading, Run, Slot, TaskInfo, Trial,
 };
 
 /// 2026-12-25 09:41:00 UTC.
@@ -1303,7 +1305,12 @@ fn build_run(cast: &Cast) -> Run {
                 }
             };
             let done = matches!(fate, Fate::Pass | Fate::Fail | Fate::TimedOut);
-            let t0 = started + offset;
+            let latest_start = NOW - (agent_ms / 1000) as i64;
+            let t0 = if matches!(fate, Fate::Running(_)) {
+                latest_start
+            } else {
+                (started + offset).min(latest_start).max(started)
+            };
             let steps = script(def, cast, attempt, fate, t0);
             let rw = match fate {
                 Fate::Pass => Some(reward(def, true, seed)),
@@ -1662,8 +1669,7 @@ fn engines() -> Engines {
             })
             .collect()
     };
-    let mut pool = vec![Slot::Busy; 9];
-    pool.extend([Slot::Idle; 6]);
+    let mut pool = vec![Slot::Idle; 6];
     pool.push(Slot::Booting);
     pool.extend([Slot::Empty; 9]);
     let hour = |mut samples: Vec<f32>, current| {
@@ -1683,20 +1689,11 @@ fn engines() -> Engines {
         in_use: false,
         built_unix: Some(NOW - age_h * 3600),
     };
-    let sandbox = |i: u64, task: &str, state: &str, age: u64, cpu: f32| Sandbox {
-        id: format!("sb-{:08x}", hash("sandbox", i, 0) & 0xffff_ffff),
-        task: task.into(),
-        run: None,
-        state: Some(state.into()),
-        age_secs: Some(age),
-        cpu: Some(cpu),
-        region: Some("us-east".into()),
-    };
-    let row = |kind: &str, available: bool, note: &str, active: u64, p50: f32| EngineRow {
+    let row = |kind: &str, available: bool, note: &str, p50: f32| EngineRow {
         kind: kind.into(),
         available,
         note: note.into(),
-        active,
+        active: 0,
         p50_ms: if available {
             p50.into()
         } else {
@@ -1711,7 +1708,7 @@ fn engines() -> Engines {
     Engines {
         version: "2.0.0".into(),
         uptime_secs: 3 * 86_400 + 4 * 3600 + 17 * 60,
-        active_runs: 1,
+        active_runs: 0,
         db: DbStats {
             runs: 419,
             trials: 20_338,
@@ -1724,11 +1721,11 @@ fn engines() -> Engines {
         events_per_sec: 38.4.into(),
         search_p99_ms: 3.1.into(),
         rows: vec![
-            row("local-ns", true, "", 0, 31.0),
-            row("docker", true, "", 9, 212.0),
-            row("modal", true, "", 3, 6_400.0),
-            row("ssh", false, "exe.dev: no route to host", 0, 0.0),
-            row("plugin", true, "", 0, 12.0),
+            row("local-ns", true, "", 31.0),
+            row("docker", true, "", 212.0),
+            row("modal", true, "", 6_400.0),
+            row("ssh", false, "exe.dev: no route to host", 0.0),
+            row("plugin", true, "", 12.0),
         ],
         pool,
         pool_hit_rate: 0.962.into(),
@@ -1749,11 +1746,7 @@ fn engines() -> Engines {
         ns_spawn_p50_ms: 31.0.into(),
         ns_spawns: hour(wave(47, 31.0, 5.0, 2), 31.0),
         ns_free_bytes: 443_025_876_582.into(),
-        sandboxes: Some(vec![
-            sandbox(1, "tensor-kernel-fusion", "running", 412, 0.93),
-            sandbox(2, "speculative-kv-cache-divergence", "running", 388, 0.97),
-            sandbox(3, "speculative-kv-cache-divergence", "booting", 9, 0.0),
-        ]),
+        sandboxes: Some(Vec::new()),
         tigris_healthy: Some(true),
         tigris_configured: Some(true),
         tigris_bucket: String::from("tetrabench-artifacts").into(),
@@ -1775,20 +1768,49 @@ fn engines() -> Engines {
     }
 }
 
-pub fn dataset() -> Dataset {
-    Dataset {
+/// Fixture workers track the same attempts as the run rail, including after a demo cancel.
+pub fn sync_workers(data: &mut Dataset) {
+    let e = &mut data.engines;
+    e.active_runs = data.runs.iter().filter(|r| r.live()).count() as u64;
+    for row in &mut e.rows {
+        row.active = data
+            .runs
+            .iter()
+            .filter(|r| r.live())
+            .flat_map(|r| &r.trials)
+            .filter(|t| t.live() && t.rec.engine_kind == row.kind)
+            .count() as u64;
+    }
+    let busy = e.row("docker").map_or(0, |row| row.active as usize);
+    if busy != e.busy() {
+        e.pool.retain(|s| *s != Slot::Busy);
+        e.pool.splice(..0, std::iter::repeat_n(Slot::Busy, busy));
+    }
+}
+
+fn fixture(runs: Vec<Run>, tasks: Vec<TaskInfo>) -> Dataset {
+    let mut data = Dataset {
         now_unix: NOW,
-        runs: CASTS.iter().map(build_run).collect(),
-        tasks: tasks(),
+        runs,
+        tasks,
         sessions: sessions(),
         engines: engines(),
-    }
+    };
+    sync_workers(&mut data);
+    data
+}
+
+pub fn dataset() -> Dataset {
+    fixture(CASTS.iter().map(build_run).collect(), tasks())
 }
 
 /// The next step of a running demo trial, so a live run streams as it would from the daemon.
 pub fn next_live_step(run: &Run, trial: &Trial) -> Option<AtifStep> {
     let def = DEFS.iter().find(|d| d.id == trial.rec.task_id)?;
-    let cast = CASTS.iter().find(|c| c.id == run.id)?;
+    let cast = CASTS
+        .iter()
+        .chain([&messy::LIVE])
+        .find(|c| c.id == run.id)?;
     // Timed from the trial's own first step, so a streamed step's offset continues the trace.
     let start = trial
         .steps
@@ -1811,7 +1833,11 @@ pub fn finish_live(trial: &mut Trial) {
     let Some(def) = DEFS.iter().find(|d| d.id == trial.rec.task_id) else {
         return;
     };
-    let rw = reward(def, true, 0);
+    let rw = if trial.rec.run_id == messy::LIVE.id {
+        messy::result(def.id, "")
+    } else {
+        reward(def, true, 0)
+    };
     trial.verifier_log = verifier_log(&rw);
     trial.rec.reward = Some(rw);
     trial.rec.status = TrialStatus::Passed;
@@ -1823,6 +1849,67 @@ pub fn finish_live(trial: &mut Trial) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worker_counts_follow_the_fixture_attempts() {
+        for (mut data, active) in [(dataset(), 2), (messy(), 4)] {
+            assert_eq!(data.engines.busy(), active);
+            assert_eq!(data.engines.row("docker").unwrap().active, active as u64);
+            assert_eq!(data.engines.row("modal").unwrap().active, 0);
+            assert!(data.engines.sandboxes.as_ref().unwrap().is_empty());
+            let run = data.runs.iter_mut().find(|r| r.live()).unwrap();
+            let t = run.trials.iter_mut().find(|t| t.live()).unwrap();
+            finish_live(t);
+            sync_workers(&mut data);
+            assert_eq!(data.engines.busy(), active - 1);
+            data.runs.iter_mut().find(|r| r.live()).unwrap().status = RunStatus::Cancelled;
+            sync_workers(&mut data);
+            assert_eq!(data.engines.active_runs, 0);
+            assert_eq!(data.engines.busy(), 0);
+        }
+    }
+
+    #[test]
+    fn reliability_uses_only_tasks_with_k_scored_attempts() {
+        let mut data = messy();
+        let cancelled = data.runs[0].stats();
+        assert_eq!(
+            (
+                cancelled.eligible_tasks,
+                cancelled.pass_at_k,
+                cancelled.pass_pow_k
+            ),
+            (0, None, None)
+        );
+        let complete = data.runs[1].stats();
+        assert_eq!(
+            (complete.eligible_tasks, complete.pass_pow_k),
+            (17, Some(13. / 17.))
+        );
+        let partial = data.runs[2].stats();
+        assert_eq!((partial.tasks, partial.eligible_tasks), (8, 6));
+        assert_eq!(
+            (partial.pass_at_k, partial.pass_pow_k),
+            (Some(1.), Some(5. / 6.))
+        );
+        let live = &mut data.runs[3];
+        let before = live.stats();
+        assert_eq!((before.tasks, before.eligible_tasks), (7, 6));
+        for t in live.trials.iter_mut().filter(|t| !t.scored()) {
+            t.rec.status = TrialStatus::Cancelled;
+        }
+        live.status = RunStatus::Cancelled;
+        assert_eq!(live.stats(), before);
+        live.trials.truncate(2);
+        let incomplete = live.stats();
+        assert_eq!(incomplete.scored, 2);
+        assert_eq!(
+            (incomplete.eligible_tasks, incomplete.pass_pow_k),
+            (0, None)
+        );
+        assert_eq!(crate::data::reliability(3, 2, 3), Some((1., 0.)));
+        assert_eq!(crate::data::reliability(2, 2, 3), None);
+    }
     use tb_core::{AtifAgent, AtifTrajectory};
 
     #[test]
@@ -1903,7 +1990,6 @@ mod tests {
         let diff = tb_core::RunDiff::compute(&a.records(), &b.records(), 2000, 7);
         assert!(diff.regressions >= 2, "{}", diff.regressions);
         assert!(diff.improvements >= 1);
-        assert_eq!(d.previous_of(1), Some(5));
     }
 
     #[test]

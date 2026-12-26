@@ -39,6 +39,8 @@ pub struct NewRun {
     pub custom: Vec<String>,
     /// The task the arrow keys are on.
     pub cursor: Option<String>,
+    /// Reveal the selection once, without snapping back after a user scroll.
+    pub reveal_selection: bool,
     pub model: TextEdit,
     pub harness: usize,
     pub engine: usize,
@@ -80,6 +82,7 @@ impl Default for NewRun {
             picked: Vec::new(),
             custom: Vec::new(),
             cursor: None,
+            reveal_selection: false,
             model: TextEdit::new(MODELS[0]),
             harness: 0,
             engine: ENGINES.iter().position(|e| *e == "docker").unwrap_or(0),
@@ -177,6 +180,7 @@ fn bare(target: &str) -> &str {
 impl NewRun {
     /// Something is always chosen when the sheet opens: what was there, else the first suite.
     pub fn seed(&mut self, data: &Dataset) {
+        self.reveal_selection = true;
         self.error = None;
         self.mod_error = None;
         self.filter = TextEdit::new("");
@@ -196,6 +200,7 @@ impl NewRun {
 
     /// Exactly this task, and nothing else.
     pub fn only_task(&mut self, id: &str) {
+        self.reveal_selection = true;
         self.all = false;
         self.suites.clear();
         self.custom.clear();
@@ -391,12 +396,15 @@ impl NewRun {
         }
     }
 
-    #[cfg(test)]
     pub fn clear(&mut self) {
+        self.reveal_selection = false;
         self.all = false;
         self.suites.clear();
         self.picked.clear();
         self.custom.clear();
+        self.filter = TextEdit::new("");
+        self.cursor = None;
+        self.error = None;
     }
 
     /// Every selector the run is launched with, in the order the command gives them.

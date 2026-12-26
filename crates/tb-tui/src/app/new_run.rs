@@ -1,4 +1,4 @@
-use super::{Command, Data, Line, Matrix, State, Tasks};
+use super::{Command, Data, Line, Matrix, State, Tasks, prefs::input_tail};
 use crate::{
     charts::clip_text,
     launch::{ENGINES, FALLBACK_MODEL, HARNESSES, mod_variant, preview},
@@ -29,7 +29,7 @@ const ROWS: [(Row, &str); 12] = [
     (Model, "Model"),
     (Harness, "Harness"),
     (Engine, "Engine"),
-    (K, "k"),
+    (K, "Attempts (k)"),
     (Concurrency, "Concurrency"),
     (Timeout, "Timeout"),
     (Mods, "Mods"),
@@ -304,7 +304,7 @@ impl NewRun {
             self.select(vec![items[index as usize].into()]);
         }
     }
-    fn start_picker(&mut self) {
+    fn start_picker(&mut self, data: &Data) {
         let cursor = self
             .choices()
             .iter()
@@ -315,13 +315,35 @@ impl NewRun {
             filter: String::new(),
             cursor,
         });
+        self.focus_task(data);
     }
-    fn picker_key(&mut self, key: &KeyEvent) {
+    fn focus_task(&mut self, data: &Data) {
+        if self.field() != Targets || self.draft.tasks.is_empty() {
+            return;
+        }
+        let Some(task) = matching_tasks(&self.draft.tasks, data).and_then(|mut tasks| tasks.next())
+        else {
+            return;
+        };
+        if let Some(cursor) = self.targets.iter().position(|item| item == task) {
+            let pick = self.picker.as_mut().unwrap();
+            pick.filter.clear();
+            pick.cursor = cursor;
+        }
+    }
+    fn picker_key(&mut self, key: &KeyEvent, data: &Data) {
         let p = self.picker.as_ref().unwrap();
         if key.matches("escape") {
             let original = self.picker.take().unwrap().original;
             self.select(original);
         } else if key.matches("enter") {
+            if self.field() == Engine {
+                let Some(&item) = self.visible().get(p.cursor) else {
+                    self.message = Some("Clear the filter to see engines".into());
+                    return;
+                };
+                self.toggle(item.into());
+            }
             if self.selected().is_empty() {
                 self.message = Some("Select at least one option".into());
             } else {
@@ -329,11 +351,20 @@ impl NewRun {
             }
         } else if key.matches("/") {
             self.edit = Some((Edit::Filter, p.filter.clone()));
+        } else if key.matches("ctrl+u") {
+            let pick = self.picker.as_mut().unwrap();
+            pick.filter.clear();
+            pick.cursor = 0;
+            self.focus_task(data);
         } else if key.matches("i") && self.field().custom() {
             self.edit = Some((Edit::Custom, p.filter.clone()));
         } else if key.matches("space") {
             if let Some(&item) = self.visible().get(p.cursor) {
+                let suite = self.field() == Targets && item.starts_with('@');
                 self.toggle(item.into());
+                if suite {
+                    self.focus_task(data);
+                }
             }
         } else if let Some(delta) = movement(key) {
             let n = self.visible().len().max(1);
@@ -428,13 +459,23 @@ impl NewRun {
     }
 
     /// True only for a launch request, never for Enter inside an editor.
-    fn key(&mut self, key: &KeyEvent, defaults: &tb_core::RunDefaults) -> bool {
+    fn key(&mut self, key: &KeyEvent, defaults: &tb_core::RunDefaults, data: &Data) -> bool {
         self.message = None;
         let row = self.field();
         if self.edit.is_some() {
+            let refocus = match &self.edit {
+                Some((Edit::Custom, text)) => key.matches("enter") && text.trim().starts_with('@'),
+                Some((Edit::Filter, text)) => {
+                    key.matches("escape") || (key.matches("enter") && text.is_empty())
+                }
+                _ => false,
+            };
             self.edit_key(key);
+            if refocus && self.edit.is_none() {
+                self.focus_task(data);
+            }
         } else if self.picker.is_some() {
-            self.picker_key(key);
+            self.picker_key(key, data);
         } else if key.matches("a") || key.matches("tab") || key.matches("shift+tab") {
             self.advanced = !self.advanced;
             self.row = self.row.min(self.rows() - 1);
@@ -455,9 +496,9 @@ impl NewRun {
             } else if !self.selected().is_empty()
                 && (key.matches("space") || key.matches("/") || key.matches("i"))
             {
-                self.start_picker();
+                self.start_picker(data);
                 if !key.matches("space") {
-                    self.picker_key(key);
+                    self.picker_key(key, data);
                 }
             } else if key.matches("enter") || key.matches("space") || key.matches("i") {
                 if row == Notify {
@@ -493,7 +534,7 @@ impl NewRun {
         }
         if let Some((mode, _)) = &self.edit {
             return match (mode, self.field()) {
-                (Edit::Filter, _) => "Enter finish filter  Esc clear",
+                (Edit::Filter, _) => "Enter finish filter   Ctrl+U clear   Esc cancel",
                 (Edit::Custom, Mods) => {
                     "path?disable=skill:x&set=key=value&strip-missing-secrets=true  Enter add"
                 }
@@ -506,17 +547,32 @@ impl NewRun {
             };
         }
         if self.picker.is_some() {
-            return if self.field().custom() {
-                "Space toggle  / filter  i custom  Enter apply"
-            } else {
-                "Space select  / filter  Enter apply  Esc cancel"
+            return match self.field() {
+                Engine => "↑↓ move   / filter   Enter select   Esc cancel",
+                Harness => "↑↓ move   Space toggle   / filter   Enter apply   Esc cancel",
+                _ => "↑↓ move   Space toggle   / filter   i custom   Enter apply   Esc cancel",
             };
         }
-        match self.field() {
-            K | Concurrency | Timeout => "h/l ±1  H/L ±5  Enter edit  a/Tab options",
-            Name | Tags | Profile | Notify => "Enter edit  a/Tab simple  y copy  Esc cancel",
-            _ if self.preview_only => "Space pick  a/Tab options  y copy  Esc cancel",
-            _ => "Space pick  a/Tab options  y copy  Enter launch",
+        match (self.field(), self.preview_only) {
+            (K | Concurrency | Timeout, true) => {
+                "↑↓ field   ←→ ±1   H/L ±5   Enter edit   Tab options   y copy   Esc cancel"
+            }
+            (K | Concurrency | Timeout, false) => {
+                "↑↓ field   ←→ ±1   H/L ±5   Enter edit   Tab options   Ctrl+Enter launch"
+            }
+            (Name | Tags | Profile | Notify, true) => {
+                "↑↓ field   Enter edit   Tab simple   y copy   Esc cancel"
+            }
+            (Name | Tags | Profile | Notify, false) => {
+                "↑↓ field   Enter edit   Tab simple   Ctrl+Enter launch   Esc cancel"
+            }
+            (row, _) if self.disabled(row) => {
+                "↑↓ field   Change Harness to enable this field   Esc cancel"
+            }
+            (_, true) => "↑↓ field   ←→ cycle   Space pick   Tab options   y copy   Esc cancel",
+            (_, false) => {
+                "↑↓ field   ←→ cycle   Space pick   Tab options   y copy   Enter launch   Esc cancel"
+            }
         }
     }
 
@@ -531,8 +587,11 @@ impl NewRun {
             Some(("Demo mode · launch disabled", p.muted))
         } else if s.offline {
             Some(("Offline · connect to tbd to launch runs", p.warn))
-        } else if s.data.tasks.is_empty() {
-            Some(("No tasks discovered", p.warn))
+        } else if s.data.tasks.is_empty() && spec.tasks == ["@all"] {
+            Some((
+                "No tasks discovered · select Tasks and press i to add a path",
+                p.warn,
+            ))
         } else {
             None
         };
@@ -542,17 +601,36 @@ impl NewRun {
             trial_count(&spec, &s.data)
         };
         let count = dimensions.map_or_else(
-            || "? trials".into(),
+            || "trial count pending discovery".into(),
             |(_, n)| format!("{n} trial{}", if n == 1 { "" } else { "s" }),
         );
-        let indent = " ".repeat(w.saturating_sub(84) / 2);
-        let width = w.saturating_sub(indent.len() + 2);
-        let line =
-            |text: &str, color| vec![(format!("{indent}  {}", clip_text(text, width)), color)];
+        let indent = " ".repeat(w.saturating_sub(88) / 2);
+        let width = w.saturating_sub(2 * indent.len() + 2);
+        let line = |text: &str, color| {
+            vec![(
+                format!(
+                    "{indent}  {}",
+                    clip_text(&text.replace(char::is_control, " "), width)
+                ),
+                color,
+            )]
+        };
+        let choices = self.picker.as_ref().map(|_| self.visible());
         let mut lines = vec![];
         if h >= 4 {
-            let title = if let Some(pick) = &self.picker {
-                format!("{}  /{}  ·  {}", ROWS[self.row].1, pick.filter, count)
+            let title = if let (Some(pick), Some(items)) = (&self.picker, &choices) {
+                let filter = if self.edit.is_none() && !pick.filter.is_empty() {
+                    format!("   /{}", pick.filter)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}  {}/{}  ·  {} selected  ·  {count}{filter}",
+                    ROWS[self.row].1,
+                    (pick.cursor + 1).min(items.len()),
+                    items.len(),
+                    self.selected().len()
+                )
             } else {
                 let mut axes = vec![];
                 if let Some((tasks, _)) = dimensions {
@@ -568,11 +646,12 @@ impl NewRun {
                     }
                 }
                 axes.push(format!("k={}", spec.k));
-                let full = format!("new run  ·  {} = {count}", axes.join(" × "));
+                let mode = if self.advanced { "advanced" } else { "simple" };
+                let full = format!("new run  /  {mode}    {} = {count}", axes.join(" × "));
                 if dimensions.is_some() && full.chars().count() <= width {
                     full
                 } else {
-                    format!("new run  ·  {count}  ·  k={}", spec.k)
+                    format!("new run  /  {mode}    {count}  ·  k={}", spec.k)
                 }
             };
             lines.push(line(&title, p.accent));
@@ -580,33 +659,43 @@ impl NewRun {
         if h >= self.rows() + 6 {
             lines.push(vec![]);
         }
-        if let Some((mode, text)) = &self.edit {
+        if let Some((mode, text)) = &self.edit
+            && self.picker.is_some()
+        {
             let prompt = match mode {
                 Edit::Filter => "Filter",
                 Edit::Custom => "Add",
                 Edit::Value => ROWS[self.row].1,
             };
-            let offset = text
-                .chars()
-                .count()
-                .saturating_sub(width.saturating_sub(prompt.len() + 3));
             lines.push(line(
                 &format!(
-                    "{prompt}: {}▏",
-                    text.chars().skip(offset).collect::<String>()
+                    "{prompt}: {}",
+                    input_tail(text, width.saturating_sub(prompt.len() + 2))
                 ),
                 p.ink,
             ));
         }
         let mut footer = vec![];
-        if h > lines.len() + 2 {
+        if h > lines.len() + 2 && self.picker.is_none() {
             let command = preview(&spec, &s.defaults);
             let text = if spec.profile.is_some() {
                 format!("≈ {command}")
             } else {
                 command
             };
-            footer.push(line(&text, p.muted));
+            if h >= self.rows() + 9 && self.edit.is_none() && !self.sending {
+                footer.push(line("Command   ·   y copy", p.accent));
+            } else if h >= self.rows() + 9 {
+                footer.push(line("Command", p.accent));
+            }
+            if h >= self.rows() + 13
+                && let Some((first, rest)) = wrap_command(&text, width)
+            {
+                footer.push(line(first, p.ink));
+                footer.push(line(rest, p.ink));
+            } else {
+                footer.push(line(&text, p.ink));
+            }
         }
         if let Some((msg, color)) = notice
             && h > lines.len() + 1
@@ -614,21 +703,31 @@ impl NewRun {
             footer.push(line(msg, color));
         }
         let room = h.saturating_sub(lines.len() + footer.len());
-        if let Some(pick) = &self.picker {
-            let items = self.visible();
+        if let (Some(pick), Some(items)) = (&self.picker, choices) {
             if items.is_empty() && room > 0 {
-                lines.push(line("No matches", p.muted));
+                lines.push(line("No matches · Ctrl+U clears the filter", p.muted));
             }
-            let start = (pick.cursor + 1).saturating_sub(room);
+            let start = pick
+                .cursor
+                .saturating_sub(room / 2)
+                .min(items.len().saturating_sub(room));
+            let included = if self.field() == Targets && !spec.tasks.is_empty() {
+                matching_tasks(&spec.tasks, &s.data)
+                    .map(|tasks| tasks.map(String::as_str).collect::<BTreeSet<_>>())
+            } else {
+                None
+            };
             for (i, item) in items.into_iter().enumerate().skip(start).take(room) {
-                let mark = if self.selected().iter().any(|s| s == item) {
-                    "[x]"
-                } else {
-                    "[ ]"
-                };
+                let direct = self.selected().iter().any(|s| s == item);
+                let implied = !direct && included.as_ref().is_some_and(|ids| ids.contains(item));
+                let mark = if direct || implied { "[x]" } else { "[ ]" };
                 let active = i == pick.cursor;
                 lines.push(line(
-                    &format!("{} {mark} {item}", if active { "›" } else { " " }),
+                    &format!(
+                        "{} {mark} {item}{}",
+                        if active { "›" } else { " " },
+                        if implied { "  · included" } else { "" }
+                    ),
                     if active { p.accent } else { p.ink },
                 ));
             }
@@ -636,19 +735,49 @@ impl NewRun {
             let start = (self.row + 1).saturating_sub(room);
             let end = self.rows().min(start + room);
             for (i, &(row, label)) in ROWS.iter().enumerate().take(end).skip(start) {
+                if self.advanced && room >= self.rows() + 4 {
+                    let section = match row {
+                        Concurrency => Some("Execution"),
+                        Name => Some("Run details"),
+                        _ => None,
+                    };
+                    if let Some(title) = section {
+                        lines.push(vec![]);
+                        lines.push(line(title, p.accent));
+                    }
+                }
                 let (mark, color) = if i == self.row {
                     ("› ", p.accent)
                 } else {
                     ("  ", p.muted)
                 };
-                let value = self.value(row);
+                let available = width.saturating_sub(16);
+                let value = if i == self.row
+                    && let Some((Edit::Value, text)) = &self.edit
+                {
+                    input_tail(text, available)
+                } else if self.disabled(row) {
+                    "Unused by this harness".into()
+                } else {
+                    self.value(row).replace(char::is_control, " ")
+                };
                 let muted = self.disabled(row) || value.is_empty();
-                let value = if value.is_empty() { "—" } else { &value };
+                let value = if value.is_empty() {
+                    if row == Name { "auto" } else { "optional" }
+                } else {
+                    &value
+                };
                 lines.push(vec![
-                    (format!("{indent}{mark}{label:<13}"), color),
+                    (format!("{indent}{mark}{label:<16}"), color),
                     (
-                        clip_text(value, width.saturating_sub(13)),
-                        if muted { p.muted } else { p.ink },
+                        clip_text(value, available),
+                        if muted {
+                            p.muted
+                        } else if i == self.row {
+                            p.accent
+                        } else {
+                            p.ink
+                        },
                     ),
                 ]);
             }
@@ -667,6 +796,18 @@ impl NewRun {
     }
 }
 
+fn wrap_command(text: &str, width: usize) -> Option<(&str, &str)> {
+    let (limit, next) = text.char_indices().nth(width)?;
+    // Keep flags with their values when the pair fits on the next line.
+    let split = text
+        .rmatch_indices(" --")
+        .map(|(i, _)| i)
+        .find(|&i| i <= limit)
+        .filter(|&i| text[i + 1..].chars().count() <= width)
+        .or_else(|| text[..limit + next.len_utf8()].rfind(' '))?;
+    Some((&text[..split], &text[split + 1..]))
+}
+
 fn movement(key: &KeyEvent) -> Option<isize> {
     if key.matches("up") || key.matches("k") {
         Some(-1)
@@ -679,12 +820,15 @@ fn movement(key: &KeyEvent) -> Option<isize> {
 
 /// Match the discovery union, then apply tag filters once. A path or glob
 /// outside the snapshot has an unknown cardinality until daemon discovery.
-fn trial_count(spec: &RunSpec, data: &Data) -> Option<(usize, usize)> {
+fn matching_tasks<'a>(
+    selectors: &'a [String],
+    data: &'a Data,
+) -> Option<impl Iterator<Item = &'a String>> {
     let mut tags = vec![];
     let mut excluded = vec![];
     let mut ids = BTreeSet::new();
     let mut suites = BTreeSet::new();
-    for selector in &spec.tasks {
+    for selector in selectors {
         if let Some(tag) = selector.strip_prefix("tag:") {
             tags.push(tag);
         } else if let Some(tag) = selector.strip_prefix("!tag:") {
@@ -702,25 +846,25 @@ fn trial_count(spec: &RunSpec, data: &Data) -> Option<(usize, usize)> {
             return None;
         }
     }
-    let tasks = data
-        .tasks
-        .iter()
-        .filter(|id| {
-            let has = |tag: &&str| {
-                data.task_tags
-                    .get(*id)
-                    .is_some_and(|v| v.iter().any(|t| t.eq_ignore_ascii_case(tag)))
-            };
-            ((ids.is_empty() && suites.is_empty())
-                || ids.contains(id)
-                || data
-                    .suites
-                    .get(*id)
-                    .is_some_and(|s| suites.contains(s.as_str())))
-                && (tags.is_empty() || tags.iter().any(has))
-                && !excluded.iter().any(has)
-        })
-        .count();
+    Some(data.tasks.iter().filter(move |id| {
+        let has = |tag: &&str| {
+            data.task_tags
+                .get(*id)
+                .is_some_and(|v| v.iter().any(|t| t.eq_ignore_ascii_case(tag)))
+        };
+        ((ids.is_empty() && suites.is_empty())
+            || ids.contains(id)
+            || data
+                .suites
+                .get(*id)
+                .is_some_and(|s| suites.contains(s.as_str())))
+            && (tags.is_empty() || tags.iter().any(has))
+            && !excluded.iter().any(has)
+    }))
+}
+
+fn trial_count(spec: &RunSpec, data: &Data) -> Option<(usize, usize)> {
+    let tasks = matching_tasks(&spec.tasks, data)?.count();
     let mut matrix = spec.clone();
     matrix.tasks = vec!["preview".into()];
     Some((
@@ -741,7 +885,7 @@ impl State {
             self.new_run = None;
             return;
         }
-        if !dialog.key(key, &self.defaults) || self.demo || self.offline {
+        if !dialog.key(key, &self.defaults, &self.data) || self.demo || self.offline {
             return;
         }
         let mut spec = dialog.spec();
@@ -786,6 +930,100 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_wraps_before_the_flag_not_inside_its_value() {
+        let command =
+            "tb run broken-tui-keybind-audit --model '~deepseek/deepseek-flash-latest' --mod none";
+        for width in 74..command.len() {
+            let (first, rest) = wrap_command(command, width).unwrap();
+            assert_eq!(rest, "--mod none");
+            assert_eq!(format!("{first} {rest}"), command);
+        }
+        assert_eq!(wrap_command(command, command.len()), None);
+    }
+
+    #[test]
+    fn suite_change_and_reopen_reveal_first_member_without_rewriting_targets() {
+        for (w, h) in [(96, 28), (120, 36)] {
+            let app = opentui::testing::TestApp::new(w, h);
+            let mut state = State {
+                offline: true,
+                ..Default::default()
+            };
+            for i in 0..100 {
+                let id = format!("task-{i:03}");
+                let suite = if i < 70 { "early" } else { "late" };
+                state.data.suites.insert(id.clone(), suite.into());
+                state.data.tasks.push(id);
+            }
+            let ui = crate::app::mount(&app, state);
+            let focused = |task: &str| {
+                let frame = app.render();
+                assert!((0..h).any(|i| frame.row(i.into()).contains(&format!("› [x] {task}"))));
+            };
+            for key in ["n", "space"] {
+                app.press(key);
+            }
+            focused("task-000");
+            app.press("/");
+            app.type_text("@late");
+            for key in ["enter", "space"] {
+                app.press(key);
+            }
+            focused("task-070");
+            app.press("j");
+            focused("task-071");
+            for key in ["enter", "space"] {
+                app.press(key);
+            }
+            focused("task-070");
+            assert_eq!(
+                ui.borrow().state.new_run.as_ref().unwrap().spec().tasks,
+                ["@late"]
+            );
+            for key in ["escape", "left", "space"] {
+                app.press(key);
+            }
+            focused("task-000");
+        }
+    }
+
+    #[test]
+    fn offline_picker_recovers_from_no_matches_and_keeps_edits_local() {
+        for (w, h) in [(96, 28), (120, 36)] {
+            let app = opentui::testing::TestApp::new(w, h);
+            let ui = crate::app::mount(
+                &app,
+                State {
+                    offline: true,
+                    ..Default::default()
+                },
+            );
+            for key in ["n", "tab", "space", "/"] {
+                app.press(key);
+            }
+            app.type_text("missing");
+            app.press("enter");
+            let frame = || {
+                let frame = app.render();
+                (0..h)
+                    .map(|i| frame.row(i.into()).to_owned())
+                    .collect::<String>()
+            };
+            assert!(frame().contains("No matches"));
+            app.press("ctrl+u");
+            assert!(frame().contains("[x] @all"));
+            for key in ["escape", "j", "j", "j", "space", "j", "enter", "ctrl+enter"] {
+                app.press(key);
+            }
+            let text = frame();
+            assert!(
+                text.contains("Offline") && text.contains("local-ns") && text.contains("Notify")
+            );
+            assert!(!ui.borrow().state.new_run.as_ref().unwrap().sending);
+        }
+    }
 
     #[test]
     fn overlapping_targets_and_tag_filters_count_each_trial_once() {
@@ -845,7 +1083,7 @@ mod tests {
     fn alternatives_survive_switching_to_oracle_and_back() {
         let mut dialog = NewRun::open(&State::default());
         dialog.row = ROWS.iter().position(|r| r.0 == Mods).unwrap();
-        dialog.start_picker();
+        dialog.start_picker(&Data::default());
         dialog
             .commit(&Edit::Custom, "/tmp/a+b?set=key=a&b")
             .unwrap();

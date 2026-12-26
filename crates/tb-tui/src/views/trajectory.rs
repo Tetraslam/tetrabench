@@ -11,18 +11,28 @@ use super::matrix::{
     status_color, wall_ms, window,
 };
 use crate::app::{Line, State};
+use crate::labels;
 
 /// Bound on wrapped lines per frame, so a huge tool output cannot stall it.
 const MAX_DETAIL_LINES: usize = 4000;
 const VIEWS: [&str; 4] = ["all", "calls", "think", "errors"];
 const FILTERS: [&str; 4] = ["all", "live", "failed", "passed"];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Pane {
+    Timeline,
+    Verifier,
+    Logs,
+}
+
 #[derive(Debug)]
 pub(crate) struct Options {
     pub preview: usize,
+    pane: Pane,
     view: usize,
     filter: usize,
     expanded: bool,
+    show_generated: bool,
     wall: bool,
 }
 
@@ -30,12 +40,26 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             preview: 2,
+            pane: Pane::Timeline,
             view: 0,
             filter: 0,
             expanded: false,
+            show_generated: false,
             wall: false,
         }
     }
+}
+
+impl Options {
+    pub(crate) fn reset(&mut self) {
+        self.pane = Pane::Timeline;
+        self.view = 0;
+        self.show_generated = false;
+    }
+}
+
+fn snapshot(s: &State) -> bool {
+    !s.demo && (!s.connected || s.offline || s.data.from_disk)
 }
 
 pub(crate) fn accepts(s: &State, t: &TrialRecord) -> bool {
@@ -53,14 +77,56 @@ pub(crate) fn accepts(s: &State, t: &TrialRecord) -> bool {
 pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
     if key.matches("b") {
         s.picker = !s.picker;
+    } else if s.patch && !s.picker && key.matches("g") {
+        s.timeline.show_generated = !s.timeline.show_generated;
+        s.follow = false;
+        s.row = s.row.min(len(s).saturating_sub(1));
     } else if s.picker && key.matches("p") {
         s.timeline.filter = (s.timeline.filter + 1) % FILTERS.len();
         s.shift_rollout(0);
-    } else if key.matches("v") {
-        s.timeline.view = (s.timeline.view + 1) % VIEWS.len();
+    } else if key.matches("shift+v")
+        || key.matches("shift+l")
+        || key.matches("v")
+        || (key.matches("escape")
+            && !s.picker
+            && s.query.is_empty()
+            && s.timeline.pane != Pane::Timeline)
+    {
+        let pane = if key.matches("shift+v") {
+            Pane::Verifier
+        } else if key.matches("shift+l") {
+            Pane::Logs
+        } else {
+            Pane::Timeline
+        };
+        let filter = key.matches("v") && !s.patch && s.timeline.pane == Pane::Timeline;
+        if filter {
+            s.timeline.view = (s.timeline.view + 1) % VIEWS.len();
+        }
+        s.timeline.pane = if pane == s.timeline.pane {
+            Pane::Timeline
+        } else {
+            pane
+        };
+        s.picker = false;
         s.patch = false;
+        if !filter {
+            s.query.clear();
+            s.follow = match s.timeline.pane {
+                Pane::Verifier => false,
+                Pane::Logs => true,
+                Pane::Timeline => s.trial().is_some_and(live),
+            };
+        }
         s.row = 0;
         s.detail_scroll.set(None);
+    } else if key.matches("d") || key.matches("f") {
+        if key.matches("f") {
+            s.timeline.reset();
+        } else {
+            s.timeline.pane = Pane::Timeline;
+        }
+        return false;
     } else if key.matches("e") {
         s.timeline.expanded = !s.timeline.expanded;
     } else if key.matches("t") {
@@ -89,13 +155,22 @@ fn visible_steps<'a>(s: &'a State, terms: &'a [String]) -> impl Iterator<Item = 
     })
 }
 
-/// Rows `j`/`k` can reach: matching steps, or matching diff lines.
+/// Rows `j`/`k` can reach in the selected pane.
 pub(crate) fn len(s: &State) -> usize {
     let terms = terms(s);
     if s.patch {
-        diff_lines(&s.trace.diff)
+        patch_lines(s)
+            .0
             .filter(|l| matches_all(&terms, |t| find_ci(l.text, t).is_some()))
             .count()
+    } else if s.timeline.pane == Pane::Verifier {
+        verifier_rows(s, &terms).1.len()
+    } else if s.timeline.pane == Pane::Logs {
+        log_rows(s, &terms)
+            .map(|rows| rows.len())
+            .into_iter()
+            .max()
+            .unwrap_or(0)
     } else {
         visible_steps(s, &terms).count()
     }
@@ -113,8 +188,8 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
         lines.truncate(height);
         return lines;
     };
-    let elapsed = elapsed(trial);
-    let mut lines = vec![header(s, trial, &elapsed, width)];
+    let elapsed = elapsed(s, trial);
+    let mut lines = header(s, trial, &elapsed, width);
     let running = live(trial);
     let room = height.saturating_sub(1 + usize::from(running));
     if s.picker {
@@ -124,46 +199,58 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     let rest = room.saturating_sub(lines.len());
     let (shown, total, body) = if s.patch {
         diff_body(s, &terms, width, rest)
+    } else if s.timeline.pane == Pane::Verifier {
+        verifier_body(s, &terms, width, rest)
+    } else if s.timeline.pane == Pane::Logs {
+        log_body(s, &terms, width, rest)
     } else {
         timeline_body(s, &terms, width, rest)
     };
     let mut info = Row::new(width, p.ink);
+    for (name, active) in [
+        ("Timeline", !s.patch && s.timeline.pane == Pane::Timeline),
+        ("V Verifier", s.timeline.pane == Pane::Verifier),
+        ("d Patch", s.patch),
+        ("L Logs", s.timeline.pane == Pane::Logs),
+    ] {
+        info.put(if active { "› " } else { "  " }, p.accent)
+            .put(name, if active { p.accent } else { p.muted })
+            .put(" ", p.ink);
+    }
     if s.patch {
         let (added, removed) = diff_stat(&s.trace.diff);
-        info.put("diff", p.ink)
-            .put(&format!(" +{added}"), p.pass)
+        info.put(&format!("+{added}"), p.pass)
             .put(&format!(" -{removed}  "), p.fail);
-    } else {
-        info.put("v ", p.muted)
-            .put(VIEWS[s.timeline.view], p.accent)
-            .put("   e ", p.muted)
-            .put(
-                if s.timeline.expanded {
-                    "expanded"
-                } else {
-                    "compact"
-                },
-                p.ink,
-            )
-            .put("   t ", p.muted)
-            .put(
-                if s.timeline.wall {
-                    "wall UTC"
-                } else {
-                    "relative"
-                },
-                p.ink,
-            )
-            .put("   ", p.ink);
+    } else if s.timeline.pane == Pane::Timeline {
+        info.put(" v filter steps: ", p.muted)
+            .put(VIEWS[s.timeline.view], p.accent);
+        if terms.is_empty() && s.timeline.view == 0 {
+            info.put("  e ", p.muted)
+                .put(
+                    if s.timeline.expanded {
+                        "expanded"
+                    } else {
+                        "compact"
+                    },
+                    p.ink,
+                )
+                .put("  t ", p.muted)
+                .put(
+                    if s.timeline.wall {
+                        "wall UTC"
+                    } else {
+                        "relative"
+                    },
+                    p.ink,
+                );
+        }
     }
-    if !terms.is_empty() || (!s.patch && s.timeline.view != 0) {
-        info.put(&format!("{shown} of {total}"), p.muted);
+    if (s.patch || s.timeline.pane != Pane::Timeline) && terms.is_empty() {
+        info.put(" j/k scroll   Esc back", p.muted);
     }
-    if !s.picker {
-        info.right(
-            &format!("b rollouts · {}", FILTERS[s.timeline.filter]),
-            p.muted,
-        );
+    if !terms.is_empty() || (!s.patch && s.timeline.pane == Pane::Timeline && s.timeline.view != 0)
+    {
+        info.put(&format!("  {shown} of {total}"), p.muted);
     }
     lines.push(info.done());
     lines.extend(body);
@@ -175,9 +262,10 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
     lines
 }
 
-fn elapsed(t: &TrialRecord) -> String {
+fn elapsed(s: &State, t: &TrialRecord) -> String {
     let mut seconds = wall_ms(t).saturating_add(500) / 1000;
     if live(t)
+        && !snapshot(s)
         && t.ended_at.is_none()
         && t.cost_source != "demo"
         && let Some(start) = t
@@ -198,17 +286,44 @@ fn elapsed(t: &TrialRecord) -> String {
 fn status(t: &TrialRecord) -> &str {
     match t.status {
         TrialStatus::RunningAgent => "running",
-        TrialStatus::TimedOut => "timed out",
         _ => t.status.as_str(),
     }
 }
 
-fn model(t: &TrialRecord) -> &str {
-    t.model.rsplit('/').next().unwrap_or_default()
-}
-
-fn header(s: &State, t: &TrialRecord, elapsed: &str, width: usize) -> Line {
+fn header(s: &State, t: &TrialRecord, elapsed: &str, width: usize) -> Vec<Line> {
     let p = s.palette();
+    let mut lines = Vec::new();
+    let mut row = Row::new(width, p.ink);
+    if let Some(reason) = labels::reason(t) {
+        let gates = t
+            .reward
+            .iter()
+            .flat_map(|r| r.gates.values())
+            .filter(|g| !g.passed)
+            .count();
+        let label = match gates {
+            0 => " · error: ",
+            1 => " · gate: ",
+            _ => " · gates: ",
+        };
+        row.put(&status(t).to_ascii_uppercase(), status_color(s, t.status))
+            .put(label, p.muted)
+            .put(&reason, p.ink);
+        if let Some(code) = t.exit_code {
+            let exit = format!("exit {code}");
+            if row.used() + 2 + cols(&exit) <= width {
+                row.right(&exit, p.muted);
+            }
+        }
+        lines.push(row.done());
+        row = Row::new(width, p.ink);
+    } else {
+        if !t.status.is_terminal() && snapshot(s) {
+            row.put("last known · ", p.muted);
+        }
+        row.put(status(t), status_color(s, t.status))
+            .put(" · ", p.muted);
+    }
     let attempts = s
         .trials()
         .iter()
@@ -223,35 +338,59 @@ fn header(s: &State, t: &TrialRecord, elapsed: &str, width: usize) -> Line {
         .max()
         .unwrap_or(t.attempt);
     let attempt = format!(" · a{}/{attempts} · ", t.attempt);
-    let tail = format!(" {elapsed} · {}", money(t.cost_usd));
-    let space = width.saturating_sub(cols(&attempt) + 3 + cols(status(t)) + cols(&tail));
-    let label = if cols(&t.model) + cols(&t.task_id) <= space {
-        &t.model
+    let tail = if t.status == TrialStatus::Queued || live(t) {
+        String::new()
     } else {
-        model(t)
+        format!(" · {elapsed} · {}", money(t.cost_usd))
     };
+    let space = width.saturating_sub(row.used() + cols(&attempt) + cols(&tail));
+    let label = labels::model(if t.model.is_empty() {
+        &t.harness
+    } else {
+        &t.model
+    });
     let task_width = space.saturating_sub(cols(label)).max(space / 2);
     let task = fit(&t.task_id, task_width);
-    Row::new(width, p.ink)
-        .put(&task, p.ink)
+    row.put(&task, p.ink)
         .put(&attempt, p.muted)
         .put(&fit(label, space.saturating_sub(cols(&task))), p.ink)
-        .put(" · ", p.muted)
-        .put(status(t), status_color(s, t.status))
-        .put(&tail, p.muted)
-        .done()
+        .put(&tail, p.muted);
+    if !s.picker {
+        let hint = format!("b rollouts · {}", FILTERS[s.timeline.filter]);
+        if row.used() + cols(&hint) + 2 <= width {
+            row.right(&hint, p.muted);
+        } else if row.used() + 12 <= width {
+            row.right("b rollouts", p.muted);
+        }
+    }
+    lines.push(row.done());
+    lines
 }
 
 fn live_line(s: &State, t: &TrialRecord, elapsed: &str, width: usize) -> Line {
     let p = s.palette();
     let mut row = Row::new(width, p.ink);
-    row.put("• ", p.accent).put(status(t), p.accent);
+    if snapshot(s) {
+        row.put("last known · ", p.muted).put(status(t), p.muted);
+    } else {
+        row.put("• ", p.accent).put(status(t), p.accent);
+    }
     let tokens = count(t.tokens_in.saturating_add(t.tokens_out))
         .replace(".0k", "k")
         .replace(".0M", "M");
     let mut stats = format!(" · {elapsed} · {tokens} tok · {}", money(t.cost_usd));
-    let paused = if s.follow { "" } else { " · paused · f live" };
-    if let Some(at) = s.last_step {
+    let paused = if snapshot(s) {
+        ""
+    } else if s.patch || s.timeline.pane != Pane::Timeline {
+        " · f timeline"
+    } else if s.follow {
+        ""
+    } else {
+        " · paused · f live"
+    };
+    if let Some(at) = s.last_step
+        && !snapshot(s)
+    {
         let age = match at.elapsed().as_secs() {
             0 => " · just updated".to_string(),
             secs => format!(" · updated {secs}s ago"),
@@ -260,14 +399,32 @@ fn live_line(s: &State, t: &TrialRecord, elapsed: &str, width: usize) -> Line {
             stats.push_str(&age);
         }
     }
-    if let Some(step) = s.trace.steps.last()
+    let latest = s.trace.steps.last();
+    if t.status == TrialStatus::RunningAgent
+        && s.live_steps.get(&t.trial_id).is_some_and(|&n| {
+            latest.is_none_or(|step| {
+                n > step.step_id
+                    || (n == step.step_id
+                        && step.tool_calls.is_empty()
+                        && s.live_tools.contains_key(&t.trial_id))
+            })
+        })
+    {
+        let room = width.saturating_sub(row.used() + cols(&stats) + cols(paused) + 1);
+        row.put(" ", p.muted)
+            .put(&fit(&labels::activity(s, t), room), p.ink);
+    } else if let Some(step) = latest
         && t.status == TrialStatus::RunningAgent
     {
         row.put(&format!(" step {}", step.step_id), p.ink);
         let room = width.saturating_sub(row.used() + cols(&stats) + cols(paused) + 3);
-        if room >= 7 && step.kind() == StepKind::Assistant && step_summary(step).is_empty() {
+        if !snapshot(s)
+            && room >= 7
+            && step.kind() == StepKind::Assistant
+            && step_summary(step).is_empty()
+        {
             row.put(" · working", p.muted);
-        } else if room >= 4 && !(s.follow && step.tool_calls.is_empty()) {
+        } else if room >= 4 && (!snapshot(s) || !step.tool_calls.is_empty()) {
             let action = if step.tool_calls.is_empty() {
                 match step.kind() {
                     StepKind::Thinking => "thinking…".to_owned(),
@@ -311,22 +468,44 @@ fn picker(s: &State, trial: &TrialRecord, width: usize, height: usize) -> Vec<Li
                 .done(),
         );
     }
-    for i in window(at.unwrap_or_default(), all.len(), height.saturating_sub(1)) {
+    // Common dimensions already appear in the title. Spend those columns on
+    // the task and the specific failure or live activity instead.
+    let model = all.iter().any(|t| t.model != trial.model);
+    let harness = all.iter().any(|t| t.harness != trial.harness);
+    let module = all.iter().any(|t| t.mod_name != trial.mod_name);
+    let range = window(at.unwrap_or_default(), all.len(), height.saturating_sub(1));
+    let task_width = all[range.clone()]
+        .iter()
+        .map(|t| cols(&t.task_id))
+        .max()
+        .unwrap_or(0)
+        .min(width.saturating_sub(if model || harness || module { 40 } else { 20 }));
+    for i in range {
         let t = all[i];
         let mut row = Row::new(width, p.ink);
-        let col = (width.saturating_sub(25) / 3).min(32);
         row.put(if Some(i) == at { "› " } else { "  " }, p.accent)
             .put(
-                &fit(&t.task_id, col),
+                &fit(&t.task_id, task_width),
                 if Some(i) == at { p.accent } else { p.ink },
             )
-            .to(col + 4)
-            .put(&fit(model(t), col), p.ink)
-            .to(col * 2 + 6)
-            .put(&fit(&t.harness, col), p.muted)
-            .to(col * 3 + 8)
+            .to(task_width + 4)
             .put(&format!("a{}  ", t.attempt), p.muted)
-            .put(status(t), status_color(s, t.status));
+            .put(status(t), status_color(s, t.status))
+            .to(task_width + 19);
+        for (show, label) in [
+            (model, labels::model(&t.model)),
+            (harness, t.harness.as_str()),
+            (module, t.mod_name.as_str()),
+        ] {
+            if show && !label.is_empty() {
+                row.put(label, p.ink).put("  ", p.muted);
+            }
+        }
+        if let Some(reason) = labels::reason(t) {
+            row.put(&reason, p.muted);
+        } else if t.status == TrialStatus::RunningAgent && s.live_steps.contains_key(&t.trial_id) {
+            row.put(&labels::activity(s, t), p.muted);
+        }
         rows.push(row.done());
     }
     rows
@@ -485,9 +664,13 @@ fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
     let running = s.trial().is_some_and(live);
     let mut gates = gate_lines(s, false);
     if steps.is_empty() {
-        let text = match (total, running) {
-            (0, true) => "waiting for the first step",
-            (0, false) => "no steps recorded for this trial",
+        let text = match (total, s.trial().map(|t| t.status)) {
+            (0, _) if snapshot(s) => "no steps recorded",
+            (0, Some(TrialStatus::Queued)) => "waiting to start",
+            (0, Some(TrialStatus::Preparing | TrialStatus::RunningAgent)) => {
+                "waiting for the first step"
+            }
+            (0, _) => "no steps recorded",
             _ => "no matching steps · v changes view · Esc clears search",
         };
         let mut lines = vec![Row::new(width, p.ink).put(text, p.muted).done(), Vec::new()];
@@ -610,7 +793,7 @@ fn preview(s: &State, step: &AtifStep, terms: &[String], width: usize, space: us
     let indent = row.used();
     let mut summary = step_summary(step);
     if summary.is_empty() {
-        summary = if step.kind() == StepKind::Assistant {
+        summary = if step.kind() == StepKind::Assistant && !snapshot(s) {
             "thinking…"
         } else {
             "empty step"
@@ -627,7 +810,10 @@ fn preview(s: &State, step: &AtifStep, terms: &[String], width: usize, space: us
     {
         summary = path.to_owned();
     }
-    if matches!(step.kind(), StepKind::Assistant | StepKind::Thinking) && space > 1 {
+    if space > 1
+        && (matches!(step.kind(), StepKind::Assistant | StepKind::Thinking)
+            || (!step.tool_calls.is_empty() && cols(&summary) > width.saturating_sub(indent)))
+    {
         let mut lines = Vec::new();
         let parts = wrap(&summary, width.saturating_sub(indent), space + 1);
         for part in parts.iter().take(space) {
@@ -646,6 +832,28 @@ fn preview(s: &State, step: &AtifStep, terms: &[String], width: usize, space: us
     }
     row.put_marked(&summary, color, p.warn, terms);
     let mut lines = vec![row.done()];
+    if space > 1
+        && !terms.is_empty()
+        && let Some(hit) = step
+            .tool_calls
+            .iter()
+            .filter_map(|call| call.arguments.as_object())
+            .flat_map(|args| args.values())
+            .filter_map(Value::as_str)
+            .flat_map(str::lines)
+            .find(|line| {
+                terms.iter().any(|term| find_ci(line, term).is_some())
+                    && !summary.contains(line.trim())
+            })
+    {
+        lines.push(
+            Row::new(width, p.ink)
+                .to(indent)
+                .put_marked(hit.trim(), p.ink, p.warn, terms)
+                .done(),
+        );
+        return lines;
+    }
     if space > 1
         && !step.tool_calls.is_empty()
         && let Some(result) = step.observation.iter().flat_map(|o| &o.results).next()
@@ -722,10 +930,25 @@ fn detail_pane(
     }
     let results = || step.observation.iter().flat_map(|o| &o.results);
     for call in &step.tool_calls {
-        text.section(&call.function_name, p.accent);
+        // Keep the full invocation in the wrapped stream, not the one-line
+        // summary (which only retains the first line of a shell script).
+        let command = ["command", "cmd"].into_iter().find_map(|key| {
+            call.arguments
+                .get(key)?
+                .as_str()
+                .map(|script| (key, script))
+        });
+        if let Some((_, script)) = command {
+            text.section(&format!("{}: {script}", call.function_name), p.accent);
+        } else {
+            text.section(&call.function_name, p.accent);
+        }
         match &call.arguments {
             Value::Object(args) => {
                 for (key, value) in args {
+                    if command.is_some_and(|(name, _)| name == key) {
+                        continue;
+                    }
                     let value = value_text(value);
                     // Multiline values start on their own line to keep indentation.
                     if value.contains('\n') {
@@ -760,7 +983,7 @@ fn detail_pane(
     text.lines.drain(..leading);
     if text.lines.is_empty() {
         text.push(
-            if kind == StepKind::Assistant {
+            if kind == StepKind::Assistant && !snapshot(s) {
                 "thinking…"
             } else {
                 "empty step"
@@ -866,6 +1089,101 @@ fn wrap(line: &str, width: usize, max_lines: usize) -> Vec<String> {
     out
 }
 
+fn log_rows<'a>(s: &'a State, terms: &[String]) -> [Vec<&'a str>; 2] {
+    [&s.trace.agent_log, &s.trace.verifier_log].map(|log| {
+        log.lines()
+            .filter(|line| matches_all(terms, |t| find_ci(line, t).is_some()))
+            .collect()
+    })
+}
+
+/// Both cursors are indexed by distance from their respective tails.
+fn log_body(s: &State, terms: &[String], width: usize, height: usize) -> Body {
+    let p = s.palette();
+    let [agent, verifier] = log_rows(s, terms);
+    let total = s.trace.agent_log.lines().count() + s.trace.verifier_log.lines().count();
+    let shown = agent.len() + verifier.len();
+    let offset = if s.follow {
+        0
+    } else {
+        agent.len().max(verifier.len()).saturating_sub(s.row + 1)
+    };
+    let room = height.saturating_sub(2);
+    let first = (room / 2)
+        .max(room.saturating_sub(verifier.len().max(1)))
+        .min(agent.len());
+    let mut lines = Vec::new();
+    for (name, rows, size) in [
+        ("agent.log", agent, first),
+        ("verifier.log", verifier, room.saturating_sub(first)),
+    ] {
+        let at = rows.len().saturating_sub(offset + 1);
+        let range = window(at, rows.len(), size);
+        let mut head = Row::new(width, p.ink);
+        head.put(name, p.accent);
+        if rows.is_empty() {
+            head.put(
+                if terms.is_empty() {
+                    "  no output available"
+                } else {
+                    "  no matches"
+                },
+                p.muted,
+            );
+        } else {
+            head.put(
+                &format!("  {}–{} of {}", range.start + 1, range.end, rows.len()),
+                p.muted,
+            );
+        }
+        lines.push(head.done());
+        for i in range {
+            lines.push(
+                Row::new(width, p.ink)
+                    .put(if i == at { "› " } else { "  " }, p.accent)
+                    .put_marked(rows[i], p.ink, p.warn, terms)
+                    .done(),
+            );
+        }
+    }
+    (shown, total, lines)
+}
+
+fn verifier_rows(s: &State, terms: &[String]) -> (usize, Vec<Line>) {
+    let mut rows = gate_lines(s, false);
+    let total = rows.len();
+    rows.retain(|row| {
+        matches_all(terms, |t| {
+            row.iter().any(|(text, _)| find_ci(text, t).is_some())
+        })
+    });
+    (total, rows)
+}
+
+fn verifier_body(s: &State, terms: &[String], width: usize, height: usize) -> Body {
+    let p = s.palette();
+    let (total, rows) = verifier_rows(s, terms);
+    let mut lines = Vec::new();
+    if rows.is_empty() {
+        let text = if total == 0 {
+            "no verifier result recorded"
+        } else {
+            "no matching verifier rows"
+        };
+        lines.push(Row::new(width, p.ink).put(text, p.muted).done());
+    }
+    let at = s.row.min(rows.len().saturating_sub(1));
+    for i in window(at, rows.len(), height) {
+        let mut row = Row::new(width, p.ink);
+        row.put(if i == at { "› " } else { "  " }, p.accent);
+        for (text, color) in &rows[i] {
+            row.put_marked(text, *color, p.warn, terms);
+        }
+        lines.push(row.done());
+    }
+    (rows.len(), total, lines)
+}
+
 /// Verifier verdict, failed gates first, then metrics and notes.
 /// `compact` drops the column header, leaving short panes to the gates.
 fn gate_lines(s: &State, compact: bool) -> Vec<Line> {
@@ -876,12 +1194,15 @@ fn gate_lines(s: &State, compact: bool) -> Vec<Line> {
     // Rendered wide here, then refitted to the pane by `gate_pane`.
     let row = || Row::new(4096, p.ink);
     let mut lines = Vec::new();
-    if let Some(error) = trial.error.as_deref().filter(|e| !e.is_empty()) {
+    if let Some(error) = trial.error.as_deref().filter(|e| !e.is_empty())
+        && (s.timeline.pane == Pane::Verifier
+            || trial
+                .reward
+                .as_ref()
+                .is_some_and(|r| r.gates.values().any(|g| !g.passed)))
+    {
         let mut line = row();
         line.put("error ", p.fail).put(first_line(error), p.ink);
-        if let Some(code) = trial.exit_code {
-            line.put(&format!("  exit {code}"), p.muted);
-        }
         lines.push(line.done());
     }
     let Some(reward) = &trial.reward else {
@@ -923,7 +1244,7 @@ fn gate_lines(s: &State, compact: bool) -> Vec<Line> {
     let size = |min: usize, max: usize, widths: &mut dyn Iterator<Item = usize>| {
         widths.max().unwrap_or(0).clamp(min, max)
     };
-    let name_w = size(4, 28, &mut rows.iter().map(|r| cols(r.0)));
+    let name_w = size(4, 54, &mut rows.iter().map(|r| cols(r.0)));
     let value_w = size(5, 16, &mut rows.iter().map(|r| cols(&r.1)));
     let limit_w = size(9, 16, &mut rows.iter().map(|r| cols(&r.2)));
     // Columns no gate reports are left out.
@@ -1071,10 +1392,13 @@ fn diff_lines(diff: &str) -> impl Iterator<Item = DiffLine<'_>> {
             path = names.rsplit_once(" b/").map_or(names, |n| n.1);
             Mark::File
         } else {
-            if !git && text.starts_with("--- ") {
+            if !git && let Some(name) = text.strip_prefix("--- ") {
                 file += 1;
+                path = name.split('\t').next().unwrap_or_default();
+                path = path.strip_prefix("a/").unwrap_or(path);
             }
             if let Some(name) = text.strip_prefix("+++ ").filter(|n| *n != "/dev/null") {
+                let name = name.split('\t').next().unwrap_or_default();
                 path = name.strip_prefix("b/").unwrap_or(name);
             }
             Mark::Meta
@@ -1109,36 +1433,103 @@ fn diff_stat(diff: &str) -> (usize, usize) {
     })
 }
 
+/// A binary marker can follow the file header, so classify whole files before
+/// emitting rows. Keep source positions stable when the folded tail opens.
+fn patch_lines(s: &State) -> (impl Iterator<Item = DiffLine<'_>>, usize) {
+    let mut files = vec![(false, Vec::new())];
+    for line in diff_lines(&s.trace.diff) {
+        if line.file == files.len() {
+            files.push((false, Vec::new()));
+        }
+        let (generated, rows) = &mut files[line.file];
+        if !*generated && matches!(line.mark, Mark::File | Mark::Meta) {
+            *generated |= line.path.ends_with(".pyc")
+                || line.path.split('/').any(|part| part == "__pycache__")
+                || line.text == "GIT binary patch"
+                || (line.text.starts_with("Binary files ") && line.text.ends_with(" differ"));
+        }
+        if !*generated || s.timeline.show_generated {
+            rows.push(line);
+        }
+    }
+    let count = files.iter().filter(|(generated, _)| *generated).count();
+    if s.timeline.show_generated {
+        files[1..].sort_by_key(|(generated, _)| *generated);
+    } else {
+        files.retain(|(generated, _)| !generated);
+    }
+    let lines = files
+        .into_iter()
+        .enumerate()
+        .flat_map(|(file, (_, rows))| rows.into_iter().map(move |line| DiffLine { file, ..line }));
+    (lines, count)
+}
+
 fn diff_body(s: &State, terms: &[String], width: usize, height: usize) -> Body {
     let p = s.palette();
-    let (mut total, mut files) = (0, 0);
-    let lines: Vec<_> = diff_lines(&s.trace.diff)
+    let mut total = 0;
+    let mut stats = vec![(0usize, 0usize)];
+    let (patch, generated) = patch_lines(s);
+    let mut out = Vec::new();
+    if generated > 0 {
+        let noun = if generated == 1 { "file" } else { "files" };
+        let state = if s.timeline.show_generated {
+            "shown (press g to hide)"
+        } else {
+            "hidden (press g to show)"
+        };
+        out.push(
+            Row::new(width, p.ink)
+                .put(
+                    &format!("+ {generated} generated/binary {noun} {state}"),
+                    p.muted,
+                )
+                .done(),
+        );
+    }
+    let lines: Vec<_> = patch
         .inspect(|l| {
             total += 1;
-            files = l.file;
+            if l.file == stats.len() {
+                stats.push((0, 0));
+            }
+            match l.mark {
+                Mark::Add => stats[l.file].0 += 1,
+                Mark::Remove => stats[l.file].1 += 1,
+                _ => {}
+            }
         })
         .filter(|l| matches_all(terms, |t| find_ci(l.text, t).is_some()))
         .collect();
     if lines.is_empty() {
-        let text = match (total, s.trial().is_some_and(live)) {
-            (0, true) => "the diff is captured when the agent finishes",
-            (0, false) => "the agent left the workspace unchanged",
-            _ => "no diff line matches the search",
+        if total == 0 && generated > 0 {
+            return (0, 0, out);
+        }
+        let text = if total == 0 {
+            "no diff recorded"
+        } else {
+            "no diff line matches the search"
         };
-        return (
-            0,
-            total,
-            vec![Row::new(width, p.ink).put(text, p.muted).done()],
-        );
+        out.push(Row::new(width, p.ink).put(text, p.muted).done());
+        return (0, total, out);
     }
     let current = s.row.min(lines.len() - 1);
     let at = lines[current];
-    let mut out = vec![
+    let files = stats.len() - 1;
+    let (added, removed) = stats[at.file];
+    let name = if at.file == 0 {
+        "patch".to_owned()
+    } else {
+        format!("file {}/{files}", at.file)
+    };
+    out.push(
         Row::new(width, p.ink)
-            .put(&format!("file {}/{files}  ", at.file), p.muted)
+            .put(&name, p.muted)
+            .put(&format!("  +{added}"), p.pass)
+            .put(&format!(" -{removed}  "), p.fail)
             .put(at.path, p.ink)
             .done(),
-    ];
+    );
     let digits = lines
         .iter()
         .flat_map(|l| [l.old, l.new])
@@ -1149,7 +1540,7 @@ fn diff_body(s: &State, terms: &[String], width: usize, height: usize) -> Body {
         .len()
         .max(3);
     let gutter = |n: Option<u64>| n.map_or(" ".repeat(digits), |n| format!("{n:>digits$}"));
-    for i in window(current, lines.len(), height.saturating_sub(1)) {
+    for i in window(current, lines.len(), height.saturating_sub(out.len())) {
         let l = &lines[i];
         let color = match l.mark {
             Mark::File | Mark::Context => p.ink,
@@ -1174,6 +1565,123 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tb_core::ToolCall;
+
+    #[test]
+    fn verdict_precedes_trace_and_diff_even_with_one_row() {
+        let mut s = State::default();
+        s.data.runs.push(Default::default());
+        let gate = "test_crash_recovery_after_lease_expiry";
+        let failed = TrialRecord {
+            status: TrialStatus::Failed,
+            reward: Some(
+                serde_json::from_value(json!({
+                    "reward": 0.0,
+                    "gates": {(gate): {"passed": false}, "other": {"passed": true}}
+                }))
+                .unwrap(),
+            ),
+            ..Default::default()
+        };
+        let error = TrialRecord {
+            status: TrialStatus::Errored,
+            error: Some("sandbox unavailable".into()),
+            ..Default::default()
+        };
+        for (trial, reason) in [
+            (failed, format!("FAILED · gate: {gate}")),
+            (error, "ERRORED · error: sandbox unavailable".into()),
+        ] {
+            s.data.trials.insert(String::new(), vec![trial]);
+            s.shift_rollout(0);
+            for patch in [false, true] {
+                s.patch = patch;
+                let lines = render(&s, 64, 1);
+                let text = lines[0].iter().map(|(v, _)| v.as_str()).collect::<String>();
+                assert_eq!(text, reason);
+            }
+        }
+    }
+
+    #[test]
+    fn logs_show_both_sanitized_tails_and_search_each_source() {
+        let mut s = State::default();
+        s.timeline.pane = Pane::Logs;
+        s.follow = true;
+        s.trace.agent_log = "old\n".repeat(100) + "\x1b[31mfailed to build\x1b[0m";
+        s.trace.verifier_log = "test\n".repeat(80) + "\x1b]0;unsafe\x07exit 1";
+        for (width, height) in [(96, 28), (120, 36)] {
+            let (_, _, lines) = log_body(&s, &[], width, height);
+            assert_eq!(lines.len(), height);
+            let text = lines
+                .into_iter()
+                .flatten()
+                .map(|(text, _)| text)
+                .collect::<String>();
+            assert!(text.contains("failed to build") && text.contains("exit 1"));
+            assert!(!text.contains("unsafe") && !text.contains(char::is_control));
+        }
+        s.query = "exit".into();
+        assert_eq!(len(&s), 1);
+        assert_eq!(log_body(&s, &terms(&s), 96, 28).0, 1);
+    }
+
+    #[test]
+    fn header_keeps_distinct_status_and_model_labels() {
+        let mut s = State::default();
+        s.connected = true;
+        for (status, expected) in [
+            (TrialStatus::Cancelled, "cancelled"),
+            (TrialStatus::Queued, "queued"),
+            (TrialStatus::TimedOut, "timed_out"),
+            (TrialStatus::RunningAgent, "running"),
+        ] {
+            let trial = TrialRecord {
+                status,
+                model: "openai/gpt-5".into(),
+                ..Default::default()
+            };
+            let text = header(&s, &trial, "0s", 120)
+                .into_iter()
+                .flatten()
+                .map(|(text, _)| text)
+                .collect::<String>();
+            assert!(text.starts_with(expected) && text.contains(labels::model(&trial.model)));
+            assert!(!text.contains("openai/"));
+        }
+    }
+
+    #[test]
+    fn disconnected_trace_keeps_recorded_time_and_never_implies_live_work() {
+        let mut s = State::default();
+        let trial = TrialRecord {
+            status: TrialStatus::RunningAgent,
+            started_at: Some("2021-01-01T00:00:00Z".into()),
+            agent_ms: 42_000,
+            ..Default::default()
+        };
+        s.data.runs.push(Default::default());
+        s.data.trials.insert(String::new(), vec![trial]);
+        s.shift_rollout(0);
+        s.trace
+            .steps
+            .push(AtifStep::new(1, StepKind::Assistant, ""));
+        for (connected, offline, disk) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            s.connected = connected;
+            s.offline = offline;
+            s.data.from_disk = disk;
+            let text = render(&s, 96, 28)
+                .into_iter()
+                .flatten()
+                .map(|(v, _)| v)
+                .collect::<String>();
+            assert!(text.contains("last known · running") && text.contains("42s"));
+            assert!(!text.contains("working") && !text.contains("thinking…"));
+        }
+    }
 
     #[test]
     fn step_filter_search_and_navigation_agree() {
@@ -1211,6 +1719,7 @@ mod tests {
     #[test]
     fn expanded_neighbors_keep_selection_scroll_and_never_show_empty_say() {
         let mut s = State::default();
+        s.demo = true;
         s.trace.steps = vec![
             AtifStep::new(1, StepKind::Assistant, " \n "),
             AtifStep::new(2, StepKind::ToolResult, "first\nsecond\nthird"),
@@ -1258,6 +1767,7 @@ mod tests {
     #[test]
     fn live_status_uses_the_latest_call_even_when_paused() {
         let mut s = State::default();
+        s.demo = true;
         let t = TrialRecord {
             status: TrialStatus::RunningAgent,
             agent_ms: 61_000,
@@ -1273,7 +1783,7 @@ mod tests {
             ..Default::default()
         });
         s.trace.steps.push(step);
-        let text = live_line(&s, &t, &elapsed(&t), 100)
+        let text = live_line(&s, &t, &elapsed(&s, &t), 100)
             .into_iter()
             .map(|(text, _)| text)
             .collect::<String>();
@@ -1281,6 +1791,42 @@ mod tests {
             text,
             "• running step 9 · shell: pytest · 1m 01s · 84k tok · $0.004 · paused · f live"
         );
+    }
+
+    #[test]
+    fn patch_folds_whole_generated_files_and_keeps_source_first() {
+        let mut s = State::default();
+        s.patch = true;
+        s.trace.diff = concat!(
+            "diff --git a/__pycache__/a b/__pycache__/a\n+cache\n",
+            "diff --git a/b.pyc b/b.pyc\n+cache\n",
+            "diff --git a/image b/image\nindex abc..def\nGIT binary patch\nliteral 12\npayload\n",
+            "diff --git a/logo b/logo\nBinary files a/logo and b/logo differ\n",
+            "diff --git a/main.py b/main.py\n@@ -1 +1 @@\n-old\n+fixed\n"
+        )
+        .into();
+        let frame = |s: &State| {
+            let (shown, _, rows) = diff_body(s, &terms(s), 96, 28);
+            assert_eq!(shown, len(s));
+            rows.into_iter()
+                .flatten()
+                .map(|(text, _)| text)
+                .collect::<String>()
+        };
+        let hidden = frame(&s);
+        assert!(hidden.contains("+ 4 generated/binary files hidden (press g to show)"));
+        assert!(hidden.contains("file 1/1  +1 -1  main.py") && hidden.contains("+fixed"));
+        assert!(!hidden.contains("cache") && !hidden.contains("payload"));
+        s.timeline.show_generated = true;
+        let shown = frame(&s);
+        assert!(shown.contains("file 1/5") && shown.contains("press g to hide"));
+        assert!(shown.find("+fixed").unwrap() < shown.find("payload").unwrap());
+        s.query = "payload".into();
+        assert_eq!(len(&s), 1);
+        s.timeline.reset();
+        assert_eq!(len(&s), 0);
+        s.trace.diff = "diff --git a/only.pyc b/only.pyc\n+cache\n".into();
+        assert!(frame(&s).contains("1 generated/binary file hidden"));
     }
 
     #[test]
@@ -1308,6 +1854,70 @@ mod tests {
         };
         assert!(has("") && has("BASH cargo") && has("exit 42"));
         assert!(!has("cargo missing"));
+    }
+
+    #[test]
+    fn expanded_shell_wraps_invocation_and_output_for_selection_and_neighbors() {
+        let mut s = State::default();
+        s.timeline.expanded = true;
+        let tool = format!("shell_{}", "runner".repeat(17));
+        let command = format!("cargo test {} --all\nprintf done", "x".repeat(140));
+        let output = format!("{} passed", "y".repeat(110));
+        let mut step = AtifStep::new(1, StepKind::ToolResult, output.clone());
+        step.tool_calls.push(ToolCall {
+            function_name: tool.clone(),
+            arguments: json!({"command": command, "timeout": 20}),
+            ..Default::default()
+        });
+        s.trace.steps = vec![step, AtifStep::new(2, StepKind::Assistant, "done")];
+        for (width, height) in [(96, 28), (120, 36)] {
+            let indent = step_head(&s, &s.trace.steps[0], true, width).used();
+            for selected in [0, 1] {
+                s.row = selected;
+                let lines = timeline_body(&s, &[], width, height).2;
+                let body = lines
+                    .into_iter()
+                    .map(|line| {
+                        let text = line.into_iter().map(|(v, _)| v).collect::<String>();
+                        assert!(cols(&text) <= width);
+                        text.chars().skip(indent).collect::<String>()
+                    })
+                    .collect::<String>();
+                assert!(
+                    body.contains(&format!("{tool}: {}", command.replace('\n', ""))),
+                    "{body}"
+                );
+                assert!(
+                    body.contains("timeout: 20") && body.contains(&output),
+                    "{body}"
+                );
+                assert!(!body.contains('…'));
+            }
+        }
+    }
+
+    #[test]
+    fn compact_shell_uses_spare_preview_row_for_long_command() {
+        let s = State::default();
+        let mut step = AtifStep::new(1, StepKind::ToolCall, "");
+        step.tool_calls.push(ToolCall {
+            function_name: "shell".into(),
+            arguments: json!({"cmd": format!("echo {} --last-flag", "x".repeat(90))}),
+            ..Default::default()
+        });
+        for width in [96, 120] {
+            let lines = preview(&s, &step, &[], width, 2);
+            assert_eq!(lines.len(), 2);
+            let text = lines
+                .into_iter()
+                .flatten()
+                .map(|(v, _)| v)
+                .collect::<String>();
+            assert!(
+                text.contains("shell: echo") && text.ends_with("--last-flag"),
+                "{text}"
+            );
+        }
     }
 
     #[test]

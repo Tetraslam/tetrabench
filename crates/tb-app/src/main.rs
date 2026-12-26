@@ -5,6 +5,8 @@
 //! tb-app --demo               the built-in fixture, no daemon
 //! tb-app --scene pareto --light --width 1440 --height 900 --out DIR
 //!                             render headlessly to DIR/frame_*.png; no window opens
+//! tb-app --messy --scene diff --out DIR
+//!                             inspect a workspace with noisy sweep history
 //! ```
 
 mod app;
@@ -40,6 +42,10 @@ fn parse(args: Vec<String>) -> (Launch, Vec<String>) {
         let value = |it: &mut std::vec::IntoIter<String>| inline.clone().or_else(|| it.next());
         match flag.as_str() {
             "--demo" => launch.demo = true,
+            "--messy" => {
+                launch.demo = true;
+                launch.messy = true;
+            }
             "--dark" => launch.dark = Some(true),
             "--light" => launch.dark = Some(false),
             "--theme" => {
@@ -105,7 +111,37 @@ fn spec() -> AppSpec<App> {
         min_size: Some(MIN),
         scenes: &[
             ("runs", |s| scene_view(s, View::Runs)),
+            ("messy", |s| {
+                s.load_fixture(demo::messy());
+                scene_view(s, View::Runs);
+            }),
+            ("resume", |s| {
+                scene_view(s, View::Runs);
+                if let Some(i) = s.data.runs.iter().position(|r| {
+                    matches!(
+                        r.status,
+                        tb_core::RunStatus::Cancelled | tb_core::RunStatus::Failed
+                    )
+                }) {
+                    s.select_run(i);
+                } else {
+                    s.cancel_selected(&mut Tx::default());
+                }
+                s.resume_selected(&mut Tx::default());
+            }),
             ("trajectory", |s| scene_view(s, View::Trajectory)),
+            ("verifier", |s| {
+                scene_view(s, View::Trajectory);
+                s.traj.tab = views::trajectory::Tab::Verifier;
+            }),
+            ("patch", |s| {
+                scene_view(s, View::Trajectory);
+                s.traj.tab = views::trajectory::Tab::Diff;
+            }),
+            ("logs", |s| {
+                scene_view(s, View::Trajectory);
+                s.traj.tab = views::trajectory::Tab::Logs;
+            }),
             ("trajectory-details", |s| {
                 scene_view(s, View::Trajectory);
                 views::on_key(s, app::Press::Char('i'), &mut Tx::default());
@@ -186,7 +222,6 @@ fn spec() -> AppSpec<App> {
             ("cancel", |s| {
                 scene_view(s, View::Runs);
                 let mut tx = Tx::default();
-                s.runs.run = 0;
                 s.press_cancel(&mut tx);
             }),
             ("empty", |s| {

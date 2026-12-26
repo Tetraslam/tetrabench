@@ -1,6 +1,6 @@
 //! Preferences shared by the settings sheet, new runs and workspace views.
 
-use rune::{El, TextEdit, Tx, row};
+use rune::{El, TextEdit, Tx, col, row};
 use rune_ui::{
     Button, ButtonSize, Density, DirectionTheme, ModalPanel, ModalWidth, Paint, ScrubNumber,
     Segmented, SettingsRow, SettingsSection, TextField, Tickable,
@@ -68,6 +68,7 @@ impl Default for State {
 impl State {
     pub fn prepare(&mut self) {
         self.lines.set(self.defaults.preview_lines as f64);
+        self.model = TextEdit::new(&self.defaults.model);
         self.directions_open = false;
     }
 
@@ -93,7 +94,8 @@ impl State {
 
     pub fn tick(&mut self, tx: &mut Tx) -> bool {
         let model = self.model.text.trim();
-        if !model.is_empty() && model != self.defaults.model {
+        let model = if model.is_empty() { MODELS[0] } else { model };
+        if model != self.defaults.model {
             model.clone_into(&mut self.defaults.model);
         }
         let now = tx.clock();
@@ -128,7 +130,8 @@ fn appearance(s: &App, p: Paint) -> El {
     let theme = s.ws.theme;
     let experimental = s.settings.experimental || DirectionTheme::EXPERIMENTAL.contains(&theme);
     let mut section = SettingsSection::new("settings-appearance", "Appearance").row(
-        SettingsRow::new("settings-direction-row", "Direction")
+        SettingsRow::new("settings-direction-row", "Theme")
+            .description("[ ] switch themes outside Trajectory")
             .control(
                 Button::new(theme.label())
                     .key("settings-direction")
@@ -171,7 +174,7 @@ fn appearance(s: &App, p: Paint) -> El {
     }
     section
         .row(
-            SettingsRow::new("settings-experimental", "Experimental directions")
+            SettingsRow::new("settings-experimental", "Experimental themes")
                 .switch(experimental, |s: &mut App, on| {
                     s.settings.experimental = on;
                     if !on && DirectionTheme::EXPERIMENTAL.contains(&s.ws.theme) {
@@ -230,7 +233,7 @@ fn runs(s: &App, p: Paint) -> El {
                     })
                     .placeholder(&state.defaults.model)
                     .build(p)
-                    .w(310.),
+                    .w(280.),
                 )
                 .build(p),
         )
@@ -308,17 +311,27 @@ fn reconnect(s: &mut App, tx: &mut Tx) {
 
 fn connection(s: &App, p: Paint) -> El {
     let state = &s.settings;
-    SettingsSection::new("settings-daemon", "Daemon")
+    let daemon = SettingsSection::new("settings-daemon", "Daemon");
+    if s.fixture {
+        return daemon
+            .row(
+                SettingsRow::new("settings-demo", "Demo data")
+                    .description("Start without --demo to connect to tbd.")
+                    .build(p),
+            )
+            .build(p);
+    }
+    daemon
         .row(
             SettingsRow::new("settings-endpoint-row", "Endpoint")
                 .control(
                     TextField::new("settings-endpoint", &state.endpoint, |s: &mut App| {
                         &mut s.settings.endpoint
                     })
-                    .placeholder("Daemon URL")
+                    .placeholder("http://127.0.0.1:4740")
                     .on_submit(reconnect)
                     .build(p)
-                    .w(254.),
+                    .w(190.),
                 )
                 .control(
                     Button::new("Reconnect")
@@ -369,14 +382,11 @@ pub fn panel(s: &App, p: Paint) -> El {
                 .build(p),
         )
         .row(
-            SettingsRow::new(
-                "settings-follow",
-                "Follow new steps when opening a live trial",
-            )
-            .switch(s.settings.defaults.follow, |s: &mut App, on| {
-                s.settings.defaults.follow = on
-            })
-            .build(p),
+            SettingsRow::new("settings-follow", "Follow steps in new live trials")
+                .switch(s.settings.defaults.follow, |s: &mut App, on| {
+                    s.settings.defaults.follow = on
+                })
+                .build(p),
         )
         .build(p);
     let pareto = SettingsSection::new("settings-pareto", "Pareto")
@@ -403,15 +413,14 @@ pub fn panel(s: &App, p: Paint) -> El {
             },
         ))
         .build(p);
-    let mut panel = ModalPanel::new("settings-dialog", "Settings", ModalWidth::Wide)
+    let title = if s.fixture {
+        "Settings · demo changes last for this session"
+    } else {
+        "Settings · changes save automatically"
+    };
+    let panel = ModalPanel::new("settings-dialog", title, ModalWidth::Wide)
         .close_button_tx(App::close_dialog);
-    for mut section in [
-        appearance(s, p),
-        runs(s, p),
-        connection(s, p),
-        trajectory,
-        pareto,
-    ] {
+    let section = |mut section: El| {
         if let Some(header) = section
             .children
             .iter_mut()
@@ -420,9 +429,36 @@ pub fn panel(s: &App, p: Paint) -> El {
         {
             *label = std::mem::replace(label, row()).font(crate::ui::sans(p, 11.5, 600.));
         }
-        panel = panel.body(section);
-    }
-    panel.build(p)
+        section
+    };
+    let wide = s.win.get().0 >= 960.;
+    let pane = |key: &str| {
+        let pane = col().key(key.to_owned()).gap(12.);
+        if wide {
+            pane.flex_basis(0.).grow(1.).min_w(0.)
+        } else {
+            pane.w_full()
+        }
+    };
+    let body = if wide { row().items_start() } else { col() };
+    panel
+        .body(
+            body.w_full()
+                .gap(16.)
+                .child(
+                    pane("display-settings")
+                        .child(section(appearance(s, p)))
+                        .child(section(trajectory))
+                        .child(section(pareto)),
+                )
+                .child(
+                    pane("run-settings")
+                        .child(section(runs(s, p)))
+                        .child(section(connection(s, p))),
+                ),
+        )
+        .build(p)
+        .max_w(if wide { 1080. } else { ModalWidth::Wide.px() })
 }
 
 #[cfg(test)]

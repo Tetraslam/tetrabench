@@ -51,6 +51,22 @@ impl Daemon {
         Ok(accepted.run_id)
     }
 
+    pub(super) async fn resume(&self, id: &str) -> Result<tb_core::ResumeRunResponse> {
+        let response = self
+            .client
+            .post(format!(
+                "{}/api/runs/{}/resume",
+                self.base,
+                urlencoding::encode(id)
+            ))
+            .timeout(TIMEOUT)
+            .send()
+            .await?;
+        let summary: tb_core::ResumeRunResponse = ok(response).await?.json().await?;
+        ensure!(summary.run_id == id, "unexpected run ID in resume response");
+        Ok(summary)
+    }
+
     /// Opens the event stream. Only the response headers are subject to a timeout.
     pub(super) async fn events(&self) -> Result<Response> {
         let request = self
@@ -185,8 +201,18 @@ impl Daemon {
 
     pub(super) async fn trace(&self, trial_id: &str) -> Result<Trace> {
         let base = format!("/api/trials/{}", urlencoding::encode(trial_id));
-        let (steps, diff) = tokio::try_join!(self.steps(&base), self.diff(&base))?;
-        Ok(Trace { steps, diff })
+        let (steps, diff, agent_log, verifier_log) = tokio::join!(
+            self.steps(&base),
+            self.artifact(&base, "diff"),
+            self.artifact(&base, "logs?stream=agent&tail=200"),
+            self.artifact(&base, "logs?stream=verifier&tail=200"),
+        );
+        Ok(Trace {
+            steps: steps?,
+            diff: diff?,
+            agent_log: agent_log.unwrap_or_default(),
+            verifier_log: verifier_log.unwrap_or_default(),
+        })
     }
 
     async fn steps(&self, base: &str) -> Result<Vec<tb_core::AtifStep>> {
@@ -204,8 +230,8 @@ impl Daemon {
         }
     }
 
-    async fn diff(&self, base: &str) -> Result<String> {
-        let response = self.send(&format!("{base}/diff"), TIMEOUT).await?;
+    async fn artifact(&self, base: &str, path: &str) -> Result<String> {
+        let response = self.send(&format!("{base}/{path}"), TIMEOUT).await?;
         // Nothing has been changed yet; an unknown trial also fails in `steps`.
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(String::new());

@@ -139,5 +139,43 @@ pub(super) fn trace(runs_dir: &Path, run_id: &str, trial_id: &str) -> Result<Tra
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
     };
-    Ok(Trace { steps, diff })
+    Ok(Trace {
+        steps,
+        diff,
+        agent_log: log_tail(&trial.agent_log()).unwrap_or_default(),
+        verifier_log: log_tail(&trial.verifier_log()).unwrap_or_default(),
+    })
+}
+
+/// Match the daemon's 200-line snapshot, bounding pathological single-line logs.
+fn log_tail(path: &Path) -> io::Result<String> {
+    use io::{Read, Seek, SeekFrom};
+    const LIMIT: u64 = 256 * 1024;
+    if !path.symlink_metadata()?.is_file() {
+        return Ok(String::new());
+    }
+    let mut file = fs::File::open(path)?;
+    let start = file.metadata()?.len().saturating_sub(LIMIT);
+    file.seek(SeekFrom::Start(start))?;
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut lines: Vec<_> = text.lines().rev().take(200).collect();
+    lines.reverse();
+    Ok(lines.join("\n"))
+}
+
+#[cfg(test)]
+#[test]
+fn log_snapshot_keeps_latest_lines_in_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("agent.log");
+    fs::write(
+        &path,
+        (0..205).map(|i| format!("{i}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let log = log_tail(&path).unwrap();
+    assert_eq!(log.lines().count(), 200);
+    assert!(log.starts_with("5\n6\n") && log.ends_with("204"));
 }

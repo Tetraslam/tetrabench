@@ -127,8 +127,8 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
                 (&["Ctrl", "B"], "Toggle sidebar"),
                 (&[","], "Settings"),
                 (&["T"], "Dark or light"),
-                (&["["], "Previous direction"),
-                (&["]"], "Next direction"),
+                (&["["], "Prev theme outside trace"),
+                (&["]"], "Next theme outside trace"),
                 (&["?"], "This sheet"),
             ],
         ),
@@ -147,7 +147,7 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
         (
             "Bench",
             &[
-                (&["D"], "Compare with last run"),
+                (&["D"], "Compare on shared tasks"),
                 (&["R"], "Refresh"),
                 (&["N"], "New run"),
                 (&["X"], "Cancel run, twice"),
@@ -158,7 +158,7 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
             &[
                 (&["F"], "Follow a live trial"),
                 (&["I"], "Toggle details"),
-                (&["[", "]"], "Prev, next rollout"),
+                (&["[", "]"], "Previous / next rollout"),
                 (&["-", "="], "Prev, next attempt"),
                 (&["<", ">"], "Newer, older run"),
                 (&["B"], "Rollouts rail"),
@@ -186,8 +186,8 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
 ];
 
 fn shortcuts(p: Paint, width: f32) -> El {
-    let mut sheet =
-        ShortcutSheet::new("shortcuts-dialog", "Keys").close_button_tx(App::close_dialog);
+    let mut sheet = ShortcutSheet::new("shortcuts-dialog", "Keyboard shortcuts")
+        .close_button_tx(App::close_dialog);
     for groups in SHORTCUTS {
         for &(title, bindings) in groups {
             sheet = sheet.section(title, bindings);
@@ -195,24 +195,53 @@ fn shortcuts(p: Paint, width: f32) -> El {
     }
     // ShortcutSheet's zero minimum shrinks all twelve groups onto one line.
     // Give its wrapping row a readable column width, keeping native keycaps.
-    fn fit(el: &mut El, width: f32) {
+    fn fit(el: &mut El, width: f32, p: Paint) {
         if el.key_ref() == Some("shortcut-columns") {
-            *el = std::mem::replace(el, row()).gap(32.);
+            // Keep related groups together instead of padding every row to the
+            // height of its tallest group.
+            if width >= 1060. {
+                let mut groups = std::mem::take(&mut el.children).into_iter();
+                for column in SHORTCUTS {
+                    el.children.push(
+                        col()
+                            .grow(1.)
+                            .flex_basis(0.)
+                            .min_w(280.)
+                            .gap(20.)
+                            .children(groups.by_ref().take(column.len()).map(El::w_full)),
+                    );
+                }
+                return;
+            }
+            *el = std::mem::replace(el, row()).gap(8.);
             for group in &mut el.children {
-                *group = std::mem::replace(group, col()).min_w(if width >= 1060. {
-                    280.
-                } else {
-                    ((width - 128.) / 2.).max(224.)
-                });
+                *group = std::mem::replace(group, col()).min_w(((width - 128.) / 2.).max(224.));
+                if width >= 960. {
+                    let mut rows = std::mem::take(&mut group.children).into_iter();
+                    if let Some(title) = rows.next() {
+                        group.children.push(title.mb(2.));
+                    }
+                    while let Some(first) = rows.next() {
+                        let mut pair = row().w_full().gap(16.);
+                        for mut item in std::iter::once(first).chain(rows.next()) {
+                            if let Some(description) = item.children.first_mut() {
+                                *description = std::mem::replace(description, col())
+                                    .font(ui::sans(p, 12., 400.));
+                            }
+                            pair = pair.child(item.min_h(19.).flex_basis(0.).grow(1.));
+                        }
+                        group.children.push(pair);
+                    }
+                }
             }
         } else {
             for child in &mut el.children {
-                fit(child, width);
+                fit(child, width, p);
             }
         }
     }
     let mut panel = sheet.build(p).max_w(SHEET_W);
-    fit(&mut panel, width);
+    fit(&mut panel, width, p);
     panel
 }
 
@@ -227,6 +256,9 @@ pub fn on_list_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx, typing: bool) -> boo
         Key::Down => 1,
         Key::Enter => {
             s.new_run.submit(&s.data);
+            if typing {
+                tx.focus_when_shown(FILTER_INPUT, false);
+            }
             return true;
         }
         Key::Text(t) if t == " " => return s.new_run.toggle_cursor(&s.data) || !typing,
@@ -242,7 +274,9 @@ pub fn on_list_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx, typing: bool) -> boo
 /// How many task rows the sheet shows at once: fewer where the columns are stacked.
 fn pick_rows(s: &App) -> usize {
     let (w, h) = s.win.get();
-    if w < SHEET_SPLIT_W || h < 680. || (s.new_run.advanced && h < 880.) {
+    if studio::compact(s) {
+        2
+    } else if w < SHEET_SPLIT_W || h < 680. || (s.new_run.advanced && h < 880.) {
         4
     } else if h < 740. || s.new_run.advanced {
         5
@@ -279,7 +313,9 @@ fn chip(p: Paint, key: String, name: &str, note: Option<String>, on: bool) -> El
             text(name.to_owned())
                 .font(ui::fig(p, 11.5))
                 .color(if on { p.text() } else { p.muted() })
-                .nowrap(),
+                .truncate()
+                .min_w(0.)
+                .shrink(),
         );
     let mut c = c.fill(if on {
         mix_srgb(p.spec.bg_card, p.accent(), 0.16)
@@ -301,6 +337,20 @@ fn chips(key: &str, chips: Vec<El>) -> El {
         .children(chips)
 }
 
+/// Fixed-height rows let the first checked task lead the viewport, not just
+/// peek in at the bottom. Respect the active filter when locating it.
+fn reveal_selection(s: &mut App, tx: &mut Tx) {
+    let n = &mut s.new_run;
+    n.reveal_selection = false;
+    let shown = n.shown(&s.data);
+    let first = shown.iter().position(|t| n.covers(t)).unwrap_or(0);
+    n.cursor = shown
+        .get(first)
+        .filter(|_| first > 0 || n.cursor.is_some())
+        .map(|t| t.id.clone());
+    tx.scroll_to_instant(PICK_ROWS, 0., first as f32 * PICK_H);
+}
+
 /// `@all`, every discovered suite with its task count, and the selectors typed and kept.
 fn suite_chips(s: &App, p: Paint) -> El {
     let n = &s.new_run;
@@ -312,7 +362,10 @@ fn suite_chips(s: &App, p: Paint) -> El {
             Some(s.data.tasks.len().to_string()),
             n.all,
         )
-        .on_press(|s: &mut App| s.new_run.toggle_all()),
+        .on_press(|s: &mut App, tx: &mut Tx| {
+            s.new_run.toggle_all();
+            reveal_selection(s, tx);
+        }),
     ];
     for suite in s.data.suites() {
         let (inside, total) = n.suite_count(&s.data, suite);
@@ -332,9 +385,10 @@ fn suite_chips(s: &App, p: Paint) -> El {
                 Some(note),
                 whole,
             )
-            .on_press(move |s: &mut App| {
+            .on_press(move |s: &mut App, tx: &mut Tx| {
                 let App { new_run, data, .. } = s;
                 new_run.toggle_suite(data, &name);
+                reveal_selection(s, tx);
             }),
         );
     }
@@ -414,7 +468,9 @@ fn pick_row(p: Paint, n: &NewRun, t: &TaskInfo, under_keys: bool) -> El {
         .gap(9.0)
         .center_y()
         .press(p.k.c.pressed);
-    let base = if under_keys {
+    let base = if under_keys && !on {
+        base.border(1., p.accent().alpha(0.7))
+    } else if under_keys {
         ornament::selected(base, p, 0.0)
     } else {
         interact::hover_row(base, p, 0.0)
@@ -491,6 +547,11 @@ fn pick_list(s: &App, p: Paint) -> El {
                 .w_full()
                 .h(h)
                 .scroll(ScrollSpec::default())
+                .on_layout_tx(|s: &mut App, _, tx| {
+                    if s.new_run.reveal_selection {
+                        reveal_selection(s, tx);
+                    }
+                })
                 .child(col().key("rows").w_full().instant_changes().children(rows)),
         )
     };
@@ -516,7 +577,7 @@ fn task_picker(s: &App, p: Paint) -> El {
         (_, true) => format!("{count}+ of {total}"),
         (_, false) => format!("{count} of {total}"),
     };
-    let head = row()
+    let mut head = row()
         .key("new-run-summary")
         .w_full()
         .gap(10.0)
@@ -543,24 +604,47 @@ fn task_picker(s: &App, p: Paint) -> El {
                 .color(p.muted())
                 .nowrap(),
         );
+    if !n.targets().is_empty() {
+        head = head.child(
+            Button::new("Clear")
+                .key("clear-targets")
+                .size(ButtonSize::Small)
+                .on_press_tx(|s: &mut App, tx| {
+                    s.new_run.clear();
+                    reveal_selection(s, tx);
+                    tx.focus_when_shown(FILTER_INPUT, false);
+                })
+                .build(p),
+        );
+    }
     col()
         .key("new-run-tasks-pane")
-        .gap(10.0)
+        .gap(if studio::compact(s) { 4. } else { 10. })
         .child(head)
         .child(suite_chips(s, p))
         .child(filter_field(s, p))
         .child(pick_list(s, p))
-        .child(modal::field_error(
-            p,
-            "new-run-tasks-err",
-            n.error.filter(|msg| *msg == crate::picker::NO_TARGET),
-        ))
+        .children(
+            n.error
+                .filter(|msg| *msg == crate::picker::NO_TARGET && n.targets().is_empty())
+                .map(|msg| modal::field_error(p, "new-run-tasks-err", Some(msg))),
+        )
 }
 
 /// The command the sheet stands for. It breaks between arguments, never inside one, and a flag
 /// keeps its value.
 fn command(p: Paint, n: &NewRun) -> El {
     let f = ui::fig(p, 11.5);
+    if n.targets().is_empty() {
+        return ui::well(
+            p,
+            row().key("new-run-command").w_full().px(12.).py(10.).child(
+                text("Select tasks to preview the command.")
+                    .font(p.row_title())
+                    .color(p.muted()),
+            ),
+        );
+    }
     let parts = n.command_parts().into_iter().enumerate().map(|(i, part)| {
         // A space's width after each, so a line never starts with one.
         row()
@@ -601,10 +685,14 @@ fn command(p: Paint, n: &NewRun) -> El {
                     .children(parts),
             )
             .child(
-                Button::new("Copy")
+                Button::new("Copy CLI")
                     .key("new-run-copy")
                     .size(ButtonSize::Small)
                     .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                        if !s.new_run.check() {
+                            tx.focus_when_shown(s.new_run.error_input(), false);
+                            return;
+                        }
                         let cmd = s.new_run.command();
                         s.copy(cmd, tx);
                     })
@@ -638,7 +726,14 @@ fn new_run(s: &App, p: Paint) -> El {
         .w_full()
         .px(p.m.row_px)
         .child(panes);
-    let lead = row()
+    let summary = if s.offline() {
+        "Offline · reconnect to launch".into()
+    } else if !n.advanced && n.has_advanced_options(&s.settings.defaults) {
+        format!("{} · advanced options applied", n.trials(&s.data))
+    } else {
+        n.trials(&s.data)
+    };
+    let mut lead = row()
         .key("new-run-mode")
         .gap(14.)
         .center_y()
@@ -656,7 +751,7 @@ fn new_run(s: &App, p: Paint) -> El {
             .build(p),
         )
         .child(
-            text(n.trials(&s.data))
+            text(summary)
                 .key("trial-count")
                 .font(ui::fig_strong(p, 12.))
                 .color(p.text())
@@ -671,35 +766,146 @@ fn new_run(s: &App, p: Paint) -> El {
                 .key("new-run-cancel")
                 .on_press_tx(App::close_dialog)
                 .build(p),
-        )
-        .child(ui::primary(
+        );
+    if !s.offline() {
+        lead = lead.child(ui::primary(
             p,
-            Button::new("Launch")
+            Button::new(if s.is_demo() { "Preview run" } else { "Launch" })
                 .key("new-run-launch")
-                .disabled(s.offline())
                 .on_press_tx(|s: &mut App, tx: &mut Tx| s.launch(tx)),
         ));
+    }
     let footer = col()
         .key("launch-bar")
         .w_full()
         .gap(10.)
         .child(command(p, n))
         .child(lead);
-    ModalPanel::new("new-run-dialog", "New run", ModalWidth::Wide)
-        .body(fields)
-        .footer_lead(footer)
-        .build(p)
-        .max_w(if stacked {
-            ModalWidth::Wide.px()
+    ModalPanel::new(
+        "new-run-dialog",
+        if s.is_demo() {
+            "New run · demo only"
         } else {
-            SHEET_W
-        })
+            "New run"
+        },
+        ModalWidth::Wide,
+    )
+    .body(fields)
+    .footer_lead(footer)
+    .build(p)
+    .max_w(if stacked {
+        ModalWidth::Wide.px()
+    } else {
+        SHEET_W
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use rune::{Env, Runtime};
+
+    #[test]
+    fn opening_and_switching_suites_reveal_the_first_checked_task() {
+        let mut app = App::demo();
+        let last = app.data.tasks.last().unwrap().id.clone();
+        app.new_run.only_task(&last);
+        let mut rt = Runtime::new(app, crate::app::view, (960., 640.), Env::new(true, 2.));
+        rt.frame(0.);
+        rt.update(|s, tx| s.open_new_run(tx));
+        let check = |rt: &mut Runtime<App>| {
+            rt.frame(0.1);
+            rt.settle_all();
+            rt.frame(0.1);
+            let n = &rt.state.new_run;
+            let id = &rt.state.data.tasks.iter().find(|t| n.covers(t)).unwrap().id;
+            let all = rt.elements();
+            let rect = |key: &str| {
+                all.iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect
+            };
+            let list = rect(PICK_ROWS);
+            let row = rect(&pick_key(id));
+            assert!(
+                row[1] >= list[1] && row[1] + row[3] <= list[1] + list[3],
+                "{id}: {row:?} outside {list:?}"
+            );
+        };
+        check(&mut rt);
+        rt.click("suite-chip-all");
+        check(&mut rt);
+        let suite = rt.state.data.suites().last().unwrap().to_string();
+        rt.click(&format!("suite-chip-{suite}"));
+        check(&mut rt);
+    }
+
+    #[test]
+    fn settings_and_run_fields_fit_the_scroll_viewport() {
+        for size in [(960., 640.), (1440., 900.)] {
+            for (dialog, advanced) in [
+                (Dialog::Settings, false),
+                (Dialog::NewRun, false),
+                (Dialog::NewRun, true),
+            ] {
+                let mut app = App::demo();
+                if dialog == Dialog::Settings {
+                    app.fixture = false;
+                    app.conn = crate::app::Conn::Online {
+                        version: "test".into(),
+                    };
+                }
+                app.open_dialog(dialog);
+                app.new_run.seed(&app.data);
+                if advanced {
+                    app.new_run.demo_matrix();
+                }
+                let mut rt = Runtime::new(app, crate::app::view, size, Env::new(true, 2.));
+                rt.frame(0.);
+                rt.settle_all();
+                rt.frame(0.1);
+                let elements = rt.elements();
+                let rect = |key: &str| {
+                    elements
+                        .iter()
+                        .find(|e| e.key.as_deref() == Some(key))
+                        .unwrap()
+                        .rect
+                };
+                let [x, y, w, h] = rect("modal-body");
+                let keys: &[&str] = if dialog == Dialog::Settings {
+                    &["display-settings", "run-settings"]
+                } else {
+                    &["new-run-fields"]
+                };
+                for key in keys {
+                    let [left, top, width, height] = rect(key);
+                    assert!(
+                        left >= x && top >= y && left + width <= x + w && top + height <= y + h,
+                        "{size:?} {key} {:?} outside {:?}",
+                        rect(key),
+                        rect("modal-body")
+                    );
+                }
+                if advanced {
+                    rt.click("run-mode-0");
+                    rt.frame(0.1);
+                    assert!(rt.elements().iter().any(|e| {
+                        e.text
+                            .as_deref()
+                            .is_some_and(|t| t.contains("advanced options applied"))
+                    }));
+                    rt.settle_all();
+                    rt.frame(0.1);
+                    rt.click("clear-targets");
+                    rt.frame(0.1);
+                    assert!(rt.state.new_run.targets().is_empty());
+                    assert!(rt.find("new-run-copy").is_none());
+                }
+            }
+        }
+    }
 
     #[test]
     fn shortcuts_wrap_and_the_matrix_footer_stays_visible() {
@@ -728,11 +934,9 @@ mod tests {
                     .count(),
                 columns
             );
-            assert!(
-                groups
-                    .iter()
-                    .all(|e| e.rect[2] >= 220. && e.rect[0] + e.rect[2] <= size.0)
-            );
+            assert!(groups.iter().all(|e| e.rect[2] >= 220.
+                && e.rect[0] + e.rect[2] <= size.0
+                && e.rect[1] + e.rect[3] <= size.1));
             rt.update(|s, tx| {
                 s.close_dialog(tx);
                 s.open_new_run(tx);

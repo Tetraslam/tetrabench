@@ -155,32 +155,40 @@ pub fn primary(p: Paint, button: Button) -> El {
         .border(p.spec.border_width.max(1.0), p.accent().alpha(0.55))
 }
 
-/// Facts in order of worth, on one line. Those that do not fit are left off whole, last first;
-/// none is cut short.
-pub fn facts(p: Paint, facts: &[String]) -> El {
-    let f = fig(p, 11.5);
-    let mut line = row()
-        .key("facts")
-        .grow(1.0)
-        .shrink()
-        .flex_basis(0.0)
-        .min_w(0.0)
-        .h(f.line_height)
-        .flex_wrap()
-        .clip_soft(0.0);
-    for (i, fact) in facts.iter().enumerate() {
-        let copy = if i == 0 {
-            fact.clone()
-        } else {
-            format!(" \u{b7} {fact}")
-        };
-        line = line.child(
-            row()
-                .h(f.line_height)
-                .child(text(copy).font(f).color(p.muted()).nowrap()),
-        );
+pub fn short_model(model: &str) -> &str {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    name.strip_suffix("-latest").unwrap_or(name)
+}
+
+/// Surface the diagnostic, not a temporary directory, assertion label or process dump.
+/// The Verifier tab retains the full message.
+pub fn diagnostic(message: &str) -> String {
+    let message = message.trim();
+    for line in message.lines().take(8) {
+        if let Some((before, error)) = line.rsplit_once(": ")
+            && matches!(
+                error.trim(),
+                "Permission denied" | "No such file or directory" | "Read-only file system"
+            )
+            && let Some((_, file)) = before.rsplit_once('/')
+            && !file.is_empty()
+        {
+            return format!("{file}: {}", error.trim());
+        }
     }
-    line
+    let line = message.lines().next().unwrap_or_default();
+    let reason = line
+        .split_once("Wrong: ")
+        .map_or(line, |(_, reason)| reason);
+    if let Some((command, record)) = reason.split_once("]: {")
+        && let Some(code) = record
+            .split_once("'exit_code': ")
+            .map(|(_, tail)| tail.split([',', '}']).next().unwrap_or_default())
+        && let Ok(code) = code.parse::<i32>()
+    {
+        return format!("Exit {code} · {command}]");
+    }
+    reason.to_owned()
 }
 
 /// A run id short enough to tell two runs apart in a row: `r-0418` as it is, and the random
@@ -199,64 +207,6 @@ pub fn tactile(control: El, p: Paint) -> El {
 
 pub fn keys(p: Paint, key: &str, caps: &[&str]) -> El {
     surface::mini_caps(p, key, caps, 17.0)
-}
-
-/// A figure over its engraved label, with an optional unit and a quiet note beneath.
-pub fn stat(p: Paint, key: &str, label: &str, value: &str, unit: &str, note: &str) -> El {
-    stat_ink(p, key, label, value, unit, note, p.text())
-}
-
-pub fn stat_ink(
-    p: Paint,
-    key: &str,
-    label: &str,
-    value: &str,
-    unit: &str,
-    note: &str,
-    ink: Color,
-) -> El {
-    let mut value_row = row().gap(5.0).items_baseline().child(
-        text(value.to_owned())
-            .font(fig_strong(p, 22.0))
-            .color(ink)
-            .nowrap(),
-    );
-    if !unit.is_empty() {
-        value_row = value_row.child(
-            text(unit.to_owned())
-                .font(fig(p, 11.5))
-                .color(p.muted())
-                .nowrap(),
-        );
-    }
-    let mut c = col()
-        .key(key.to_owned())
-        .grow(1.0)
-        .min_w(0.0)
-        .gap(3.0)
-        .child(eyebrow(p, label))
-        .child(value_row);
-    if !note.is_empty() {
-        c = c.child(
-            text(note.to_owned())
-                .font(fig(p, 11.0))
-                .color(p.muted())
-                .truncate(),
-        );
-    }
-    c
-}
-
-/// Figures side by side in one ruled strip, a hairline between each.
-pub fn stat_strip(p: Paint, key: &str, cells: Vec<El>) -> El {
-    let mut strip = row().key(key.to_owned()).w_full().items_stretch();
-    for (i, cell) in cells.into_iter().enumerate() {
-        if i > 0 {
-            strip = strip.child(row().px(18.0).child(vrule(p)));
-        }
-        strip = strip.child(cell);
-    }
-    strip
 }
 
 /// A hairline-ruled section: an engraved title, an optional trailing figure, then its content.
@@ -526,11 +476,6 @@ pub fn rate(v: f64) -> String {
     }
 }
 
-/// A mean of rates, to the places a mean has: `1.00`, `0.67`.
-pub fn mean_rate(v: f64) -> String {
-    format!("{v:.2}")
-}
-
 pub fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
@@ -606,6 +551,25 @@ pub fn gate_reading(g: &GateResult) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn compact_diagnostics_keep_the_cause() {
+        assert_eq!(
+            super::diagnostic("check failed\nsh: cannot open /tmp/xyz/check.sh: Permission denied"),
+            "check.sh: Permission denied"
+        );
+        assert_eq!(
+            super::diagnostic("assertion: Wrong: position 5, expected 0"),
+            "position 5, expected 0"
+        );
+        assert_eq!(
+            super::diagnostic("Wrong: ['ls']: {'cwd': '/tmp', 'exit_code': 2}"),
+            "Exit 2 · ['ls']"
+        );
+        assert_eq!(
+            super::diagnostic("assertion failed\nmore detail"),
+            "assertion failed"
+        );
+    }
     use super::*;
 
     #[test]
@@ -661,6 +625,16 @@ mod tests {
     }
 
     #[test]
+    fn model_labels_drop_only_the_provider_and_latest_alias() {
+        assert_eq!(
+            short_model("~deepseek/deepseek-flash-latest"),
+            "deepseek-flash"
+        );
+        assert_eq!(short_model("gateway/openai/gpt-6.3-astra"), "gpt-6.3-astra");
+        assert_eq!(short_model("latest-preview"), "latest-preview");
+    }
+
+    #[test]
     fn units_read_exactly() {
         assert_eq!(usd(0.0142), "$0.014");
         assert_eq!(usd(0.214), "$0.21");
@@ -668,7 +642,6 @@ mod tests {
         assert_eq!(usd(0.0), "$0.00");
         assert_eq!(dur_coarse(53 * 60_000), "53m");
         assert_eq!(dur_coarse(114 * 60_000), "1h 54m");
-        assert_eq!(mean_rate(1.0), "1.00");
         assert_eq!(short_id("r-0418"), "r-0418");
         assert_eq!(short_id("20261225-035612-ab12cd34"), "ab12cd34");
         assert_eq!(dur(412), "412 ms");

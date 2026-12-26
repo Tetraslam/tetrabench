@@ -4,6 +4,7 @@
 mod app;
 mod charts;
 mod client;
+mod labels;
 pub mod launch;
 mod views;
 

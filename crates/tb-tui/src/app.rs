@@ -3,6 +3,7 @@ mod prefs;
 use crate::{
     TuiOptions, charts,
     client::{self, Command, Data, Trace, Update},
+    labels,
     views::{analytics, diff, matrix, tasks, trajectory},
 };
 use new_run::NewRun;
@@ -17,7 +18,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tb_core::{DaemonEvent, RunDiff, TrialRecord};
+use tb_core::{DaemonEvent, RunDiff, RunStatus, TrialRecord};
 use tokio::sync::mpsc;
 
 pub(crate) type Line = Vec<(String, Color)>;
@@ -45,7 +46,7 @@ enum Screen {
 }
 use Screen::{Charts, Diff, Matrix, Tasks};
 const VIEWS: [(Screen, &str); 5] = [
-    (Matrix, "Matrix"),
+    (Matrix, "Runs"),
     (Screen::Trace, "Trace"),
     (Charts, "Pareto"),
     (Diff, "Diff"),
@@ -62,6 +63,8 @@ pub(crate) struct State {
     pub data: Data,
     pub trace: Trace,
     pub live_steps: HashMap<String, u64>,
+    pub live_tools: HashMap<String, String>,
+    pub hide_unscored: bool,
     pub last_step: Option<std::time::Instant>,
     pub detail_scroll: Cell<Option<usize>>,
     pub diff: RunDiff,
@@ -83,6 +86,7 @@ pub(crate) struct State {
     trace_task: Option<String>,
     inspected: Option<String>,
     back: Option<(Screen, usize)>,
+    trace_origin: Option<String>,
     light: bool,
     help: bool,
     help_row: usize,
@@ -93,10 +97,12 @@ pub(crate) struct State {
     defaults: tb_core::RunDefaults,
     new_run: Option<NewRun>,
     pending_id: Option<String>,
+    resuming: Option<String>,
+    resume_result: Option<Result<String, String>>,
     searching: bool,
     pub(crate) demo: bool,
     pub(crate) offline: bool,
-    connected: bool,
+    pub(crate) connected: bool,
     loading: bool,
     graphics: bool,
     generation: usize,
@@ -105,6 +111,70 @@ pub(crate) struct State {
 }
 
 impl State {
+    fn newest_scored(&self) -> Option<usize> {
+        (0..self.data.runs.len()).find(|&i| labels::scored(self, i) > 0)
+    }
+    fn initial_run(&self) -> usize {
+        (0..self.data.runs.len())
+            .find(|&i| self.data.runs[i].status == RunStatus::Running && self.run_visible(i))
+            .or_else(|| self.newest_scored())
+            .or_else(|| (0..self.data.runs.len()).find(|&i| self.run_visible(i)))
+            .unwrap_or_default()
+    }
+    pub fn run_visible(&self, i: usize) -> bool {
+        self.data.runs.get(i).is_some_and(|r| {
+            !self.hide_unscored
+                || (!r.status.is_terminal() && !self.offline && !self.data.from_disk)
+                || labels::scored(self, i) > 0
+        })
+    }
+    fn resume_target(&self) -> Result<(&str, u64), &'static str> {
+        if self.demo || self.offline || self.data.from_disk {
+            return Err("Resume requires a live daemon");
+        }
+        let run = self
+            .data
+            .runs
+            .get(self.run)
+            .filter(|_| self.run_visible(self.run))
+            .ok_or("Select a run to resume")?;
+        if !matches!(run.status, RunStatus::Cancelled | RunStatus::Failed) {
+            return Err("Only cancelled or failed runs can resume");
+        }
+        // scheduler::unfinished retries every planned trial except a stored pass.
+        let count = run.total.saturating_sub(run.passed);
+        if count == 0 {
+            return Err("No trials to resume");
+        }
+        Ok((&run.run_id, count))
+    }
+    fn resume_hint(&self, count: u64) -> String {
+        let cancelled = self
+            .trials()
+            .iter()
+            .filter(|t| t.status == tb_core::TrialStatus::Cancelled)
+            .count() as u64;
+        let noun = if count == 1 { "trial" } else { "trials" };
+        if cancelled == count {
+            format!("R Resume {count} cancelled {noun}")
+        } else if (1..count).contains(&cancelled) {
+            format!("R Resume {count} {noun} ({cancelled} cancelled)")
+        } else {
+            format!("R Resume {count} non-passing {noun}")
+        }
+    }
+    fn live_step(&mut self, id: &str, step: &tb_core::AtifStep) {
+        let count = self.live_steps.entry(id.to_owned()).or_default();
+        if step.step_id < *count {
+            return;
+        }
+        *count = step.step_id;
+        if let Some(tool) = step.tool_calls.last() {
+            self.live_tools.insert(id.to_owned(), labels::tool(tool));
+        } else {
+            self.live_tools.remove(id);
+        }
+    }
     fn modal(&self) -> bool {
         match self.screen {
             Tasks => tasks::modal(self),
@@ -190,6 +260,7 @@ impl State {
         self.open_trace();
     }
     fn open_trace(&mut self) {
+        self.timeline.reset();
         self.last_step = None;
         self.follow = self.trial().is_some_and(|t| !t.status.is_terminal());
         self.trace = Trace::default();
@@ -243,8 +314,14 @@ impl State {
             self.row = self.task_row;
         }
         if next == Screen::Trace {
+            let origin = self.run;
             if source == Tasks {
                 self.trace_task = tasks::selected(self).map(str::to_owned);
+                if let Some(id) = &self.trace_task
+                    && let Some(run) = tasks::latest_scored(self, id)
+                {
+                    self.run = run;
+                }
             }
             self.inspected = match source {
                 Diff if source_row >= diff::len(self) => None,
@@ -260,11 +337,23 @@ impl State {
                 _ => matrix::selected(self),
             }
             .map(|t| t.trial_id.clone());
+            if source == Matrix && self.inspected.is_some() {
+                self.run = matrix::selected_run(self);
+            }
+            if origin != self.run {
+                self.trace_origin = self.data.runs.get(origin).map(|r| r.run_id.clone());
+            }
             if matches!(source, Diff | Tasks) {
                 self.back = Some((source, source_row));
             }
             self.open_trace();
         } else if self.screen == Screen::Trace {
+            if let Some(id) = self.trace_origin.take()
+                && matches!(next, Matrix | Tasks)
+                && let Some(origin) = self.data.runs.iter().position(|r| r.run_id == id)
+            {
+                self.run = origin;
+            }
             self.inspected = None;
             self.trace_task = None;
             self.trace = Trace::default();
@@ -282,7 +371,23 @@ impl State {
         self.patch = false;
         self.row = if next == Matrix { self.task_row } else { 0 };
         if next == Diff {
-            self.baseline();
+            diff::auto_select(self);
+            self.compare();
+        } else if next == Charts {
+            self.select_scored();
+        } else if next == Matrix && !self.run_visible(self.run) {
+            self.shift_run(1, false);
+        }
+    }
+    fn select_scored(&mut self) {
+        if labels::scored(self, self.run) == 0
+            && let Some(run) = self.newest_scored()
+        {
+            self.run = run;
+            self.row = 0;
+            self.task_row = 0;
+            self.col = 0;
+            self.attempt = 0;
         }
     }
     pub(crate) fn shift_run(&mut self, delta: isize, baseline: bool) {
@@ -290,18 +395,25 @@ impl State {
         if n < 2 {
             return;
         }
-        let shift = |i: usize| (i as isize + delta).rem_euclid(n as isize) as usize;
+        let start = if baseline { self.base } else { self.run };
+        let Some(next) = (1..n)
+            .map(|step| (start as isize + delta * step as isize).rem_euclid(n as isize) as usize)
+            .find(|&i| {
+                (!baseline || i != self.run)
+                    && self.run_visible(i)
+                    && (self.screen != Charts || labels::scored(self, i) > 0)
+            })
+        else {
+            return;
+        };
         if self.screen != Tasks {
             self.row = 0;
         }
         if baseline {
-            self.base = shift(self.base);
-            if self.base == self.run {
-                self.base = shift(self.base);
-            }
+            self.base = next;
             self.compare();
         } else {
-            self.run = shift(self.run);
+            self.run = next;
             self.task_row = 0;
             self.col = 0;
             self.attempt = 0;
@@ -348,6 +460,7 @@ impl State {
         }
     }
     fn key(&mut self, key: &KeyEvent) {
+        self.resume_result = None;
         if self.settings.is_some() {
             self.settings_key(key);
             return;
@@ -425,9 +538,13 @@ impl State {
                 self.row = 0;
             } else if let Some((screen, row)) = self.back.take() {
                 let base = self.base;
+                let run = self.run;
                 self.select_screen(screen);
                 self.row = row;
                 self.base = base;
+                if screen == Diff {
+                    self.run = run;
+                }
                 self.compare();
             } else {
                 self.select_screen(Matrix);
@@ -451,13 +568,29 @@ impl State {
             self.picker = false;
         } else if key.matches("enter")
             && matches!(self.screen, Matrix | Diff | Tasks)
-            && (self.screen != Matrix || matrix::selected(self).is_some())
+            && (self.screen != Matrix
+                || self.run_visible(self.run) && matrix::selected(self).is_some())
             && (self.screen != Diff || diff::len(self) > 0)
             && (self.screen != Tasks || tasks::selected(self).is_some())
         {
             self.select_screen(Screen::Trace);
         } else if key.matches("t") {
             self.light = !self.light;
+        } else if key.matches("shift+h") && self.screen == Matrix {
+            self.hide_unscored = !self.hide_unscored;
+            if !self.run_visible(self.run) {
+                self.shift_run(1, false);
+            }
+        } else if key.matches("shift+r") && self.screen == Matrix {
+            if self.resuming.is_none() {
+                match self.resume_target() {
+                    Ok((id, _)) => {
+                        self.send(Command::Resume(id.to_owned()));
+                        self.resuming = Some(id.to_owned());
+                    }
+                    Err(reason) => self.resume_result = Some(Err(reason.into())),
+                }
+            }
         } else if key.matches("r") {
             self.send(Command::Refresh);
             self.inspect();
@@ -512,6 +645,14 @@ impl State {
     }
     fn update(&mut self, msg: Update) -> bool {
         match msg {
+            Update::Resumed(result) => {
+                self.resuming = None;
+                self.resume_result = Some(
+                    result
+                        .map(|r| format!("Resume · {} · {}", r.status, r.run_id))
+                        .map_err(|e| format!("Resume failed: {e}")),
+                );
+            }
             Update::Action(text) => self.catalog.message = Some(text),
             Update::Sessions(result) => match result {
                 Ok(sessions) => {
@@ -552,8 +693,14 @@ impl State {
                         .and_then(|old| data.runs.iter().position(|r| r.run_id == old.run_id))
                 };
                 let base = index(self.base);
-                self.run = index(self.run).unwrap_or_default();
+                let selected = index(self.run);
                 self.data = data;
+                self.run = selected
+                    .filter(|&i| !self.loading && (self.screen != Matrix || self.run_visible(i)))
+                    .unwrap_or_else(|| self.initial_run());
+                if self.screen == Charts {
+                    self.select_scored();
+                }
                 if self.screen == Tasks {
                     self.row = task
                         .and_then(|id| tasks::position(self, &id))
@@ -582,7 +729,7 @@ impl State {
                 if let Some(step) = trace.steps.last()
                     && self.trial().is_some_and(|t| !t.status.is_terminal())
                 {
-                    self.live_steps.insert(id, step.step_id);
+                    self.live_step(&id, step);
                 }
                 self.trace = trace;
             }
@@ -611,8 +758,7 @@ impl State {
                     if inspected && !selected {
                         return false;
                     }
-                    let count = self.live_steps.entry(trial_id.clone()).or_default();
-                    *count = (*count).max(step.step_id);
+                    self.live_step(&trial_id, &step);
                     if !inspected {
                         return self.screen == Matrix && selected;
                     }
@@ -640,9 +786,13 @@ impl State {
                         self.send(Command::Refresh);
                     }
                     self.select_launch(false);
+                    if self.screen == Matrix && !self.run_visible(self.run) {
+                        self.shift_run(1, false);
+                    }
                 }
                 DaemonEvent::TrialStarted(t) | DaemonEvent::TrialFinished(t) => {
                     self.live_steps.remove(&t.trial_id);
+                    self.live_tools.remove(&t.trial_id);
                     let selected = self
                         .data
                         .runs
@@ -674,9 +824,8 @@ impl State {
                         .map(|t| t.trial_id.clone());
                         self.open_trace();
                     }
-                    if selected {
-                        self.generation = self.generation.wrapping_add(1);
-                    }
+                    // A comparison chart can include any run sharing the task set.
+                    self.generation = self.generation.wrapping_add(1);
                     if selected || baseline {
                         self.compare();
                     }
@@ -715,31 +864,39 @@ fn content(lines: impl IntoIterator<Item = Line>) -> Content {
 const HELP: &[(&str, &str)] = &[
     (
         "Keys",
-        "1–5 views   Tab next except Tasks   Shift+Tab previous",
+        "1–5 views   Tab next (Tasks: mine)   Shift+Tab previous   Esc back",
     ),
     (
         "",
-        "j/k move   [ ] run   Enter inspect   n new run   , settings",
+        "j/k move   [ ] switch runs   Enter inspect   n new run   , settings",
     ),
     (
         "",
-        "d compare   r refresh except Diff   t theme except Trace/Tasks",
+        "r refresh (except Diff)   t theme (except Trace/Tasks)   ? help   q quit",
     ),
-    ("", "Esc back   ? close help   q quit"),
     (
-        "Matrix",
-        "h/l model   a attempt   / filter tasks and models",
+        "Runs",
+        "h/l column   a attempt   / filter   m metric   o toggle oracle",
     ),
-    ("", "m metric   s sort   o oracle"),
+    ("", "C compare runs   d open Diff   H hide/show unscored"),
+    (
+        "",
+        "R resume cancelled/failed run (retries every trial except passes)",
+    ),
+    ("", "s sort: failures first → suite → hardest → name"),
     (
         "Trace",
         "[ ] rollout   b picker   p filter picker   / search",
     ),
-    ("", "h/l scroll output   d patch   G/f follow live steps"),
+    (
+        "",
+        "h/l scroll output   d patch   g toggle generated   G/f follow live steps",
+    ),
     ("", "v filter steps   e expand   t timestamps"),
+    ("", "L logs   V verifier   r refresh   Esc back"),
     (
         "Pareto",
-        "x/y axes   l log scale   c CI   s suite   b graphics",
+        "j/k scroll   x/y axes   l log scale   c CI   s suite   b graphics",
     ),
     (
         "Diff",
@@ -748,7 +905,7 @@ const HELP: &[(&str, &str)] = &[
     ("", "m metric   u unchanged   r samples   i confidence"),
     (
         "Tasks",
-        "s suite   t tag   c check   n run selected   Tab mine",
+        "s suite   t tag   i expand   c check   n run selected   Tab mine",
     ),
     ("Mine", "s score   l limit   d draft   Tab tasks"),
     (
@@ -796,9 +953,13 @@ impl Ui {
         let (mode, color) = if s.demo {
             ("demo", p.muted)
         } else if s.offline {
-            ("disk", p.muted)
+            ("disk · last-known", p.muted)
+        } else if s.data.from_disk {
+            ("disk fallback · last-known", p.warn)
         } else if s.connected {
             ("live", p.pass)
+        } else if !s.data.runs.is_empty() {
+            ("reconnecting · last-known", p.warn)
         } else {
             ("reconnecting", p.warn)
         };
@@ -814,7 +975,7 @@ impl Ui {
             used += tab.len();
             nav.push((tab, if active { p.accent } else { p.muted }));
         }
-        let gap = w.saturating_sub(used + mode.len() + 2);
+        let gap = w.saturating_sub(used + mode.chars().count() + 2);
         if gap > 0 {
             nav.push((format!("{}●", " ".repeat(gap)), color));
             nav.push((format!(" {mode}"), p.muted));
@@ -823,6 +984,13 @@ impl Ui {
         self.tabs.bg(p.panel).set_text(content([nav]));
         let (status, c) = if s.help || s.new_run.is_some() || s.settings.is_some() {
             (String::new(), p.muted)
+        } else if let Some(id) = &s.resuming {
+            (format!("Resuming {id}…"), p.accent)
+        } else if let Some(result) = &s.resume_result {
+            match result {
+                Ok(msg) => (msg.clone(), p.accent),
+                Err(msg) => (msg.clone(), p.warn),
+            }
         } else if s.searching || !s.query.is_empty() {
             (
                 format!("/{}{}", s.query, if s.searching { "▏" } else { "" }),
@@ -836,20 +1004,30 @@ impl Ui {
         } else if let Some(e) = &s.prefs_error {
             (format!(", settings   {e}"), p.warn)
         } else if let Some(e) = &s.data.error {
-            (format!("r retry   {e}"), p.warn)
-        } else if s.screen == Charts
+            let retry = if s.screen == Diff {
+                "1 then r retry"
+            } else {
+                "r retry"
+            };
+            (format!("{retry}   {e}"), p.warn)
+        } else if matches!(s.screen, Charts | Screen::Trace)
             && let Some(run) = s.data.runs.get(s.run)
         {
-            let name = if run.name.is_empty() {
-                &run.run_id
-            } else {
-                &run.name
-            };
-            (charts::clip_text(name, w), p.muted)
+            (
+                format!("{} · {}", run.status, labels::title(s, s.run)),
+                p.muted,
+            )
+        } else if s.screen == Matrix && s.hide_unscored && s.run_visible(s.run) {
+            (
+                "Showing active and scored runs   H show all".into(),
+                p.muted,
+            )
         } else {
             (String::new(), p.muted)
         };
-        self.status.set_text(content([vec![(status, c)]]));
+        self.status
+            .set_text(content([vec![(charts::clip_text(&status, w), c)]]));
+        let resume;
         let shortcuts = if let Some(dialog) = &s.settings {
             dialog.hints()
         } else if let Some(dialog) = &s.new_run {
@@ -860,8 +1038,38 @@ impl Ui {
             "Enter apply   Esc cancel"
         } else if s.picker {
             "j/k rollout   p filter   Enter select   Esc close"
+        } else if s.screen == Tasks && tasks::reading(s) {
+            "Esc back"
         } else if s.modal() {
             "Esc cancel"
+        } else if s.data.runs.is_empty() && s.screen != Tasks {
+            "5 tasks   , settings   ? keys   q quit"
+        } else if s.screen == Matrix && !s.run_visible(s.run) {
+            "H show all   n new run   , settings   ? keys   q quit"
+        } else if s.screen == Matrix {
+            if s.resuming.is_none()
+                && let Ok((_, count)) = s.resume_target()
+            {
+                resume = format!(
+                    "{}   [ ] run   a attempt   Enter trace   C compare   ? keys",
+                    s.resume_hint(count)
+                );
+                &resume
+            } else if w < 88 {
+                "[ ] run   a attempt   Enter trace   C compare   H filter   ? keys"
+            } else if s.offline || s.demo {
+                "[ ] run   a attempt   Enter trace   C compare   H filter   n preview   , settings   ? keys"
+            } else {
+                "[ ] run   a attempt   Enter trace   C compare   H filter   n new run   , settings   ? keys"
+            }
+        } else if s.screen == Screen::Trace {
+            "[ ] rollout  b picker  / search  v filter steps  d patch  V verifier  L logs  Esc back  ?"
+        } else if s.screen == Charts {
+            "j/k scroll   [ ] scored runs   x/y axes   s suite   b graphics   Esc back   ? keys"
+        } else if s.screen == Diff {
+            "a/b pick runs   s swap   u unchanged   Enter trace   Esc back   ? keys   q quit"
+        } else if s.offline || s.demo {
+            "n preview   , settings   ? keys   q quit"
         } else {
             "n new run   , settings   ? keys   q quit"
         };
@@ -903,10 +1111,27 @@ impl Ui {
         } else if s.loading {
             vec![vec![("reading runs…".into(), p.muted)]]
         } else if s.data.runs.is_empty() && s.screen != Tasks {
-            vec![vec![(
-                "No runs yet. Try tb run @systems --oracle or tb tui --demo.".into(),
-                p.ink,
-            )]]
+            let (heading, action) = if s.offline || s.data.from_disk {
+                (
+                    "No runs loaded from disk",
+                    if s.screen == Diff {
+                        "1 then r  Reload runs"
+                    } else {
+                        "r  Reload runs"
+                    },
+                )
+            } else {
+                ("No runs loaded", "n  Configure a new run")
+            };
+            vec![
+                vec![],
+                vec![(heading.into(), p.ink)],
+                vec![],
+                vec![(action.into(), p.accent)],
+                vec![("5  Browse tasks".into(), p.accent)],
+                vec![],
+                vec![("Explore sample runs with tb tui --demo".into(), p.muted)],
+            ]
         } else {
             match s.screen {
                 Matrix => matrix::render(s, w, h),
@@ -1013,6 +1238,7 @@ fn mount(app: &App, state: State) -> Rc<RefCell<Ui>> {
         let mut ui = tick.borrow_mut();
         let s = &mut ui.state;
         if matches!(s.screen, Matrix | Screen::Trace)
+            && (s.demo || (s.connected && !s.offline && !s.data.from_disk))
             && !s.help
             && s.data
                 .runs
@@ -1080,13 +1306,7 @@ impl State {
     fn load_demo(&mut self) {
         self.data = client::demo();
         self.data.group_tasks();
-        // Start on the most recent complete sweep, next to its baseline.
-        self.run = self
-            .data
-            .runs
-            .iter()
-            .position(|r| r.status == tb_core::RunStatus::Completed)
-            .unwrap_or_default();
+        self.run = self.initial_run();
     }
 }
 
@@ -1099,3 +1319,124 @@ impl Data {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod run_controls {
+    use super::*;
+    use opentui::testing::TestApp;
+    use tb_core::{AtifStep, RunSummary, StepKind};
+
+    #[test]
+    fn hide_skips_unscored_and_resume_only_targets_the_visible_failed_run_once() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut state = State {
+            tx: Some(tx),
+            ..Default::default()
+        };
+        let mut data = client::demo();
+        data.runs.truncate(2);
+        data.runs.insert(
+            1,
+            RunSummary {
+                run_id: "smoke".into(),
+                status: RunStatus::Cancelled,
+                total: 1,
+                ..Default::default()
+            },
+        );
+        state.update(Update::Data(data));
+        let app = TestApp::new(96, 28);
+        let ui = mount(&app, state);
+        app.press("shift+r");
+        app.press("shift+h");
+        app.press("]");
+        assert_eq!(ui.borrow().state.run, 2);
+        app.press("shift+r");
+        assert!(rx.try_recv().is_err());
+        app.press("shift+h");
+        app.press("[");
+        assert!(
+            app.render()
+                .row(27)
+                .contains("R Resume 1 non-passing trial")
+        );
+        app.press("shift+r");
+        app.press("shift+r");
+        assert!(matches!(rx.try_recv(), Ok(Command::Resume(id)) if id == "smoke"));
+        assert!(rx.try_recv().is_err());
+        ui.borrow_mut()
+            .state
+            .update(Update::Resumed(Err("conflict".into())));
+        app.press("shift+h");
+        assert_eq!(ui.borrow().state.run, 2);
+    }
+
+    #[test]
+    fn resume_counts_missing_and_failed_trials_but_never_passes() {
+        use tb_core::TrialStatus::{Cancelled, Failed, Passed};
+        let mut state = State::default();
+        state.data.runs.push(RunSummary {
+            run_id: "mixed".into(),
+            status: RunStatus::Cancelled,
+            total: 3,
+            passed: 1,
+            ..Default::default()
+        });
+        let trial = |status| TrialRecord {
+            status,
+            ..Default::default()
+        };
+        state.data.trials.insert(
+            "mixed".into(),
+            vec![trial(Passed), trial(Cancelled), trial(Cancelled)],
+        );
+        let (_, count) = state.resume_target().unwrap();
+        assert_eq!(state.resume_hint(count), "R Resume 2 cancelled trials");
+        state.data.runs[0].total = 5;
+        state
+            .data
+            .trials
+            .get_mut("mixed")
+            .unwrap()
+            .push(trial(Failed));
+        let (_, count) = state.resume_target().unwrap();
+        assert_eq!(state.resume_hint(count), "R Resume 4 trials (2 cancelled)");
+        state.data.runs[0].passed = 5;
+        assert!(state.resume_target().is_err());
+    }
+
+    #[test]
+    fn charts_open_on_newest_scored_and_skip_unscored_in_both_directions() {
+        let mut state = State::default();
+        let mut data = client::demo();
+        data.runs.truncate(3);
+        data.runs[0].status = RunStatus::Cancelled;
+        data.trials.remove(&data.runs[0].run_id);
+        state.update(Update::Data(data));
+        assert_eq!(state.run, 1);
+        state.shift_run(-1, false);
+        assert_eq!(state.run, 0);
+        state.select_screen(Charts);
+        assert_eq!(state.run, 1);
+        state.shift_run(-1, false);
+        assert_eq!(state.run, 2);
+        state.shift_run(1, false);
+        assert_eq!(state.run, 1);
+    }
+
+    #[test]
+    fn latest_step_owns_the_tool_name() {
+        let mut state = State::default();
+        let mut step = AtifStep::new(4, StepKind::ToolCall, "");
+        step.tool_calls.push(tb_core::ToolCall {
+            function_name: "shell".into(),
+            arguments: serde_json::json!({"command": "pytest -q"}),
+            ..Default::default()
+        });
+        state.live_step("trial", &step);
+        state.live_step("trial", &AtifStep::new(3, StepKind::Assistant, ""));
+        assert_eq!(state.live_tools["trial"], "shell: pytest");
+        state.live_step("trial", &AtifStep::new(5, StepKind::Assistant, ""));
+        assert!(!state.live_tools.contains_key("trial"));
+    }
+}

@@ -251,16 +251,22 @@ pub fn view(s: &App, p: Paint) -> El {
         e,
         now_unix: s.data.now_unix,
         seen: !e.version.is_empty(),
-        current: matches!(s.conn, Conn::Demo | Conn::Online { .. }),
+        current: matches!(s.conn, Conn::Demo | Conn::Online { .. })
+            && e.fault.is_none()
+            && !s.engines.paused,
     };
     let v = verdict(p);
     // Colour is for now: a snapshot from before the daemon went away is history.
     let inked = |ink: Color| if k.current { ink } else { p.muted() };
-    let (down, degraded) = (
-        e.in_state(EngineState::Down),
-        e.in_state(EngineState::Degraded),
-    );
+    let unset = e.rows.iter().filter(|r| unconfigured(r)).count();
+    let launcher = e.rows.iter().filter(|r| launcher_only(r)).count();
+    let down = e.in_state(EngineState::Down) - unset;
+    let degraded = e.in_state(EngineState::Degraded);
     let mut status = Vec::new();
+    let ready = e.in_state(EngineState::Ready) - launcher;
+    if ready > 0 && k.current && (degraded == 0 || s.pane_w() >= 860.) {
+        status.push((format!("{ready} ready"), p.text()));
+    }
     if down > 0 {
         status.push((format!("{} down", counted(down, "engine")), inked(v.fail)));
     }
@@ -272,39 +278,56 @@ pub fn view(s: &App, p: Paint) -> El {
         };
         status.push((what, inked(v.warn)));
     }
+    if launcher > 0 && s.pane_w() >= 860. {
+        status.push((format!("{launcher} launcher only"), p.muted()));
+    }
+    if unset > 0 {
+        status.push((format!("{unset} not configured"), p.muted()));
+    }
     let mut context = row().grow(1.0).min_w(0.0).gap(12.0).children(
         status
             .iter()
             .map(|(what, ink)| ui::word(p, what, *ink))
             .collect::<Vec<_>>(),
     );
-    if e.polled && !e.telemetry {
-        let sends = format!("tbd {} sends status only", e.version);
-        context = context.child(ui::word(p, &sends, p.muted()));
+    if !k.current && e.polled {
+        context = context.child(ui::word(p, "last check", p.muted()));
+    } else if e.polled && !e.telemetry && s.pane_w() >= 860. {
+        context = context.child(ui::word(p, "status only", p.muted()));
     }
     // Offline has a banner of its own.
-    let fault = e.fault.as_ref().filter(|_| k.current).map(|why| {
-        text(format!("last poll failed: {why}"))
-            .font(ui::fig(p, 11.5))
-            .color(verdict(p).warn)
-            .truncate()
-            .max_w(420.0)
-    });
+    let fault = e
+        .fault
+        .as_ref()
+        .filter(|_| matches!(s.conn, Conn::Online { .. }))
+        .map(|why| {
+            text(format!("Check failed: {why}"))
+                .font(ui::fig(p, 11.5))
+                .color(verdict(p).warn)
+                .truncate()
+                .mx(ui::PAD)
+                .pb(8.)
+        });
     let paired = s.pane_w() >= 2.0 * CELL_MIN;
+    let activity = (k.seen && e.polled && !e.rows.is_empty()).then(|| activity(s, k));
+    let mut engines = engine_table(s, k);
+    let mut docker = pool(k);
+    if let Some(activity) = activity {
+        if paired {
+            docker = col().w_full().gap(18.).child(activity).child(docker);
+        } else {
+            engines = engines.child(activity);
+        }
+    }
     let mut grid = col()
         .key("engines-grid")
         .w_full()
         .min_h_frac(1.0)
+        // Leave the last row above the scroller's 22 pt fade at the end.
+        .pb(14.)
         // The header's rule stands in for the first band's.
         .mt(-p.hair.max(0.5))
-        .child(band(
-            "band-pool",
-            1.0,
-            paired,
-            engine_table(s, k),
-            pool(k),
-            p,
-        ));
+        .child(band("band-pool", 1.0, paired, engines, docker, p));
     if !s.engines.compact {
         grid = grid
             .child(band(
@@ -320,7 +343,7 @@ pub fn view(s: &App, p: Paint) -> El {
     }
     let mut layer = vec![];
     let options = s.engines.options.then(|| controls(s, p, &mut layer));
-    let mut actions: Vec<_> = fault.into_iter().collect();
+    let mut actions = vec![check_button(s, p)];
     actions.push(
         Button::new(if s.engines.paused {
             "Polling paused"
@@ -345,6 +368,7 @@ pub fn view(s: &App, p: Paint) -> El {
             context,
             actions,
         ))
+        .children(fault)
         .children(options)
         .child(ui::hrule(p))
         .child(ui::scroller(
@@ -359,6 +383,24 @@ pub fn view(s: &App, p: Paint) -> El {
                 .child(grid),
         ))
         .children(layer)
+}
+
+fn check_button(s: &App, p: Paint) -> El {
+    Button::new(if s.engines.asked {
+        "Checking…"
+    } else {
+        "Check now"
+    })
+    .key("engine-refresh")
+    .size(ButtonSize::Small)
+    .disabled(s.engines.asked || !matches!(s.conn, Conn::Online { .. }))
+    .on_press(|s: &mut App| {
+        if !s.engines.asked {
+            s.engines.asked = true;
+            s.send(crate::client::Req::LoadEngines);
+        }
+    })
+    .build(p)
 }
 
 fn controls(s: &App, p: Paint, layer: &mut Vec<El>) -> El {
@@ -391,24 +433,6 @@ fn controls(s: &App, p: Paint, layer: &mut Vec<El>) -> El {
         .center_y()
         .child(
             button(
-                if state.asked {
-                    "Checking…"
-                } else {
-                    "Check now"
-                },
-                "engine-refresh",
-            )
-            .disabled(state.asked || !matches!(s.conn, Conn::Online { .. }))
-            .on_press(|s: &mut App| {
-                if !s.engines.asked {
-                    s.engines.asked = true;
-                    s.send(crate::client::Req::LoadEngines);
-                }
-            })
-            .build(p),
-        )
-        .child(
-            button(
                 &format!("Poll every {}s", state.interval.unwrap_or(POLL_SECS)),
                 "engine-auto",
             )
@@ -418,7 +442,7 @@ fn controls(s: &App, p: Paint, layer: &mut Vec<El>) -> El {
             .build(p),
         )
         .child(
-            button("Pool only", "engine-compact")
+            button("Engines and pool only", "engine-compact")
                 .active(state.compact)
                 .on_press(|s: &mut App| s.engines.compact ^= true)
                 .build(p),
@@ -453,7 +477,7 @@ fn band(key: &str, grow: f32, paired: bool, left: El, right: El, p: Paint) -> El
             .key(side.to_owned())
             .min_w(0.0)
             .px(ui::PAD)
-            .py(18.0)
+            .py(12.0)
             .border_sides([hair, 0.0, 0.0, divide], p.spec.border)
             .child(body);
         if paired { c.grow(1.0) } else { c.w_full() }
@@ -504,7 +528,15 @@ fn daemon(s: &App, k: Panel) -> El {
         Conn::Online { .. } => (ui::dot(v.pass, 6.0), "online", p.text()),
         Conn::Offline { .. } => (ui::dot(v.warn, 6.0), "offline", v.warn),
     };
-    let rate = k.said(&e.events_per_sec, |v| format!("{v:.1}"), "sampling");
+    let rate = k.said(
+        &e.events_per_sec,
+        |&v| match v {
+            0. => "quiet".into(),
+            v if v < 0.1 => "< 0.1".into(),
+            _ => format!("{v:.1}"),
+        },
+        "sampling",
+    );
     let health = row().gap(7.0).center_y().child(mark).child(
         text(word)
             .font(ui::sans(p, 13.0, 550.0))
@@ -537,7 +569,14 @@ fn daemon(s: &App, k: Panel) -> El {
         gauge(
             p,
             "active runs",
-            k.count(e.active_runs).el(p, 14.0, runs_ink),
+            Said::new(k.seen, || {
+                if e.active_runs == 0 {
+                    "none".into()
+                } else {
+                    ui::thousands(e.active_runs)
+                }
+            })
+            .el(p, 14.0, runs_ink),
             None,
         ),
         plain("events/s", rate),
@@ -809,13 +848,26 @@ fn pool(k: Panel) -> El {
     if down.is_none() && empty > 0 && empty == e.pool.len() {
         ledger = ledger.child(aside(
             p,
-            "cold until docker trials queue\ntb run @systems-hard --engine docker",
+            "No warm containers. The next Docker trial starts cold.",
         ));
+        if e.telemetry
+            && e.pool_hit_rate == Reading::Pending
+            && e.oracle_p50_ms == Reading::Pending
+            && matches!(e.pool_checkouts, Reading::Taken((_, 0)))
+        {
+            return ui::section(
+                p,
+                "pool",
+                "Docker warm pool",
+                Some(note(p, "since daemon start · no requests")),
+                ledger,
+            );
+        }
     }
     let oracle = &e.oracle_p50_ms;
     let mut trial = col().child(fact(
         p,
-        "oracle trial p50",
+        "median oracle trial",
         k.said(oracle, |v| ms(*v), "no oracle passed yet"),
         k.judged(oracle, |v| v < WARM_TARGET_MS),
     ));
@@ -836,7 +888,7 @@ fn pool(k: Panel) -> El {
     };
     trial = trial.child(fact(
         p,
-        "warm checkouts",
+        "container reuse",
         k.said(
             &checkouts,
             |&(hits, of)| format!("{} of {}", ui::thousands(hits), ui::thousands(of)),
@@ -846,8 +898,8 @@ fn pool(k: Panel) -> El {
     ));
     let rate = &e.pool_hit_rate;
     let hit = Readout {
-        label: "hit rate",
-        value: k.said(rate, |r| format!("{:.1}", r * 100.0), "no checkouts yet"),
+        label: "reuse since daemon start",
+        value: k.said(rate, |r| format!("{:.1}", r * 100.0), "no requests yet"),
         unit: "%",
         ink: k.judged(rate, |r| r >= HIT_TARGET),
         target: "target 95%",
@@ -855,7 +907,7 @@ fn pool(k: Panel) -> El {
         datum: Some(HIT_TARGET),
         span: span(k, &e.pool_hits, "poll"),
         missing: match rate {
-            Reading::Pending => "counted from the first docker trial".to_owned(),
+            Reading::Pending => "Measured when trials request containers.".to_owned(),
             _ => format!("tbd {} sends no pool hits or misses", e.version),
         },
         show: |v| format!("{:.1}%", v * 100.0),
@@ -955,13 +1007,17 @@ fn slots(k: Panel) -> El {
     if warm.is_empty() {
         return group;
     }
-    group = group.child(ui::eyebrow(p, &format!("idle capacity · {}", warm.len())));
-    let mut legend = row().w_full().gap(12.0).child(entry(Slot::Idle, "warm"));
-    // Only telemetry tells a container on its way from room for one.
-    if e.telemetry {
-        legend = legend.child(entry(Slot::Booting, "booting"));
+    let mut legend = row().w_full().gap(12.0);
+    for (slot, name) in [
+        (Slot::Idle, "warm"),
+        (Slot::Booting, "starting"),
+        (Slot::Empty, "empty"),
+    ] {
+        if e.slots(slot) > 0 {
+            legend = legend.child(entry(slot, name));
+        }
     }
-    group = group.child(legend.child(entry(Slot::Empty, "empty")));
+    group = group.child(legend);
     let drawn = &warm[..warm.len().min(SLOTS_DRAWN)];
     let cols = columns_for(drawn.len());
     let width = ((LEDGER_W - 4.0 * (cols - 1) as f32) / cols as f32).min(28.0);
@@ -1046,9 +1102,12 @@ fn local_ns(k: Panel) -> El {
             "sandboxes on disk",
             k.said(
                 on_disk,
-                |&n| match leftover {
-                    true => format!("{}, {active} active", ui::thousands(n)),
-                    false => ui::thousands(n),
+                |&n| match n {
+                    0 => "none".into(),
+                    _ if leftover => {
+                        format!("{} ({} extra)", ui::thousands(n), ui::thousands(n - active))
+                    }
+                    _ => ui::thousands(n),
                 },
                 "none yet",
             ),
@@ -1063,7 +1122,7 @@ fn local_ns(k: Panel) -> El {
     let p50 = &e.ns_spawn_p50_ms;
     let probes = &e.ns_spawns;
     let spawn = Readout {
-        label: "spawn + exec + teardown p50",
+        label: "median sandbox test",
         value: k.said(p50, |v| format!("{v:.0}"), "not measured yet"),
         unit: "ms",
         ink: k.judged(p50, |v| v < SPAWN_TARGET_MS),
@@ -1084,7 +1143,7 @@ fn local_ns(k: Panel) -> El {
         p,
         "local-ns",
         "local-ns",
-        None,
+        leftover.then(|| note(p, "Check for leftover sandboxes")),
         instrument(ledger.child(facts), readout(p, spawn)),
     )
 }
@@ -1103,7 +1162,7 @@ fn tigris(k: Panel) -> El {
     let off = e.tigris_configured == Some(false);
     let (health, ink) = match (e.tigris_healthy, e.tigris_configured) {
         (Some(true), _) => (Said::Figure("ok".into()), p.text()),
-        (Some(false), _) => (Said::Figure("unreachable".into()), verdict(p).fail),
+        (Some(false), _) => (Said::Figure("upload failed".into()), verdict(p).fail),
         _ if !e.polled => (Said::Quiet(DASH), p.faint()),
         (None, Some(true)) => (Said::Quiet("no upload yet"), p.faint()),
         (None, Some(false)) => (Said::Figure("not configured".into()), p.muted()),
@@ -1125,7 +1184,7 @@ fn tigris(k: Panel) -> El {
             k.said(
                 &e.synced_bytes,
                 |&n| match n {
-                    0 => "0 B".to_owned(),
+                    0 => "none yet".to_owned(),
                     n => ui::bytes(n),
                 },
                 ABSENT,
@@ -1138,6 +1197,8 @@ fn tigris(k: Panel) -> El {
         // With nowhere to upload to, an empty queue is not a reading.
         value: if off {
             Said::Quiet("sync disabled")
+        } else if e.polled && e.pending_uploads == 0 && !e.queue.samples.iter().any(|&n| n > 0.) {
+            Said::Quiet("queue empty")
         } else {
             Said::new(e.polled, || ui::thousands(e.pending_uploads))
         },
@@ -1147,14 +1208,21 @@ fn tigris(k: Panel) -> El {
         history: &e.queue,
         datum: None,
         span: span(k, &e.queue, "poll"),
-        missing: "runs stay on this machine until storage.bucket is set in config.toml".to_owned(),
+        missing: if off {
+            "Set storage.bucket in config.toml to upload runs."
+        } else if !e.telemetry && e.queue.measured() < 2 {
+            "collecting upload history"
+        } else {
+            ""
+        }
+        .to_owned(),
         show: |v| format!("{v:.0}"),
     };
     ui::section(
         p,
         "tigris",
         "Tigris sync",
-        None,
+        (e.tigris_healthy == Some(false)).then(|| note(p, "Check credentials and bucket access")),
         instrument(ledger, readout(p, queue)),
     )
 }
@@ -1196,25 +1264,74 @@ fn mono(p: Paint, copy: impl Into<String>, ink: Color) -> El {
         .min_w(0.0)
 }
 
-const ENGINE_TRACKS: [Track; 6] = [
-    Track::Left(64.0),
+const ENGINE_TRACKS: [Track; 5] = [
     Track::Left(60.0),
+    Track::Left(100.0),
     Track::Flex,
-    Track::Right(44.0),
-    Track::Right(64.0),
-    Track::Right(46.0),
+    Track::Right(48.0),
+    Track::Right(82.0),
 ];
+
+/// Only the missing defaults imply an optional backend hasn't been set up.
+/// A configured host that's unreachable or a broken custom plugin is a fault.
+fn unconfigured(r: &EngineRow) -> bool {
+    !r.available
+        && matches!(
+            (r.kind.as_str(), cause(&r.note)),
+            ("ssh", "invalid SSH host \"\"")
+                | (
+                    "plugin",
+                    "could not start plugin tb-engine-plugin: No such file or directory"
+                )
+        )
+}
+
+fn launcher_only(r: &EngineRow) -> bool {
+    r.kind == "modal" && r.state() == EngineState::Ready
+}
+
+fn readiness(r: &EngineRow) -> &'static str {
+    if unconfigured(r) {
+        "not set"
+    } else if launcher_only(r) {
+        "launcher only"
+    } else {
+        r.state().word()
+    }
+}
+
+/// Keep the scope of a successful check honest. In particular Modal checks its
+/// local worker and launcher, not credentials or remote sandbox creation.
+fn guidance(r: &EngineRow) -> &str {
+    let why = cause(&r.note);
+    match (r.kind.as_str(), r.state()) {
+        ("modal", EngineState::Ready) => "Cloud access unchecked. Try an oracle run.",
+        ("local-ns", EngineState::Ready) => "Namespace isolation available",
+        ("docker", EngineState::Ready) => "Docker daemon responding",
+        (_, EngineState::Ready) => "Health check passed",
+        ("local-ns", _) if why.contains("without isolation") => {
+            "No isolation. Enable user namespaces or use another engine."
+        }
+        ("docker", _) if why.contains("Permission denied") => {
+            "Give tbd access to the Docker socket."
+        }
+        ("docker", _) if why.contains("docker.sock") => "Check Docker and its socket path.",
+        ("modal", _) if why.starts_with("cannot run uv:") => "Check that uv is on tbd’s PATH.",
+        ("ssh", _) if why == "invalid SSH host \"\"" => "Set TB_SSH_HOST for tbd.",
+        ("plugin", _)
+            if why.starts_with("could not start plugin ") && why.contains("No such file") =>
+        {
+            "Set TB_ENGINE_PLUGIN to the plugin path."
+        }
+        (_, _) if why == "engine health check timed out" => "Check timed out. Try Check now.",
+        _ => why,
+    }
+}
 
 fn engine_table(s: &App, k: Panel) -> El {
     let (p, e) = (k.p, k.e);
-    let timed = e.rows.iter().any(|r| r.p50_ms != Reading::Absent);
-    let trailing = (!e.rows.is_empty() && !timed).then(|| note(p, "setup p50 not reported"));
-    let tailed = e.rows.iter().any(|r| r.p99_ms != Reading::Absent);
-    let columns = match (timed, tailed) {
-        (false, _) => 4,
-        (true, false) => 5,
-        (true, true) => 6,
-    };
+    let timed = e.rows.iter().any(|r| r.p50_ms.taken().is_some());
+    let columns = if timed { 5 } else { 4 };
     let mut table = col().key("engine-rows").w_full().instant_changes();
     if e.rows.is_empty() {
         table = table.child(if e.polled {
@@ -1226,20 +1343,183 @@ fn engine_table(s: &App, k: Panel) -> El {
         table = table.child(head(
             p,
             &ENGINE_TRACKS[..columns],
-            &["engine", "state", "cause", "active", "setup p50", "p99"][..columns],
+            &[
+                "engine",
+                "state",
+                "check / next step",
+                "active",
+                "median setup",
+            ][..columns],
         ));
     }
     let at = s.engines.row.min(e.rows.len().saturating_sub(1));
     for (i, r) in e.rows.iter().enumerate() {
         table = table.child(engine_row(k, r, i == at, columns));
     }
-    col()
-        .key("engines")
-        .w_full()
-        .pt(6.0)
-        .gap(8.0)
-        .child(table)
-        .children(trailing)
+    let mut body = col().key("engines").w_full().gap(8.0).child(table);
+    if let Some(r) = e.rows.get(at) {
+        if !r.note.is_empty() && guidance(r) != cause(&r.note) {
+            body = body.child(aside(p, format!("{}: {}", r.kind, cause(&r.note))));
+        } else if let Some(&slow) = r.p99_ms.taken() {
+            body = body.child(note(
+                p,
+                format!(
+                    "{} · 99% of recent setups took {} or less",
+                    r.kind,
+                    ms(slow)
+                ),
+            ));
+        }
+    }
+    body
+}
+
+/// Modal counts trials awaiting import, not observed running processes.
+fn worker_counts(e: &Engines) -> (u64, u64) {
+    let workers = e
+        .rows
+        .iter()
+        .filter(|r| r.kind != "modal")
+        .fold(0_u64, |n, r| n.saturating_add(r.active));
+    (workers, e.row("modal").map_or(0, |r| r.active))
+}
+
+/// An old trial is worth inspecting, but elapsed time alone cannot prove a stall.
+fn activity(s: &App, k: Panel) -> El {
+    let (p, e) = (k.p, k.e);
+    let runs = s.data.runs.iter().filter(|r| r.live());
+    let oldest = runs
+        .clone()
+        .flat_map(|r| {
+            r.trials
+                .iter()
+                .filter(|t| t.live())
+                .map(move |t| (r, t, t.elapsed_ms(k.now_unix)))
+        })
+        .max_by_key(|&(_, _, ms)| ms);
+    let (workers, pending) = worker_counts(e);
+    let summary = match (e.active_runs, workers) {
+        (0, 0) if pending > 0 => "No active runs reported".into(),
+        (0, 0) if runs.clone().next().is_none() => "No active runs or workers reported".into(),
+        (0, 0) => "Run counts differ. Refresh Runs to check.".into(),
+        (0, w) => format!(
+            "{} busy · no active runs reported. Check Runs.",
+            counted(w as usize, "worker")
+        ),
+        (n, 0) if pending > 0 => format!("{} active", counted(n as usize, "run")),
+        (n, 0) => format!(
+            "{} active · no workers reported",
+            counted(n as usize, "run")
+        ),
+        (n, w) => format!(
+            "{} active · {} busy",
+            counted(n as usize, "run"),
+            counted(w as usize, "worker")
+        ),
+    };
+    let mut body = col().w_full().gap(5.).child(mono(
+        p,
+        summary,
+        if workers > 0 { k.live() } else { p.muted() },
+    ));
+    if pending > 0 {
+        body = body.child(mono(
+            p,
+            format!(
+                "Awaiting {} from Modal",
+                counted(pending as usize, "result")
+            ),
+            k.live(),
+        ));
+    }
+    let section = |body| {
+        ui::section(
+            p,
+            "activity",
+            "Worker activity",
+            Some(note(
+                p,
+                if !k.current {
+                    "last check"
+                } else if s.is_demo() {
+                    "demo"
+                } else {
+                    "daemon"
+                },
+            )),
+            body,
+        )
+    };
+    let Some((run, trial, elapsed)) = oldest else {
+        if let Some(run) = runs.clone().next() {
+            body = body.child(mono(p, format!("{} · {}", run.engine, run.name), p.text()));
+        }
+        return section(body);
+    };
+    let phase = match trial.rec.status {
+        tb_core::TrialStatus::Preparing => "setup",
+        tb_core::TrialStatus::Grading => "grading",
+        _ => "agent",
+    };
+    let age = if elapsed > 0 {
+        ui::dur(elapsed)
+    } else {
+        DASH.into()
+    };
+    let id = run.id.clone();
+    let tid = trial.rec.trial_id.clone();
+    let mut detail = col()
+        .grow(1.)
+        .min_w(0.)
+        .gap(3.)
+        .child(mono(
+            p,
+            format!("{} · {}", trial.rec.task_id, run.name),
+            p.text(),
+        ))
+        .child(mono(
+            p,
+            format!(
+                "oldest visible trial · {} · {phase} · {age}",
+                trial.rec.engine_kind
+            ),
+            p.muted(),
+        ));
+    if let Some(step) = trial.steps.last()
+        && let Some(at) = step
+            .timestamp
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+        && at.timestamp() <= k.now_unix
+    {
+        detail = detail.child(note(
+            p,
+            format!(
+                "last visible step {} · {} ago",
+                step.step_id,
+                ui::age(k.now_unix, at.timestamp())
+            ),
+        ));
+    }
+    let body = body.child(
+        row().w_full().center_y().gap(8.).child(detail).child(
+            Button::new("Inspect trial")
+                .key("inspect-oldest")
+                .size(ButtonSize::Small)
+                .on_press_tx(move |s: &mut App, tx| {
+                    if let Some(i) = s.data.run_index(&id)
+                        && let Some(j) = s.data.runs[i]
+                            .trials
+                            .iter()
+                            .position(|t| t.rec.trial_id == tid)
+                    {
+                        s.open_trial(i, j, tx);
+                    }
+                })
+                .build(p),
+        ),
+    );
+    section(body)
 }
 
 fn engine_row(k: Panel, r: &EngineRow, selected: bool, columns: usize) -> El {
@@ -1248,8 +1528,8 @@ fn engine_row(k: Panel, r: &EngineRow, selected: bool, columns: usize) -> El {
     let base = row()
         .key(format!("engine-{}", r.kind))
         .role("button")
-        .label(format!("{}, {}", r.kind, r.state().word()))
-        .min_h(34.0)
+        .label(format!("{}, {}, {}", r.kind, readiness(r), guidance(r)))
+        .min_h(32.0)
         .py(4.0)
         .mx(-BLEED)
         .px(BLEED)
@@ -1270,16 +1550,21 @@ fn engine_row(k: Panel, r: &EngineRow, selected: bool, columns: usize) -> El {
         p.muted()
     };
     let v = verdict(p);
-    let (ink, why) = match r.state() {
-        EngineState::Ready => (quiet, ""),
-        EngineState::Degraded => (v.warn, cause(&r.note)),
-        EngineState::Down => (v.fail, cause(&r.note)),
+    let ink = match r.state() {
+        EngineState::Ready => quiet,
+        EngineState::Degraded => v.warn,
+        EngineState::Down => v.fail,
     };
     let time = |r: &Reading<f32>, ink: Color| match r.taken() {
         Some(&v) => mono(p, ms(v), ink),
         None => mono(p, DASH, p.faint()),
     };
     let active_ink = if r.active > 0 { k.live() } else { quiet };
+    let ink = if k.current && !unconfigured(r) {
+        ink
+    } else {
+        quiet
+    };
     let strong = if selected {
         ornament::selected_inks(p).0
     } else {
@@ -1290,12 +1575,22 @@ fn engine_row(k: Panel, r: &EngineRow, selected: bool, columns: usize) -> El {
         &ENGINE_TRACKS[..columns],
         vec![
             mono(p, r.kind.clone(), strong),
-            mono(p, r.state().word(), ink),
-            // Whole where it can be: a cause cut short is a trip to the logs.
-            mono(p, why, ink).max_lines(3),
-            mono(p, ui::thousands(r.active), active_ink),
+            mono(p, readiness(r), ink),
+            text(guidance(r).to_owned())
+                .font(ui::sans(p, 12., 400.))
+                .color(quiet)
+                .w_full()
+                .max_lines(3),
+            mono(
+                p,
+                match r.active {
+                    0 if !r.available => DASH.into(),
+                    0 => "idle".into(),
+                    n => ui::thousands(n),
+                },
+                active_ink,
+            ),
             time(&r.p50_ms, strong),
-            time(&r.p99_ms, quiet),
         ],
     )
 }
@@ -1338,19 +1633,27 @@ fn sandboxes(k: Panel) -> El {
         sandbox_table(k, list)
     } else if !e.polled {
         unread(p)
+    } else if active > 0 {
+        nothing(
+            p,
+            &format!("{} active", counted(active as usize, "sandbox")),
+            "Trial details unavailable. Check Runs.",
+        )
     } else if e.sandboxes.is_none() {
         let sends = format!("tbd {} counts them but does not list them", e.version);
-        nothing(p, &format!("{active} active, trials {ABSENT}"), &sends)
+        nothing(p, &format!("trials {ABSENT}"), &sends)
     } else if k.down("modal").is_some() {
         el()
     } else {
-        nothing(
-            p,
-            "nothing in flight",
-            "tb run @systems-hard --engine modal",
-        )
+        mono(p, "No outstanding Modal trials", p.muted())
     };
-    ui::section(p, "modal", "Modal sandboxes", None, table.child(body))
+    ui::section(
+        p,
+        "modal",
+        "Modal trials",
+        (!list.is_empty()).then(|| note(p, "awaiting results")),
+        table.child(body),
+    )
 }
 
 fn sandbox_table(k: Panel, list: &[Sandbox]) -> El {
@@ -1359,9 +1662,9 @@ fn sandbox_table(k: Panel, list: &[Sandbox]) -> El {
     let columns = columns([
         ("trial", Track::Left(58.0), true),
         ("task", Track::Flex, true),
-        ("run", Track::Left(124.0), any(|b| b.run.is_some())),
+        ("run", Track::Left(92.0), any(|b| b.run.is_some())),
         ("state", Track::Left(62.0), any(|b| b.state.is_some())),
-        ("age", Track::Right(46.0), true),
+        ("age", Track::Right(60.0), true),
         ("cpu", Track::Right(54.0), any(|b| b.cpu.is_some())),
         ("region", Track::Right(54.0), any(|b| b.region.is_some())),
     ]);
@@ -1386,7 +1689,13 @@ fn sandbox_cell(k: Panel, b: &Sandbox, column: &str) -> El {
         "task" => mono(p, b.task.clone(), p.text()),
         "run" => or_dash(b.run.clone(), p.muted()).truncate_middle(),
         "age" => or_dash(
-            b.age_secs.map(|s| ui::dur(s.saturating_mul(1000))),
+            b.age_secs.map(|s| {
+                if s == 0 {
+                    "< 1 s".to_owned()
+                } else {
+                    ui::dur(s.saturating_mul(1000))
+                }
+            }),
             p.text(),
         ),
         "region" => or_dash(b.region.clone(), p.muted()),
@@ -1537,6 +1846,117 @@ pub fn hints(s: &App) -> Vec<Hint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cold_pool_leaves_the_last_harness_clear_of_the_footer() {
+        use crate::app::{self, WINDOW};
+        use rune::{Env, Runtime};
+
+        for size in [WINDOW, (960., 640.)] {
+            let mut app = App::demo();
+            crate::scene_engines(
+                &mut app,
+                include_str!("../../fixtures/engines-telemetry.json"),
+            );
+            app.data.runs.retain(|r| !r.live());
+            let e = &mut app.data.engines;
+            e.active_runs = 0;
+            for r in &mut e.rows {
+                r.active = 0;
+                if matches!(r.kind.as_str(), "local-ns" | "docker") {
+                    r.p99_ms = 1300.0.into();
+                }
+            }
+            e.pool = vec![Slot::Empty; 16];
+            e.pool_checkouts = (0, 0).into();
+            e.pool_hit_rate = Reading::Pending;
+            e.oracle_p50_ms = Reading::Pending;
+            e.sandboxes = Some(vec![]);
+            let mut rt = Runtime::new(app, app::view, size, Env::new(true, 2.));
+            rt.frame(0.);
+            for label in ["launcher only", "not set", "2 not configured"] {
+                let cell = rt
+                    .elements()
+                    .into_iter()
+                    .find(|el| el.text.as_deref() == Some(label))
+                    .expect(label);
+                assert!(
+                    !cell.text_cut && cell.visible[2] >= cell.rect[2] - 0.5,
+                    "{size:?}: {cell:?}"
+                );
+            }
+            // The narrow window stacks sections. The desktop should need no scrolling.
+            if size != WINDOW {
+                rt.wheel(500., 430., -3000.);
+                rt.frame(1. / 60.);
+                rt.settle_all();
+            }
+            let last = rt
+                .elements()
+                .into_iter()
+                .find(|el| el.text.as_deref() == Some("pi"))
+                .expect("last harness");
+            assert!(last.visible[3] >= last.rect[3] - 0.5, "{size:?}: {last:?}");
+            assert!(
+                last.rect[1] + last.rect[3] < size.1 - 54.,
+                "{size:?}: {last:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_defaults_are_distinct_from_broken_configuration() {
+        let mut row = EngineRow {
+            kind: "ssh".into(),
+            note: "invalid SSH host \"\"".into(),
+            ..Default::default()
+        };
+        assert_eq!(readiness(&row), "not set");
+        row.note = "exe.dev: no route to host".into();
+        assert_eq!(readiness(&row), "down");
+        row.kind = "plugin".into();
+        row.note =
+            "could not start plugin tb-engine-plugin: No such file or directory (os error 2)"
+                .into();
+        assert_eq!(readiness(&row), "not set");
+        row.note =
+            "could not start plugin /opt/example: No such file or directory (os error 2)".into();
+        assert_eq!(readiness(&row), "down");
+    }
+
+    #[test]
+    fn pending_modal_imports_are_not_busy_workers() {
+        let mut e = Engines::default();
+        for (kind, active) in [("modal", 2), ("docker", 5), ("local-ns", 1)] {
+            e.rows.push(EngineRow {
+                kind: kind.into(),
+                active,
+                ..Default::default()
+            });
+        }
+        assert_eq!(worker_counts(&e), (6, 2));
+    }
+
+    #[test]
+    fn readiness_distinguishes_local_checks_from_remote_access() {
+        let mut row = EngineRow {
+            kind: "modal".into(),
+            available: true,
+            ..Default::default()
+        };
+        assert!(guidance(&row).contains("Cloud access unchecked"));
+        assert_eq!(readiness(&row), "launcher only");
+        row.kind = "local-ns".into();
+        assert_eq!(readiness(&row), "ready");
+        row.note = "running without isolation: unshare: Operation not permitted".into();
+        assert!(guidance(&row).contains("No isolation"));
+        row.available = false;
+        row.kind = "docker".into();
+        row.note = "connect /var/run/docker.sock: Permission denied (os error 13)".into();
+        assert!(guidance(&row).contains("Docker socket"));
+        row.note = "unrecognized failure".into();
+        assert_eq!(guidance(&row), row.note);
+    }
 
     #[test]
     fn changing_or_pausing_the_interval_keeps_the_last_answer_as_origin() {

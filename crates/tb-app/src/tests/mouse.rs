@@ -9,7 +9,7 @@ use rune_ui::Toast;
 
 use super::{ch, ctrl, key, runtime};
 use crate::app::{self, App, Conn, Dialog, Launch, MIN, View, WINDOW};
-use crate::data::{Cell, Dataset, Trial};
+use crate::data::{Dataset, Trial};
 use crate::views::runs::Pane;
 use crate::views::trajectory::Tab;
 
@@ -101,21 +101,9 @@ fn says(rt: &Rt, copy: &str) -> bool {
         .any(|e| !e.exiting && e.text.as_deref().is_some_and(|t| t.contains(copy)))
 }
 
-fn cell_key(task: &str, run: usize) -> String {
-    format!("mrow-{task}/cell-{run}")
-}
-
-/// The first cell of the matrix that satisfies `want`: its row, its task and its run.
-fn cell_where(app: &App, want: impl Fn(&Cell) -> bool) -> (usize, String, usize) {
-    app.data
-        .matrix_tasks()
-        .into_iter()
-        .enumerate()
-        .find_map(|(row, task)| {
-            let run = app.data.runs.iter().position(|r| want(&r.cell(&task)))?;
-            Some((row, task, run))
-        })
-        .expect("the fixture has such a cell")
+fn live_pill(app: &App) -> String {
+    let (run, trial) = live_trial(app);
+    format!("attempt-{run}-{trial}")
 }
 
 fn live_trial(app: &App) -> (usize, usize) {
@@ -161,43 +149,153 @@ fn a_rail_row_selects_its_run_as_j_does() {
 #[test]
 fn a_matrix_heading_selects_its_run() {
     let mut rt = at(View::Runs);
-    let last = rt.state.data.runs.len() - 1;
-    let head = format!("mhead-{}", rt.state.data.runs[last].id);
-    click(&mut rt, &head);
-    assert_eq!(rt.state.runs.run, last);
+    assert!(!shown(&rt, "mhead-0"));
+    click(&mut rt, "matrix-compare");
+    click(&mut rt, "mhead-1");
+    assert_ne!(rt.state.runs.run, 0);
     assert_eq!(rt.state.view, View::Runs);
 }
 
 #[test]
-fn a_matrix_cell_opens_its_trial_as_enter_does_and_esc_returns() {
-    let mut mouse = at(View::Runs);
-    let (row, task, run) = cell_where(&mouse.state, |c| c.scored > c.passes && c.passes > 0);
-    click(&mut mouse, &cell_key(&task, run));
+fn a_task_row_opens_its_trial_as_enter_does_and_esc_returns() {
+    let (mut mouse, mut keys) = (at(View::Runs), at(View::Runs));
+    type_keys(&mut keys, "jl");
+    let row = keys.state.runs.task;
+    let task = keys.state.data.matrix_tasks()[row].clone();
+    let id = mouse.state.data.runs[1].id.clone();
+    click(&mut mouse, &format!("run-{id}"));
+    click(&mut mouse, &format!("mrow-{task}"));
     assert_eq!(mouse.state.view, View::Trajectory);
     let (r, t) = mouse.state.traj.trial.expect("a trial is open");
-    assert_eq!(r, run);
+    assert_eq!(r, 1);
     let trial = &mouse.state.data.runs[r].trials[t];
     assert_eq!(trial.rec.task_id, task);
     assert!(!trial.passed(), "a cell opens on its first failure");
-
-    let mut keys = at(View::Runs);
-    type_keys(&mut keys, &"j".repeat(run));
-    type_keys(&mut keys, "l");
-    type_keys(&mut keys, &"j".repeat(row));
     assert!(press(&mut keys, &key(Key::Enter)));
     assert_eq!(state(&mouse), state(&keys));
-
     assert!(press(&mut mouse, &key(Key::Escape)));
     assert_eq!(mouse.state.view, View::Runs);
     let runs = &mouse.state.runs;
-    assert_eq!((runs.run, runs.task, runs.pane), (run, row, Pane::Matrix));
+    assert_eq!((runs.run, runs.task, runs.pane), (1, row, Pane::Matrix));
+}
+
+#[test]
+fn rail_enter_opens_the_marked_row_even_when_the_sort_changes() {
+    let mut app = App::demo();
+    app.load_fixture(crate::demo::messy());
+    let completed = app
+        .data
+        .runs
+        .iter()
+        .position(|r| r.stats().passed == 47)
+        .unwrap();
+    app.select_run(completed);
+    let mut rt = open(app);
+    for sort in 0..2 {
+        if sort == 1 {
+            type_keys(&mut rt, "s");
+        }
+        let task = rt
+            .state
+            .data
+            .matrix_tasks()
+            .into_iter()
+            .find(|task| barred(&rt, &format!("mrow-{task}")))
+            .expect("the rail's Enter target is highlighted");
+        let prefix = format!("/mrow-{task}/");
+        let elements = rt.elements();
+        let row = || {
+            elements
+                .iter()
+                .filter(|e| !e.exiting && e.path.contains(&prefix))
+        };
+        let wash = row()
+            .position(|e| e.path.ends_with("/select-wash"))
+            .unwrap();
+        for label in [task.as_str(), rt.state.data.suite_of(&task)] {
+            let ink = row()
+                .position(|e| e.text.as_deref() == Some(label))
+                .unwrap();
+            assert!(wash < ink, "selection must paint beneath {label}");
+        }
+        assert!(press(&mut rt, &key(Key::Enter)));
+        let (r, i) = rt.state.traj.trial.unwrap();
+        assert_eq!(r, completed);
+        let trial = &rt.state.data.runs[r].trials[i];
+        assert_eq!(trial.rec.task_id, task);
+        assert!(trial.scored() && !trial.passed());
+        assert!(press(&mut rt, &key(Key::Escape)));
+        assert!(press(&mut rt, &key(Key::Escape)));
+    }
+}
+
+#[test]
+fn every_attempt_on_a_failed_task_opens_the_exact_rollout() {
+    let mut app = App::demo();
+    app.load_fixture(crate::demo::messy());
+    let index = app
+        .data
+        .runs
+        .iter()
+        .position(|r| r.stats().passed == 47)
+        .unwrap();
+    app.select_run(index);
+    let run = &app.data.runs[index];
+    let task = &run
+        .trials
+        .iter()
+        .find(|t| t.scored() && !t.passed())
+        .unwrap()
+        .rec
+        .task_id;
+    let trials: Vec<_> = run.trials_for(task).map(|(i, _)| i).collect();
+    assert_eq!(trials.len(), 3);
+    let mut rt = open(app);
+    for i in trials {
+        click(&mut rt, &format!("attempt-{index}-{i}"));
+        assert_eq!(rt.state.view, View::Trajectory);
+        assert_eq!(rt.state.traj.trial, Some((index, i)));
+        assert!(press(&mut rt, &key(Key::Escape)));
+    }
+}
+
+#[test]
+fn an_active_strip_row_opens_its_live_stream() {
+    let mut app = App::demo();
+    app.load_fixture(crate::demo::messy());
+    let (r, t) = live_trial(&app);
+    let id = app.data.runs[r].trials[t].rec.trial_id.clone();
+    let mut rt = open(app);
+    click(&mut rt, &format!("active-{id}"));
+    assert_eq!(rt.state.traj.trial, Some((r, t)));
+    assert!(rt.state.traj.follow);
+}
+
+#[test]
+fn a_resume_confirmation_belongs_to_one_run_and_demo_never_submits() {
+    let mut app = App::demo();
+    app.load_fixture(crate::demo::messy());
+    app.select_run(0);
+    let mut rt = open(app);
+    click(&mut rt, "resume-run");
+    assert!(rt.state.resume.is_armed());
+    assert!(press(&mut rt, &key(Key::Escape)));
+    assert!(!rt.state.resume.is_armed());
+    click(&mut rt, "resume-run");
+    type_keys(&mut rt, "jk");
+    assert!(!rt.state.resume.is_armed());
+    click(&mut rt, "resume-run");
+    click(&mut rt, "resume-run");
+    assert!(!rt.state.resume.is_armed());
+    assert!(says(&rt, "no trials restarted"));
+    assert_eq!(rt.state.data.runs[0].status, tb_core::RunStatus::Cancelled);
 }
 
 #[test]
 fn a_live_cell_opens_the_running_attempt_following_it() {
     let mut rt = at(View::Runs);
-    let (_, task, run) = cell_where(&rt.state, |c| c.live_steps.is_some());
-    click(&mut rt, &cell_key(&task, run));
+    let (run, trial) = live_trial(&rt.state);
+    click(&mut rt, &format!("attempt-{run}-{trial}"));
     assert_eq!(rt.state.view, View::Trajectory);
     let (r, t) = rt.state.traj.trial.expect("a trial is open");
     assert_eq!(r, run);
@@ -215,26 +313,14 @@ fn selecting_another_run_by_hand_withdraws_a_pending_cancel() {
     let mut app = App::demo();
     app.runs.run = live;
     let other = (0..app.data.runs.len()).find(|&i| i != live).unwrap();
-    // A task the other run never attempted: its cell selects the run but opens nothing.
-    let task = app.data.matrix_tasks()[0].clone();
-    app.data.runs[other]
-        .trials
-        .retain(|t| t.rec.task_id != task);
     let id = app.data.runs[other].id.clone();
     let mut rt = open(app);
-    for target in [
-        format!("run-{id}"),
-        format!("mhead-{id}"),
-        cell_key(&task, other),
-    ] {
-        rt.state.runs.run = live;
-        type_keys(&mut rt, "x");
-        assert!(rt.state.cancel.is_armed());
-        click(&mut rt, &target);
-        assert_eq!(rt.state.runs.run, other, "{target}");
-        assert!(!rt.state.cancel.is_armed(), "{target}");
-        assert!(rt.state.data.runs[live].live(), "{target}");
-    }
+    type_keys(&mut rt, "x");
+    assert!(rt.state.cancel.is_armed());
+    click(&mut rt, &format!("run-{id}"));
+    assert_eq!(rt.state.runs.run, other);
+    assert!(!rt.state.cancel.is_armed());
+    assert!(rt.state.data.runs[live].live());
     assert_eq!(rt.state.view, View::Runs);
 }
 
@@ -1072,15 +1158,18 @@ fn the_new_run_sheet_is_composed_and_launched_by_click() {
 fn controls(app: &App) -> Vec<(View, String)> {
     let runs = &app.data.runs;
     let last = &runs[runs.len() - 1].id;
-    let (_, task, run) = cell_where(app, |c| c.scored > 0);
+    let (_, trial) = live_trial(app);
     let live = &runs[live_trial(app).0].id;
     let (trace, studio, pareto) = (at(View::Trajectory), at(View::Tasks), at(View::Pareto));
     let dot = clear_points(&pareto)[0];
     let engine = &app.data.engines.rows[app.data.engines.rows.len() - 1].kind;
     vec![
         (View::Runs, format!("run-{last}")),
-        (View::Runs, format!("mhead-{last}")),
-        (View::Runs, cell_key(&task, run)),
+        (
+            View::Runs,
+            format!("active-{}", runs[0].trials[trial].rec.trial_id),
+        ),
+        (View::Runs, live_pill(app)),
         (View::Runs, format!("live-{live}")),
         (View::Trajectory, "step-1".into()),
         (View::Trajectory, buttons(&trace, "attempt-").remove(0)),
@@ -1154,7 +1243,7 @@ fn dead_ground_ignores_the_pointer() {
     for (view, targets) in [
         (
             View::Runs,
-            &["run-head", "summary", "matrix-foot", "rail-title", "brand"][..],
+            &["run-head", "summary", "matrix-head", "rail-title", "brand"][..],
         ),
         (View::Trajectory, &["traj-head/verdict"]),
         (View::Pareto, &["pareto-head"]),
@@ -1215,8 +1304,8 @@ fn an_empty_bench_offers_a_new_run_and_the_fixture() {
     assert_eq!(rt.state.conn, Conn::Demo);
     assert!(!rt.state.data.runs.is_empty());
     // The matrix that replaces it answers straight away.
-    let (_, task, run) = cell_where(&rt.state, |c| c.scored > 0);
-    click(&mut rt, &cell_key(&task, run));
+    let pill = live_pill(&rt.state);
+    click(&mut rt, &pill);
     assert_eq!(rt.state.view, View::Trajectory);
 }
 
@@ -1242,8 +1331,8 @@ fn offline_with_a_snapshot_still_navigates() {
     app.conn = offline();
     let mut rt = open(app);
     assert!(shown(&rt, "offline-banner"));
-    let (_, task, run) = cell_where(&rt.state, |c| c.scored > 0);
-    click(&mut rt, &cell_key(&task, run));
+    let pill = live_pill(&rt.state);
+    click(&mut rt, &pill);
     assert_eq!(rt.state.view, View::Trajectory);
     click(&mut rt, "nav-diff");
     assert_eq!(rt.state.view, View::Diff);

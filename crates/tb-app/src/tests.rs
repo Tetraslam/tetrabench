@@ -224,6 +224,31 @@ fn digits_and_g_chords_reach_every_workspace() {
 }
 
 #[test]
+fn initial_selection_uses_evidence_once_and_never_steals_focus() {
+    let mut app = App::with(Launch::default());
+    app.data = crate::demo::messy();
+    app.finish_initial_selection();
+    assert!(app.data.runs[app.runs.run].live());
+    app.select_run(0);
+    app.finish_initial_selection();
+    assert_eq!(app.runs.run, 0);
+
+    let mut data = crate::demo::messy();
+    data.runs.retain(|r| !r.live());
+    app.load_fixture(data);
+    let selected = &app.data.runs[app.runs.run];
+    assert_eq!(selected.stats().passed, 47);
+    let (r, t) = app.traj.trial.unwrap();
+    assert_eq!(app.runs.run, r);
+    assert_eq!(selected.trials[t].rec.status, TrialStatus::Failed);
+    assert_eq!(hinted(&app)[0], "open failed attempt");
+    app::on_key(&mut app, &key(Key::Enter), &mut Tx::default());
+    assert_eq!(app.view, View::Trajectory);
+    let (r, t) = app.traj.trial.unwrap();
+    assert_eq!(app.data.runs[r].trials[t].rec.status, TrialStatus::Failed);
+}
+
+#[test]
 fn arrows_and_vi_keys_walk_the_rail_and_the_matrix() {
     let mut r = Rig::new();
     assert_eq!((r.app.runs.run, r.app.runs.pane), (0, Pane::Rail));
@@ -236,8 +261,11 @@ fn arrows_and_vi_keys_walk_the_rail_and_the_matrix() {
     // `l` crosses into the matrix; there `j`/`k` walk tasks and `h`/`l` walk runs.
     r.keys("l");
     assert_eq!(r.app.runs.pane, Pane::Matrix);
+    let first = r.app.runs.task;
     r.keys("jjj");
-    assert_eq!(r.app.runs.task, 3);
+    assert_ne!(r.app.runs.task, first);
+    r.keys("kkk");
+    assert_eq!(r.app.runs.task, first);
     r.keys("l");
     assert_eq!(r.app.runs.run, 2);
     r.keys("hh");
@@ -255,16 +283,16 @@ fn arrows_and_vi_keys_walk_the_rail_and_the_matrix() {
 #[test]
 fn enter_on_a_cell_opens_that_trial_and_esc_comes_back() {
     let mut r = Rig::new();
-    // astra nightly (run 1), work-stealing-dag-scheduler (row 3): 1 of 3 passed.
-    r.keys("jljjj");
+    // The first row of a completed run with failures needs attention.
+    r.keys("jl");
     let tasks = r.app.data.matrix_tasks();
-    assert_eq!(tasks[3], "work-stealing-dag-scheduler");
+    let task = &tasks[r.app.runs.task];
     r.enter();
     assert_eq!(r.app.view, View::Trajectory);
     let (run, trial) = r.app.traj.trial.expect("a trial is open");
     assert_eq!(run, 1);
     let t = &r.app.data.runs[run].trials[trial];
-    assert_eq!(t.rec.task_id, tasks[3]);
+    assert_eq!(&t.rec.task_id, task);
     assert!(!t.passed(), "a cell opens on its first failure");
     r.esc();
     assert_eq!(r.app.view, View::Runs);
@@ -278,15 +306,7 @@ fn enter_on_a_cell_opens_that_trial_and_esc_comes_back() {
 #[test]
 fn a_live_cell_opens_the_running_attempt() {
     let mut r = Rig::new();
-    let tasks = r.app.data.matrix_tasks();
-    let row = tasks
-        .iter()
-        .position(|t| t == "silent-sse-proxy-stall")
-        .unwrap();
     r.keys("l");
-    for _ in 0..row {
-        r.keys("j");
-    }
     r.enter();
     let (run, trial) = r.app.traj.trial.unwrap();
     assert!(r.app.data.runs[run].trials[trial].live());
@@ -294,7 +314,7 @@ fn a_live_cell_opens_the_running_attempt() {
 }
 
 #[test]
-fn d_compares_the_selected_run_with_the_one_before_it() {
+fn d_compares_the_selected_run_with_the_best_matching_baseline() {
     let mut r = Rig::new();
     r.keys("jd");
     assert_eq!(r.app.view, View::Diff);
@@ -593,7 +613,7 @@ fn hinted(s: &App) -> Vec<&'static str> {
 #[test]
 fn the_hint_bar_follows_the_pane_and_the_state() {
     let mut s = App::demo();
-    assert_eq!(hinted(&s), ["matrix", "compare", "new run"]);
+    assert_eq!(hinted(&s), ["open active attempt", "compare", "new run"]);
     s.runs.pane = Pane::Matrix;
     assert_eq!(hinted(&s), ["inspect", "compare", "new run"]);
     s.data = data::Dataset::default();
@@ -632,7 +652,7 @@ fn offline_nothing_can_be_changed() {
     r.keys("n");
     assert_eq!(r.app.dialog, None);
     // Only actions available against the snapshot are offered.
-    assert_eq!(hinted(&r.app), ["matrix", "compare"]);
+    assert_eq!(hinted(&r.app), ["open active attempt", "compare"]);
     // Nor does the button answer, though the snapshot can still be read.
     let mut rt = runtime(r.app, WINDOW, true);
     rt.frame(0.0);
@@ -691,17 +711,22 @@ fn an_open_flip_leaves_the_others_in_sight() {
     for i in 0..4 {
         rt.frame(f64::from(i) * 0.1);
     }
-    let rows: Vec<String> = rt
-        .elements()
-        .into_iter()
-        .filter_map(|e| {
-            e.key
-                .filter(|k| k.starts_with("row-") || k.starts_with("group-"))
-        })
-        .collect();
-    assert!(rows.iter().any(|k| k == "group-IMPROVEMENTS"), "{rows:?}");
-    for key in &rows {
+    // Rate changes without verdict flips follow the actual regressions and improvements.
+    // That longer tail scrolls; the flips should still fit above the fold.
+    let s = &rt.state;
+    let records = |i: usize| s.data.runs[i].records();
+    let diff = tb_core::RunDiff::compute(&records(s.diff.a), &records(s.diff.b), 0, 0);
+    for key in ["group-REGRESSIONS", "group-IMPROVEMENTS", "unchanged"] {
         assert!(whole(&rt, key), "{key}: {:?}", shown(&rt, key));
+    }
+    for task in diff.tasks {
+        if matches!(
+            task.flip,
+            tb_core::TaskFlip::Regression | tb_core::TaskFlip::Improvement
+        ) {
+            let key = format!("row-{}", task.task_id);
+            assert!(whole(&rt, &key), "{key}: {:?}", shown(&rt, &key));
+        }
     }
 }
 
@@ -772,7 +797,8 @@ fn the_palette_reaches_every_workspace_run_and_action() {
         assert_eq!(r.app.view, v);
     }
     assert_eq!(ids.iter().filter(|i| i.starts_with("run:")).count(), 6);
-    commands::run(&mut r.app, "run:3", &mut r.tx);
+    let run = format!("run:{}", r.app.data.runs[3].id);
+    commands::run(&mut r.app, &run, &mut r.tx);
     assert_eq!((r.app.view, r.app.runs.run), (View::Runs, 3));
     commands::run(&mut r.app, "mine", &mut r.tx);
     assert!(r.app.view == View::Tasks && r.app.tasks.miner);
@@ -954,7 +980,13 @@ fn every_scene_named_in_the_brief_exists_and_draws() {
     let scenes = spec().scenes;
     for name in [
         "runs",
+        "messy",
+        "resume",
+        "cancel",
         "trajectory",
+        "verifier",
+        "patch",
+        "logs",
         "trajectory-details",
         "live",
         "live-paused",
@@ -1035,25 +1067,35 @@ fn engines_say_what_is_missing_instead_of_zero() {
 
 #[test]
 fn engine_counts_agree_with_the_rows() {
-    for (scene, header, expected_ready, expected_total) in [
-        ("engines", "1 engine down", 4, 5),
-        ("engines-online", "2 engines down", 4, 6),
-        ("engines-sparse", "3 engines down", 3, 6),
-        ("engines-down", "5 engines down", 0, 6),
+    for (scene, expected) in [
+        ("engines", [3, 1, 0, 1, 0]),
+        ("engines-online", [3, 1, 2, 0, 0]),
+        ("engines-sparse", [2, 1, 2, 1, 0]),
+        ("engines-down", [0, 0, 2, 3, 1]),
     ] {
         let copy = engines_copy(scene, WINDOW);
         let cells = |what: &str| copy.iter().filter(|t| *t == what).count();
-        let says = |what: String| copy.iter().any(|t| t.ends_with(&what));
-        let (ready, degraded, down) = (cells("ready"), cells("degraded"), cells("down"));
-        let all = ready + degraded + down;
-        assert!(says(header.into()), "{scene}: {copy:?}");
-        assert_eq!((ready, all), (expected_ready, expected_total), "{scene}");
-        assert!(header.starts_with(&down.to_string()), "{scene}");
-        assert_eq!(
-            degraded > 0,
-            says(format!("{degraded} degraded")),
-            "{scene}"
-        );
+        let counts = ["ready", "launcher only", "not set", "down", "degraded"].map(cells);
+        assert_eq!(counts, expected, "{scene}: {copy:?}");
+        for (n, label) in [
+            (counts[2], "not configured"),
+            (
+                counts[3],
+                if counts[3] == 1 {
+                    "engine down"
+                } else {
+                    "engines down"
+                },
+            ),
+            (counts[4], "degraded"),
+        ] {
+            if n > 0 {
+                assert!(
+                    copy.iter().any(|t| t.contains(&format!("{n} {label}"))),
+                    "{scene}: {copy:?}"
+                );
+            }
+        }
     }
 }
 

@@ -40,6 +40,7 @@ pub const GHOST_DELAY: f64 = 0.2;
 #[derive(Clone, Debug, Default)]
 pub struct Launch {
     pub demo: bool,
+    pub messy: bool,
     pub dark: Option<bool>,
     pub daemon: Option<String>,
     pub direction: Option<DirectionTheme>,
@@ -228,6 +229,9 @@ pub struct App {
     pub dialog: Option<Dialog>,
     pub chord: ChordState,
     pub cancel: ConfirmState,
+    pub resume: ConfirmState,
+    /// Wait for the first batch of details, unless the user chooses a run sooner.
+    initial_selection: bool,
     pub new_run: NewRun,
 
     pub data: Dataset,
@@ -296,9 +300,11 @@ impl App {
             dialog: None,
             chord: ChordState::new("g"),
             cancel: ConfirmState::default(),
+            resume: ConfirmState::default(),
+            initial_selection: true,
             new_run: NewRun::default(),
             data: Dataset::default(),
-            fixture: launch.demo,
+            fixture: launch.demo || launch.messy,
             conn: Conn::Connecting { since: 0.0 },
             daemon: daemon.trim_end_matches('/').to_owned(),
             bridge: None,
@@ -313,7 +319,9 @@ impl App {
             tasks: tasks::State::default(),
             engines: engines::State::default(),
         };
-        if launch.demo {
+        if launch.messy {
+            app.load_fixture(demo::messy());
+        } else if launch.demo {
             app.load_demo();
         }
         app.apply_display();
@@ -335,14 +343,63 @@ impl App {
 
     /// Swaps in the built-in fixture and points every workspace at something worth seeing.
     pub fn load_demo(&mut self) {
-        self.data = demo::dataset();
+        self.load_fixture(demo::dataset());
+    }
+
+    pub fn load_fixture(&mut self, data: Dataset) {
+        self.data = data;
         self.conn = Conn::Demo;
         self.bridge = None;
+        self.cancel.disarm();
+        self.resume.disarm();
         self.runs = runs::State::default();
         self.traj = trajectory::State::default();
         self.diff = diff::State::default();
+        self.initial_selection = true;
+        self.finish_initial_selection();
         self.settle();
         self.apply_display();
+    }
+
+    pub fn finish_initial_selection(&mut self) {
+        if !self.initial_selection || self.data.runs.is_empty() {
+            return;
+        }
+        let runs = &self.data.runs;
+        let index = runs
+            .iter()
+            .position(|r| r.live())
+            .or_else(|| {
+                runs.iter()
+                    .position(|r| r.trials.iter().any(|t| t.scored()))
+            })
+            .unwrap_or(0);
+        self.select_run(index);
+        // Parallel detail fetches may have exposed a smoke test before the sweep.
+        if self.view == View::Runs && self.traj.run.is_none() {
+            self.traj.trial = self.initial_trial();
+        }
+    }
+
+    fn initial_trial(&self) -> Option<(usize, usize)> {
+        self.data
+            .runs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, r)| {
+                r.trials.iter().enumerate().map(move |(j, t)| {
+                    let rank = match t.rec.status {
+                        TrialStatus::Failed if !r.live() => 0,
+                        TrialStatus::Errored | TrialStatus::TimedOut => 1,
+                        _ if t.live() => 2,
+                        _ if t.scored() => 3,
+                        _ => 4,
+                    };
+                    (rank, i, j)
+                })
+            })
+            .min()
+            .map(|(_, i, j)| (i, j))
     }
 
     /// Keeps every selection inside the data after it changes under them.
@@ -351,17 +408,7 @@ impl App {
         self.runs.run = self.runs.run.min(n.saturating_sub(1));
         // A run picked in the trajectory rail is waiting on its rollouts; nothing else opens.
         if n > 0 && self.traj.trial.is_none() && self.traj.run.is_none() {
-            // Open on the most instructive trial: a failure in the newest finished run.
-            let run = (0..n).find(|&i| !self.data.runs[i].live()).unwrap_or(0);
-            let r = &self.data.runs[run];
-            let trial = r
-                .trials
-                .iter()
-                .position(|t| t.scored() && !t.passed() && t.rec.status == TrialStatus::Failed)
-                .unwrap_or(0);
-            if !r.trials.is_empty() {
-                self.traj.trial = Some((run, trial));
-            }
+            self.traj.trial = self.initial_trial();
         }
         diff::settle(self);
     }
@@ -393,6 +440,7 @@ impl App {
         self.preferences.set_endpoint(endpoint);
         self.bridge = None;
         self.requested.clear();
+        self.initial_selection = true;
         self.data = Dataset::default();
         self.runs = runs::State::default();
         self.traj = trajectory::State::default();
@@ -403,6 +451,7 @@ impl App {
         self.new_run = NewRun::default();
         self.new_run.apply_defaults(&self.settings.defaults);
         self.cancel.disarm();
+        self.resume.disarm();
         self.apply_display();
         self.conn = Conn::Connecting { since: self.now };
         self.setup(waker);
@@ -495,6 +544,7 @@ impl App {
             }
             self.view = view;
             self.cancel.disarm();
+            self.resume.disarm();
         }
     }
 
@@ -516,10 +566,22 @@ impl App {
 
     /// Selects a run. A cancel waiting for its second press was about the run before it.
     pub fn select_run(&mut self, run: usize) {
+        self.initial_selection = false;
         if self.runs.run != run {
             self.runs.run = run;
             self.cancel.disarm();
+            self.resume.disarm();
         }
+    }
+
+    /// Direct navigation (palette, sidebar, launch) must not land behind an old filter.
+    pub fn reveal_run(&mut self, run: usize) {
+        self.select_run(run);
+        let metric = self.runs.metric;
+        self.runs = runs::State::default();
+        self.runs.metric = metric;
+        self.runs.run = run;
+        self.go(View::Runs);
     }
 
     pub fn step_theme(&mut self, by: isize) {
@@ -541,15 +603,15 @@ impl App {
         tx.instant();
     }
 
-    /// `d`: the selected run against the one before it.
+    /// `d`: keep the selected run as candidate and maximize shared evidence.
     pub fn compare_previous(&mut self, tx: &mut Tx) {
         let b = self.runs.run;
-        match self.data.previous_of(b) {
+        match diff::best_peer(&self.data, b) {
             Some(a) => {
                 self.diff.set(a, b);
                 self.go(View::Diff);
             }
-            None => self.toast(Toast::new("No earlier run to compare against"), tx),
+            None => self.toast(Toast::new("No other scored run shares these tasks"), tx),
         }
     }
 
@@ -562,7 +624,7 @@ impl App {
             }
             Conn::Online { .. } => {
                 self.send(Req::Refresh);
-                self.toast(Toast::new("Refreshed"), tx);
+                self.toast(Toast::new("Refreshing from tbd"), tx);
             }
         }
     }
@@ -596,6 +658,8 @@ impl App {
             return false;
         }
         self.chord.cancel();
+        self.cancel.disarm();
+        self.resume.disarm();
         if dialog == Dialog::Settings {
             self.settings.prepare();
             self.prior_defaults = Some(self.settings.defaults.clone());
@@ -662,7 +726,36 @@ impl App {
         }
         let spec = self.new_run.spec();
         self.send(Req::Launch(Box::new(spec)));
-        self.toast(Toast::new("Launching").description(cmd), tx);
+        self.toast(Toast::new("Launching run").description(cmd), tx);
+    }
+
+    pub fn can_resume(&self) -> bool {
+        self.data.runs.get(self.runs.run).is_some_and(|run| {
+            matches!(run.status, RunStatus::Cancelled | RunStatus::Failed)
+                && (run.trials.is_empty() || run.trials.iter().any(|t| !t.passed()))
+        })
+    }
+
+    pub fn resume_selected(&mut self, tx: &mut Tx) {
+        if !self.can_resume() || self.offline() {
+            self.resume.disarm();
+            if self.offline() {
+                self.say_offline(tx);
+            }
+            return;
+        }
+        self.cancel.disarm();
+        self.initial_selection = false;
+        if !self.resume.press(tx.clock(), tx) {
+            return;
+        }
+        let id = self.data.runs[self.runs.run].id.clone();
+        if self.is_demo() {
+            self.toast(Toast::new("Demo fixture: no trials restarted"), tx);
+        } else {
+            self.send(Req::ResumeRun(id.clone()));
+            self.toast(Toast::new("Resume requested").description(id), tx);
+        }
     }
 
     /// `x`: the first press asks, the second cancels.
@@ -681,6 +774,8 @@ impl App {
             self.say_offline(tx);
             return;
         }
+        self.initial_selection = false;
+        self.resume.disarm();
         let now = tx.clock();
         if self.cancel.press(now, tx) {
             self.cancel_selected(tx);
@@ -688,10 +783,16 @@ impl App {
     }
 
     pub fn cancel_selected(&mut self, tx: &mut Tx) {
+        let demo = self.is_demo();
         let Some(run) = self.data.runs.get_mut(self.runs.run) else {
             return;
         };
         let id = run.id.clone();
+        if !demo {
+            self.send(Req::Cancel(id.clone()));
+            self.toast(Toast::new("Cancellation requested").description(id), tx);
+            return;
+        }
         let mut stopped = 0;
         for t in &mut run.trials {
             if !t.rec.status.is_terminal() {
@@ -700,10 +801,10 @@ impl App {
             }
         }
         run.status = RunStatus::Cancelled;
-        self.send(Req::Cancel(id.clone()));
+        demo::sync_workers(&mut self.data);
         self.toast(
             Toast::new(format!("Cancelled {id}"))
-                .description(format!("{stopped} trials stopped, sandboxes released.")),
+                .description(format!("{stopped} demo trials stopped.")),
             tx,
         );
     }
@@ -730,6 +831,7 @@ impl App {
             tx,
         );
         changed |= self.cancel.tick(now);
+        changed |= self.resume.tick(now);
         while let Some(msg) = self.bridge.as_ref().and_then(Bridge::try_recv) {
             client::apply(self, msg, tx);
             changed = true;
@@ -747,6 +849,7 @@ impl App {
             if now >= self.next_demo_step {
                 self.next_demo_step = now + DEMO_STEP_SECS;
                 changed |= self.demo_tick(tx);
+                demo::sync_workers(&mut self.data);
             }
             tx.wake_at(self.next_demo_step);
         }
@@ -919,7 +1022,7 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let Some(press) = press_of(ev) else {
         return false;
     };
-    if press == Press::Esc && s.cancel.disarm() {
+    if press == Press::Esc && (s.cancel.disarm() | s.resume.disarm()) {
         return true;
     }
     // In the trace the brackets step through rollouts; everywhere else they try a direction.
@@ -1017,9 +1120,9 @@ fn vacant(s: &App, p: Paint) -> El {
             el()
         }),
         Conn::Offline { .. } => center(
-            EmptyState::new("offline-empty", &icons::POWER, "tbd is not running")
+            EmptyState::new("offline-empty", &icons::POWER, "Can’t reach tbd")
                 .description(
-                    "Nothing has been fetched yet. Start the daemon, or look around the demo fixture.",
+                    "Check the address in Settings or start the local daemon. We’ll retry automatically.",
                 )
                 .action(
                     col()
@@ -1122,7 +1225,9 @@ pub(crate) fn banner(s: &App, p: Paint) -> Option<El> {
     let stale = if s.data.runs.is_empty() {
         String::new()
     } else {
-        " Showing the last snapshot.".to_owned()
+        chrono::DateTime::from_timestamp(s.data.now_unix, 0)
+            .map(|t| format!("Snapshot {} UTC · ", t.format("%b %d %H:%M:%S")))
+            .unwrap_or_default()
     };
     Some(
         row()
@@ -1143,7 +1248,7 @@ pub(crate) fn banner(s: &App, p: Paint) -> Option<El> {
             )
             .child(
                 text(format!(
-                    "{error}.{stale} Retrying in {retry_secs:.0} s (attempt {attempt})."
+                    "{stale}{error} · retry in {retry_secs:.0} s (attempt {attempt})"
                 ))
                 .font(ui::fig(p, 11.5))
                 .color(p.muted())
@@ -1269,7 +1374,7 @@ pub(crate) fn rail(s: &App, p: Paint) -> El {
     }
     for (i, r) in s.data.runs.iter().enumerate().filter(|(_, r)| r.live()) {
         let st = r.stats();
-        let said = format!("{}  {}/{}", r.name, st.scored, st.trials);
+        let said = format!("{}  {}/{}", runs::summary::title(r), st.scored, st.trials);
         list = list.child(
             ui::tactile(row(), p)
                 .key(format!("live-{}", r.id))
@@ -1279,8 +1384,7 @@ pub(crate) fn rail(s: &App, p: Paint) -> El {
                 .size(36.0, 24.0)
                 .center()
                 .on_press(move |s: &mut App| {
-                    s.select_run(i);
-                    s.go(View::Runs);
+                    s.reveal_run(i);
                 })
                 .child(ui::run_dot(p, s.offline(), 6.0)),
         );
@@ -1353,7 +1457,7 @@ pub(crate) fn nav(s: &App, p: Paint) -> Vec<El> {
         if stale {
             items.push(nav_group(p, "group-live", "Was running"));
         } else if s.nav_form() != NavForm::Top {
-            items.push(ui::hrule(p).key("group-live").mt(10.0).mb(6.0));
+            items.push(nav_group(p, "group-live", "Running"));
         }
         for (i, r) in live {
             let st = r.stats();
@@ -1368,18 +1472,24 @@ pub(crate) fn nav(s: &App, p: Paint) -> Vec<El> {
                     .gap(9.0)
                     .center_y()
                     .on_press(move |s: &mut App| {
-                        s.select_run(i);
-                        s.go(View::Runs);
+                        s.reveal_run(i);
                     })
                     .child(ui::run_dot(p, stale, 6.0))
                     .child(
-                        text(r.name.clone())
-                            .font(p.row_title())
-                            .color(p.muted())
-                            .truncate()
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
+                        text(
+                            if r.model.is_empty() {
+                                &r.name
+                            } else {
+                                ui::short_model(&r.model)
+                            }
+                            .to_owned(),
+                        )
+                        .font(p.row_title())
+                        .color(p.muted())
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
                     )
                     .child(
                         text(format!("{}/{}", st.scored, st.trials))

@@ -1,4 +1,5 @@
-use std::collections::BTreeSet;
+use crate::data::Trial;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rune::{El, Tx, col, el, row};
 use rune_ui::{
@@ -10,7 +11,7 @@ use tb_core::RunStatus;
 use super::{App, Press, Run, ui};
 
 pub(super) const METRICS: [&str; 5] = ["pass@1", "pass@k", "pass^k", "cost", "wall"];
-const SORTS: [&str; 4] = ["Suite", "Hardest", "Easiest", "Name"];
+const SORTS: [&str; 5] = ["Attention", "Hardest", "Easiest", "Name", "Suite"];
 const FACETS: [&str; 4] = ["Status", "Tag", "Model", "Harness"];
 const TOGGLES: [&str; 3] = ["Oracle", "Failed", "Queued"];
 
@@ -47,13 +48,99 @@ impl Filters {
     }
 }
 
-/// Both the virtual rail and matrix navigate these same source indices.
+/// Preserve source indices: neither filtering nor grouping may change the trial opened.
+#[derive(Clone, Default)]
+pub(super) struct Column {
+    pub run: usize,
+    pub attempts: BTreeMap<String, Vec<usize>>,
+}
+
+pub(super) fn priority(t: &Trial) -> u8 {
+    if t.live() {
+        0
+    } else if t.scored() && !t.passed() {
+        1
+    } else if t.rec.status == tb_core::TrialStatus::Cancelled {
+        2
+    } else if t.passed() {
+        4
+    } else {
+        3
+    }
+}
+
+impl Column {
+    pub fn representative(&self, s: &App, task: &str) -> Option<usize> {
+        self.attempts
+            .get(task)?
+            .iter()
+            .copied()
+            .min_by_key(|&i| priority(&s.data.runs[self.run].trials[i]))
+    }
+}
+
+fn configs(run: usize, r: &Run) -> Vec<Column> {
+    let mut grouped = BTreeMap::new();
+    let mut cols = Vec::new();
+    for (i, t) in r.trials.iter().enumerate() {
+        let rec = &t.rec;
+        let key = (
+            &rec.model,
+            &rec.harness,
+            &rec.mod_name,
+            &rec.mod_digest,
+            &rec.engine_kind,
+        );
+        let j = *grouped.entry(key).or_insert_with(|| {
+            cols.push(Column {
+                run,
+                ..Default::default()
+            });
+            cols.len() - 1
+        });
+        cols[j]
+            .attempts
+            .entry(rec.task_id.clone())
+            .or_default()
+            .push(i);
+    }
+    for col in &mut cols {
+        for ids in col.attempts.values_mut() {
+            ids.sort_by_key(|&i| r.trials[i].rec.attempt);
+        }
+    }
+    cols
+}
+
+#[derive(Default)]
 pub(super) struct Projection {
     pub columns: Vec<usize>,
     pub rows: Vec<(usize, String)>,
+    pub cells: Vec<Column>,
+    pub comparing: bool,
 }
 
 impl Projection {
+    pub fn matrix(&self) -> bool {
+        self.cells.len() > 1
+    }
+    pub fn cursor(&self, s: &App) -> usize {
+        s.runs.column.min(self.cells.len().saturating_sub(1))
+    }
+
+    /// The rail's Enter target and the preview highlight must agree, even after sorting.
+    pub fn attention(&self, s: &App) -> Option<(usize, usize, usize)> {
+        self.rows
+            .iter()
+            .flat_map(|(ti, task)| {
+                self.cells
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| c.run == s.runs.run)
+                    .filter_map(move |(j, c)| c.representative(s, task).map(|i| (*ti, j, i)))
+            })
+            .min_by_key(|&(_, _, i)| priority(&s.data.runs[s.runs.run].trials[i]))
+    }
     pub fn new(s: &App) -> Self {
         let filters = &s.runs.filters;
         let query = filters.search.query().to_lowercase();
@@ -62,20 +149,70 @@ impl Projection {
             .runs
             .iter()
             .enumerate()
-            .filter_map(|(i, r)| filters.accepts(r, &query).then_some(i))
+            .filter_map(|(i, r)| {
+                (s.runs.rail.accepts(r) && filters.accepts(r, &query)).then_some(i)
+            })
             .collect();
-        let unfiltered = columns.len() == s.data.runs.len();
-        let by_rate = matches!(s.runs.sort, 1 | 2);
-        let mut outcomes = std::collections::BTreeMap::<&str, (u64, u64)>::new();
-        if !unfiltered || by_rate {
+        let selected = s.runs.run;
+        if !columns.contains(&selected) {
+            return Self {
+                columns,
+                ..Default::default()
+            };
+        }
+        let run = &s.data.runs[selected];
+        let mut cells = configs(selected, run);
+        let comparing = s.runs.compare && cells.len() == 1;
+        if comparing {
+            let scored: BTreeSet<_> = run
+                .trials
+                .iter()
+                .filter(|t| t.scored())
+                .map(|t| &t.rec.task_id)
+                .collect();
+            let mut peers = Vec::new();
             for &i in &columns {
-                let run = &s.data.runs[i];
-                for t in &run.trials {
-                    let (passed, scored) = outcomes.entry(&t.rec.task_id).or_default();
-                    if run.harness != "oracle" && t.scored() {
-                        *passed += u64::from(t.passed());
-                        *scored += 1;
-                    }
+                let other = &s.data.runs[i];
+                if i == selected || (other.harness == "oracle") != (run.harness == "oracle") {
+                    continue;
+                }
+                let overlap = other
+                    .trials
+                    .iter()
+                    .filter(|t| t.scored() && scored.contains(&t.rec.task_id))
+                    .map(|t| &t.rec.task_id)
+                    .collect::<BTreeSet<_>>()
+                    .len();
+                if overlap > 0 {
+                    peers.push((std::cmp::Reverse(overlap), i));
+                }
+            }
+            peers.sort_unstable();
+            for (_, i) in peers {
+                let mut peer = configs(i, &s.data.runs[i]);
+                if peer.len() == 1 {
+                    cells.append(&mut peer);
+                }
+                if cells.len() == 6 {
+                    break;
+                }
+            }
+        }
+        let mut outcomes = BTreeMap::new();
+        for cell in &cells {
+            for (task, ids) in &cell.attempts {
+                if comparing && !cells[0].attempts.contains_key(task) {
+                    continue;
+                }
+                let (rank, passed, scored) =
+                    outcomes
+                        .entry(task.as_str())
+                        .or_insert((u8::MAX, 0u64, 0u64));
+                for &i in ids {
+                    let t = &s.data.runs[cell.run].trials[i];
+                    *rank = (*rank).min(priority(t));
+                    *passed += u64::from(t.passed());
+                    *scored += u64::from(t.scored());
                 }
             }
         }
@@ -84,13 +221,13 @@ impl Projection {
             .matrix_tasks()
             .into_iter()
             .enumerate()
-            .filter(|(_, task)| unfiltered || outcomes.contains_key(task.as_str()))
+            .filter(|(_, t)| outcomes.contains_key(t.as_str()))
             .collect();
         match s.runs.sort {
+            0 => rows.sort_by_key(|(_, t)| outcomes[t.as_str()].0),
             1 | 2 => {
-                // Difficulty follows pass@1 even when inspecting time or spend.
                 let rank = |task: &str| {
-                    let (passed, scored) = outcomes[task];
+                    let (_, passed, scored) = outcomes[task];
                     if scored == 0 {
                         return f64::INFINITY;
                     }
@@ -100,9 +237,14 @@ impl Projection {
                 rows.sort_by(|a, b| rank(&a.1).total_cmp(&rank(&b.1)));
             }
             3 => rows.sort_by(|a, b| a.1.cmp(&b.1)),
-            _ => {}
+            _ => rows.sort_by(|a, b| s.data.suite_of(&a.1).cmp(s.data.suite_of(&b.1))),
         }
-        Self { columns, rows }
+        Self {
+            columns,
+            rows,
+            cells,
+            comparing,
+        }
     }
 }
 
@@ -112,6 +254,7 @@ pub(super) fn reselect(s: &mut App) {
         && !grid.columns.contains(&s.runs.run)
     {
         s.select_run(first);
+        return reselect(s);
     }
     if let Some((first, _)) = grid.rows.first()
         && !grid.rows.iter().any(|r| r.0 == s.runs.task)
@@ -122,6 +265,7 @@ pub(super) fn reselect(s: &mut App) {
 
 fn clear(s: &mut App) {
     s.runs.filters = Filters::default();
+    s.runs.rail = Default::default();
     reselect(s);
 }
 
@@ -160,84 +304,162 @@ pub(super) fn reset(p: Paint) -> El {
         .build(p)
 }
 
-pub(super) fn height(s: &App) -> f32 {
-    if s.runs.filters.expanded { 120.0 } else { 44.0 }
-}
-
-pub(super) fn toolbar(s: &App, p: Paint, layer: &mut Vec<El>) -> El {
+pub(super) fn rail_search(s: &App, p: Paint) -> El {
     let filters = &s.runs.filters;
     let n = filters.count();
-    let sorts = SORTS.map(|name| PickerOption::new(name, name));
-    let mut bar = col()
-        .key("matrix-toolbar")
-        .w_full()
-        .h(height(s))
-        .px(ui::PAD)
+    let bar = if super::narrow(s) {
+        row()
+    } else {
+        row().w_full().px(16.0)
+    };
+    bar.center_y()
+        .gap(6.0)
+        .h(36.0)
         .child(
+            SearchBar::new("run-search", &filters.search, |s: &mut App| {
+                &mut s.runs.filters.search
+            })
+            .placeholder("Find runs")
+            .always_open(true)
+            .width(if n > 0 { 158.0 } else { 178.0 })
+            .on_change(|s, _| reselect(s))
+            .build(p),
+        )
+        .child(
+            Button::new(if n == 0 {
+                "Filters".to_owned()
+            } else {
+                format!("Filters · {n}")
+            })
+            .key("matrix-filters")
+            .size(ButtonSize::Small)
+            .tone(if filters.expanded || n > 0 {
+                ButtonTone::Neutral
+            } else {
+                ButtonTone::Ghost
+            })
+            .on_press(|s: &mut App| s.runs.filters.expanded = !s.runs.filters.expanded)
+            .build(p),
+        )
+}
+
+pub(super) fn toolbar(s: &App, p: Paint, grid: &Projection, layer: &mut Vec<El>) -> El {
+    let filters = &s.runs.filters;
+    let sorts = SORTS.map(|name| PickerOption::new(name, name));
+    let mut bar = col().key("matrix-toolbar").w_full().px(ui::PAD).child(
+        row()
+            .w_full()
+            .h(44.0)
+            .center_y()
+            .gap(8.0)
+            .children(
+                (super::narrow(s) && !grid.columns.is_empty())
+                    .then(|| super::switcher(s, p, &grid.columns)),
+            )
+            .child(ui::eyebrow(p, &format!("{} tasks", grid.rows.len())))
+            .child(
+                Picker::new(
+                    "matrix-sort",
+                    &sorts,
+                    Some(SORTS[s.runs.sort]),
+                    &s.runs.sort_picker,
+                    |s: &mut App| &mut s.runs.sort_picker,
+                )
+                .label("Sort tasks by")
+                .on_choose(|s, id, tx: &mut Tx| {
+                    if let Some(i) = SORTS.iter().position(|&name| name == id) {
+                        sort(s, i, tx);
+                    }
+                })
+                .build(p, layer),
+            )
+            .children((!grid.matrix() || grid.comparing).then(|| {
+                Button::new(if grid.comparing {
+                    "Single run"
+                } else {
+                    "Matrix"
+                })
+                .key("matrix-compare")
+                .size(ButtonSize::Small)
+                .tone(if grid.comparing {
+                    ButtonTone::Neutral
+                } else {
+                    ButtonTone::GhostMuted
+                })
+                .help("Compare up to six scored runs with shared tasks")
+                .on_press(|s: &mut App| {
+                    s.runs.compare = !s.runs.compare;
+                    s.runs.column = 0;
+                })
+                .build(p)
+            }))
+            .child(el().grow(1.0))
+            .children(super::narrow(s).then(|| rail_search(s, p))),
+    );
+    if grid.matrix() {
+        let count = grid.cells.len();
+        let visible = super::table::visible_columns(s, count);
+        let page = |key: &str, label: &str, target: usize| {
+            Button::new(label.to_owned())
+                .key(key.to_owned())
+                .size(ButtonSize::Small)
+                .tone(ButtonTone::Ghost)
+                .on_press_tx(move |s: &mut App, tx: &mut Tx| {
+                    s.runs.column = target;
+                    s.runs.pane = super::Pane::Matrix;
+                    super::reveal_column(tx, target);
+                })
+                .build(p)
+        };
+        bar = bar.child(
             row()
                 .w_full()
-                .h(44.0)
+                .h(36.0)
                 .center_y()
-                .gap(8.0)
                 .child(
                     Segmented::new("matrix-metric", &METRICS, Some(s.runs.metric))
                         .compact(super::main_w(s) < 800.0)
                         .label("Cell metric")
                         .segment_help(0, "Fraction of scored attempts passed")
-                        .segment_help(
-                            1,
-                            "At least one pass in k attempts, capped at the number scored",
-                        )
-                        .segment_help(2, "All k attempts passed, capped at the number scored")
+                        .segment_help(1, "At least one pass in k attempts; requires k scored")
+                        .segment_help(2, "All k attempts passed; requires k scored")
                         .segment_help(3, "Total spend per task (USD)")
                         .segment_help(4, "Median wall time of scored attempts")
                         .on_pick(|s: &mut App, i, _| s.runs.metric = i)
                         .build(p),
                 )
-                .child(
-                    Picker::new(
-                        "matrix-sort",
-                        &sorts,
-                        Some(SORTS[s.runs.sort]),
-                        &s.runs.sort_picker,
-                        |s: &mut App| &mut s.runs.sort_picker,
-                    )
-                    .label("Sort tasks by")
-                    .on_choose(|s, id, tx: &mut Tx| {
-                        if let Some(i) = SORTS.iter().position(|&name| name == id) {
-                            sort(s, i, tx);
-                        }
-                    })
-                    .build(p, layer),
-                )
                 .child(el().grow(1.0))
-                .child(
-                    SearchBar::new("run-search", &filters.search, |s: &mut App| {
-                        &mut s.runs.filters.search
-                    })
-                    .placeholder("Find runs")
-                    .always_open(true)
-                    .width(186.0)
-                    .on_change(|s, _| reselect(s))
-                    .build(p),
+                .children(
+                    (visible < count)
+                        .then(|| page("matrix-prev", "←", grid.cursor(s).saturating_sub(visible))),
                 )
-                .child(
-                    Button::new(if n == 0 {
-                        "Filters".to_owned()
-                    } else {
-                        format!("Filters · {n}")
-                    })
-                    .key("matrix-filters")
-                    .size(ButtonSize::Small)
-                    .tone(if filters.expanded || n > 0 {
-                        ButtonTone::Neutral
-                    } else {
-                        ButtonTone::Ghost
-                    })
-                    .on_press(|s: &mut App| s.runs.filters.expanded = !s.runs.filters.expanded)
-                    .build(p),
-                ),
+                .child(ui::eyebrow(
+                    p,
+                    &format!(
+                        "{} {}",
+                        if visible < count {
+                            format!("{}/{count}", grid.cursor(s) + 1)
+                        } else {
+                            count.to_string()
+                        },
+                        if grid.comparing { "runs" } else { "configs" }
+                    ),
+                ))
+                .children((visible < count).then(|| {
+                    page(
+                        "matrix-next",
+                        "→",
+                        (grid.cursor(s) + visible).min(count - 1),
+                    )
+                })),
         );
+    } else if grid.comparing {
+        bar = bar.child(row().h(30.0).child(ui::word(
+            p,
+            "No other scored run shares these tasks",
+            p.muted(),
+        )));
+    }
     if filters.expanded {
         let mut choices: [BTreeSet<&str>; 4] = Default::default();
         for r in &s.data.runs {

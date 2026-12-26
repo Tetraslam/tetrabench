@@ -68,6 +68,9 @@ impl Tally {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Cell {
     pub label: String,
+    pub provisional: bool,
+    planned_tasks: usize,
+    planned_k: u64,
     /// Oracle and noop runs calibrate tasks. They are not contestants.
     pub reference: bool,
     pub total: Tally,
@@ -82,6 +85,15 @@ pub(crate) struct Cell {
 }
 
 impl Cell {
+    pub fn coverage(&self) -> (usize, usize) {
+        (self.tasks.len(), self.planned_tasks)
+    }
+
+    pub(crate) fn require_depth(&mut self, k: u64) {
+        self.planned_k = self.planned_k.max(k);
+        self.provisional |= self.tasks.values().any(|t| t.n < self.planned_k);
+    }
+
     /// `(pass@k, pass^k)` for k = 1.., averaged over tasks. Stops at the
     /// smallest attempt count so every k averages the same set of tasks.
     pub fn curves(&self) -> Vec<(f64, f64)> {
@@ -124,10 +136,10 @@ fn labels(keys: &[Key]) -> Vec<String> {
     };
     let base = |m: &str| m.rsplit('/').next().unwrap_or(m).to_owned();
     let models: BTreeSet<_> = keys.iter().map(|k| k.0).collect();
-    let bases: BTreeSet<_> = models.iter().map(|m| base(m)).collect();
+    let bases: BTreeSet<_> = models.iter().map(|m| crate::labels::model(m)).collect();
     let model = |i: usize| match keys[i].0 {
         "" => keys[i].1.to_owned(),
-        m if bases.len() == models.len() => base(m),
+        m if bases.len() == models.len() => crate::labels::model(m).to_owned(),
         m => m.to_owned(),
     };
     let harness = |i: usize| match keys[i] {
@@ -159,14 +171,23 @@ fn labels(keys: &[Key]) -> Vec<String> {
 /// Groups scored trials, best pass rate first, then cheapest.
 pub(crate) fn group<'a>(trials: impl Iterator<Item = &'a TrialRecord>) -> Vec<Cell> {
     let mut groups: BTreeMap<Key, (Cell, Tally, f64)> = BTreeMap::new();
+    let mut planned = BTreeMap::<&str, BTreeMap<Key, u64>>::new();
+    let mut k = 1;
     for t in trials {
-        let Some(passed) = verdict(t) else { continue };
         let key: Key = (
             t.model.as_str(),
             t.harness.as_str(),
             t.mod_name.as_str(),
             t.mod_digest.as_str(),
         );
+        let count = planned
+            .entry(&t.task_id)
+            .or_default()
+            .entry(key)
+            .or_default();
+        *count += 1;
+        k = k.max(*count).max(u64::from(t.attempt));
+        let Some(passed) = verdict(t) else { continue };
         let (cell, costed, cost) = groups.entry(key).or_default();
         cell.reference = matches!(t.harness.as_str(), "oracle" | "noop");
         cell.total.add(passed);
@@ -189,6 +210,9 @@ pub(crate) fn group<'a>(trials: impl Iterator<Item = &'a TrialRecord>) -> Vec<Ce
         .zip(names)
         .map(|((mut cell, costed, cost), label)| {
             cell.label = label;
+            cell.planned_tasks = planned.len();
+            cell.provisional = cell.tasks.len() != planned.len();
+            cell.require_depth(k);
             cell.total_cost = (costed.n == cell.total.n).then_some(cost);
             cell.cost = if costed.n > 0 {
                 Some(cost / costed.n as f64)
@@ -208,6 +232,52 @@ pub(crate) fn group<'a>(trials: impl Iterator<Item = &'a TrialRecord>) -> Vec<Ce
             .then_with(|| a.label.cmp(&b.label))
     });
     cells
+}
+
+/// Keep runs distinct even when they repeat the exact same model and harness.
+/// Only a completed, fully scored plan can contribute to the solid frontier.
+pub(crate) fn comparison(s: &State) -> Vec<Cell> {
+    let mut plot = Vec::new();
+    let (selected, _) = s.plot.cells(s.trials(), &s.data.suites);
+    let Some(active) = s.data.runs.get(s.run) else {
+        return selected;
+    };
+    let Some(first) = selected.first() else {
+        return selected;
+    };
+    let k = first.planned_k;
+    let mut append = |i: usize, mut cells: Vec<Cell>| {
+        let run = &s.data.runs[i];
+        let partial = run.status != tb_core::RunStatus::Completed
+            || crate::labels::scored(s, i) as u64 != run.total;
+        for c in &mut cells {
+            c.provisional |= partial;
+            let (_, total) = c.coverage();
+            let depth = if s.plot.y == Score::One { 1 } else { k };
+            let done = c.tasks.values().filter(|t| t.n >= depth).count();
+            let coverage = if c.provisional {
+                format!(" {done}/{total}")
+            } else {
+                String::new()
+            };
+            c.label = format!("{} #{}{coverage}", c.label, i + 1);
+        }
+        plot.extend(cells);
+    };
+    append(s.run, selected);
+    for (i, run) in s.data.runs.iter().enumerate() {
+        if run.run_id == active.run_id || !crate::labels::comparable(s, s.run, i) {
+            continue;
+        }
+        let (cells, _) = s.plot.cells(s.records(i), &s.data.suites);
+        if cells
+            .first()
+            .is_some_and(|c| c.planned_k == k || s.plot.y == Score::One)
+        {
+            append(i, cells);
+        }
+    }
+    plot
 }
 
 /// Drops oracle/noop unless that is all there is.
@@ -296,6 +366,7 @@ enum Rank {
     /// Undominated, but a mix of two hull models beats it on average.
     Pareto,
     Dominated,
+    Partial,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -308,10 +379,10 @@ pub(crate) enum Axis {
 impl Axis {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Cost => "$/task",
+            Self::Cost => "$/attempt",
             Self::Total => "total $",
             Self::Wall => "median wall",
-            Self::Tokens => "tokens/task",
+            Self::Tokens => "tokens/attempt",
         }
     }
     pub fn value(self, c: &Cell) -> Option<f64> {
@@ -322,7 +393,7 @@ impl Axis {
             Self::Tokens => (c.tokens > 0.).then_some(c.tokens / c.total.n as f64),
         }
     }
-    fn tick(self, v: f64) -> String {
+    pub(crate) fn tick(self, v: f64) -> String {
         match self {
             Self::Cost | Self::Total => tick_money(v),
             Self::Wall => duration(v),
@@ -339,15 +410,14 @@ pub(crate) enum Score {
     All,
 }
 impl Score {
-    fn depth(self, cells: &[Cell]) -> u64 {
+    pub(crate) fn depth(self, cells: &[Cell]) -> u64 {
         if self == Self::One {
             return 1;
         }
         contestants(cells)
             .into_iter()
-            .flat_map(|c| c.tasks.values())
-            .map(|t| t.n)
-            .min()
+            .map(|c| c.planned_k)
+            .max()
             .unwrap_or(1)
     }
     pub fn label(self, cells: &[Cell]) -> String {
@@ -358,17 +428,21 @@ impl Score {
             Self::All => format!("pass^k ({k})"),
         }
     }
-    fn value(self, c: &Cell, k: u64) -> f64 {
+    pub(crate) fn value(self, c: &Cell, k: u64) -> Option<f64> {
         let estimate = if self == Self::All {
             pass_pow_k
         } else {
             pass_at_k
         };
-        c.tasks
+        let mut eligible = 0;
+        let sum: f64 = c
+            .tasks
             .values()
-            .map(|t| estimate(t.n, t.c, k).unwrap_or_default())
-            .sum::<f64>()
-            / c.tasks.len() as f64
+            .filter(|t| t.n >= k)
+            .filter_map(|t| estimate(t.n, t.c, k))
+            .inspect(|_| eligible += 1)
+            .sum();
+        (eligible > 0).then(|| sum / f64::from(eligible))
     }
 }
 
@@ -422,9 +496,9 @@ fn nice_step(span: f64, count: f64) -> f64 {
 impl Scatter {
     fn configured(cells: &[Cell], o: &Options) -> Option<Self> {
         let k = o.y.depth(cells);
-        let costed: Vec<(&Cell, f64)> = contestants(cells)
+        let costed: Vec<_> = contestants(cells)
             .into_iter()
-            .filter_map(|c| Some((c, o.x.value(c)?)))
+            .filter_map(|c| Some((c, o.x.value(c)?, o.y.value(c, k)?)))
             .collect();
         if costed.is_empty() {
             return None;
@@ -432,9 +506,10 @@ impl Scatter {
         let candidates: Vec<ParetoPoint> = costed
             .iter()
             .enumerate()
-            .map(|(i, (c, cost))| ParetoPoint {
+            .filter(|(_, (c, _, _))| !c.provisional)
+            .map(|(i, (_, cost, acc))| ParetoPoint {
                 id: i.to_string(),
-                accuracy: o.y.value(c, k),
+                accuracy: *acc,
                 cost_usd: Some(*cost),
                 wall_ms: None,
             })
@@ -449,9 +524,8 @@ impl Scatter {
         );
         let mut points: Vec<Point> = costed
             .iter()
-            .zip(&candidates)
-            .map(|((c, cost), candidate)| {
-                let acc = candidate.accuracy;
+            .enumerate()
+            .map(|(i, &(c, cost, acc))| {
                 // Wilson requires observed binary outcomes, not fractional
                 // estimates from overlapping subsets of uneven attempt sets.
                 let ci = if !o.ci {
@@ -471,11 +545,13 @@ impl Scatter {
                 Point {
                     ci,
                     label: c.label.clone(),
-                    cost: *cost,
+                    cost,
                     acc,
-                    rank: if hull.contains(&(*cost, acc)) {
+                    rank: if c.provisional {
+                        Rank::Partial
+                    } else if hull.contains(&(cost, acc)) {
                         Rank::Hull
-                    } else if undominated.contains(candidate.id.as_str()) {
+                    } else if undominated.contains(i.to_string().as_str()) {
                         Rank::Pareto
                     } else {
                         Rank::Dominated
@@ -577,7 +653,12 @@ impl Scatter {
 
     fn x_ticks(&self) -> Vec<(f64, String)> {
         let (lo, hi) = self.x;
-        let values: Vec<f64> = if self.log_x {
+        let values: Vec<f64> = if self.log_x && hi / lo <= 3.0 {
+            let step = nice_step(hi - lo, 6.);
+            ((lo / step).ceil() as i64..=(hi / step).floor() as i64)
+                .map(|n| n as f64 * step)
+                .collect()
+        } else if self.log_x {
             let decades = lo.log10().floor() as i32..=hi.log10().ceil() as i32;
             let mantissas: &[f64] = if hi / lo > 300.0 {
                 &[1.0]
@@ -871,6 +952,7 @@ pub(crate) fn braille(
             Rank::Hull => ("●", ink.accent, ink.ink),
             Rank::Pareto => ("○", ink.ink, ink.ink),
             Rank::Dominated => ("•", ink.muted, ink.muted),
+            Rank::Partial => ("◌", ink.muted, ink.muted),
         };
         canvas.write(x, y, mark, color);
         if let Some(r) = rect {
@@ -1293,11 +1375,15 @@ fn raster(cells: &[Cell], o: &Options, ink: Ink, width: usize, height: usize) ->
                 img.disc((x, y), radius * 0.55, ink.bg);
             }
             Rank::Dominated => img.disc((x, y), radius * 0.75, ink.muted),
+            Rank::Partial => {
+                img.disc((x, y), radius, ink.muted);
+                img.disc((x, y), radius * 0.7, ink.bg);
+            }
         }
     }
     for ((point, name), rect) in s.points.iter().zip(&names).zip(&boxes) {
         if let Some(r) = rect {
-            let color = if point.rank == Rank::Dominated {
+            let color = if matches!(point.rank, Rank::Dominated | Rank::Partial) {
                 ink.muted
             } else {
                 ink.ink
@@ -1310,7 +1396,7 @@ fn raster(cells: &[Cell], o: &Options, ink: Ink, width: usize, height: usize) ->
 
 /// Pareto chart of the selected run for a Kitty `ImageView`.
 pub(crate) fn png(s: &State, width: usize, height: usize) -> Vec<u8> {
-    let (cells, _) = s.plot.cells(s.trials(), &s.data.suites);
+    let cells = comparison(s);
     raster(&cells, &s.plot, Ink::of(s), width, height)
 }
 
@@ -1426,6 +1512,53 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn partial_sweep_cannot_displace_the_completed_frontier() {
+        use tb_core::{RunStatus, RunSummary};
+        let mut state = State::default();
+        for (id, status, mut trials) in [
+            ("partial", RunStatus::Cancelled, model("fast", 10, 0.01)),
+            ("finished", RunStatus::Completed, model("steady", 6, 0.2)),
+            (
+                "smoke",
+                RunStatus::Completed,
+                vec![trial("smoke", "sys/a", true, 0.001)],
+            ),
+        ] {
+            if status == RunStatus::Cancelled {
+                for trial in trials.iter_mut().filter(|t| t.task_id == "web/b") {
+                    trial.status = TrialStatus::Cancelled;
+                }
+            }
+            state.data.runs.push(RunSummary {
+                run_id: id.into(),
+                status,
+                total: trials.len() as u64,
+                ..Default::default()
+            });
+            state.data.trials.insert(id.into(), trials);
+        }
+        let cells = comparison(&state);
+        assert_eq!(cells.len(), 2);
+        assert!(cells[0].label.contains("1/2"));
+        let plot = Scatter::configured(&cells, &state.plot).unwrap();
+        assert_eq!(plot.hull.len(), 1);
+        assert!((plot.hull[0].1 - 0.6).abs() < 1e-9);
+        assert_eq!(plot.points[1].rank, Rank::Partial);
+        assert!(plot.points[0].label.contains("steady"));
+    }
+
+    #[test]
+    fn incomplete_tasks_do_not_lower_k_or_enter_the_pass_power_mean() {
+        let mut trials = model("m", 10, 0.1);
+        trials[1].status = TrialStatus::Failed;
+        trials[3].status = TrialStatus::Cancelled;
+        let group = cells(&trials);
+        assert_eq!(Score::All.depth(&group), 5);
+        assert_eq!(Score::All.value(&group[0], 5), Some(1.0));
+        assert!(group[0].provisional);
+    }
+
+    #[test]
     fn axes_use_observed_totals_and_common_attempt_depth() {
         let mut trials = model("a", 6, 0.5);
         for t in &mut trials {
@@ -1439,11 +1572,12 @@ pub(crate) mod tests {
         assert_eq!(Axis::Wall.value(c), Some(51.));
         assert_eq!(Axis::Tokens.value(c), Some(140.));
         assert_eq!(Score::Any.depth(&group), 5);
-        assert_eq!(Score::Any.value(c, 5), 1.);
-        assert_eq!(Score::All.value(c, 5), 0.);
+        assert_eq!(Score::Any.value(c, 5), Some(1.));
+        assert_eq!(Score::All.value(c, 5), Some(0.));
         trials.push(trial("b", "sys/a", true, 0.));
         let group = cells(&trials);
-        assert_eq!(Score::All.depth(&group), 1);
+        assert_eq!(Score::All.depth(&group), 5);
+        assert_eq!(Score::All.value(&group[0], 5), None);
         let mut opts = Options::default();
         let plot = Scatter::configured(&group, &opts).unwrap();
         assert!(!plot.log_x);
@@ -1576,7 +1710,7 @@ pub(crate) mod tests {
             );
         }
         let plot = text(&pareto_braille(&field(), INK, 100, 16));
-        for name in ["haiku", "mini", "sonnet", "opus", "waste", "$/task, log"] {
+        for name in ["haiku", "mini", "sonnet", "opus", "waste", "$/attempt, log"] {
             assert!(plot.contains(name), "{name}\n{plot}");
         }
         assert!(plot.chars().any(|c| ('\u{2801}'..='\u{28ff}').contains(&c)));
