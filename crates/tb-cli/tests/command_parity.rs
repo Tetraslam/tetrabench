@@ -49,7 +49,9 @@ fn script(path: &Path, body: &str) {
 /// `tb` beside stand-ins for the programs that would open a window or control a service.
 fn install() -> TempDir {
     let bin = tempdir().unwrap();
-    fs::copy(env!("CARGO_BIN_EXE_tb"), bin.path().join("tb")).unwrap();
+    // Symlink rather than copying so parallel tests never inherit an O_WRONLY fd
+    // across fork() and hit ETXTBSY ("Text file busy") when executing `tb`.
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_tb"), bin.path().join("tb")).unwrap();
     script(&bin.path().join("tb-app"), "exit 0");
     script(&bin.path().join("systemctl"), "exit 0");
     bin
