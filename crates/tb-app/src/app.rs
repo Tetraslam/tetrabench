@@ -4,20 +4,19 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use rune::{Cx, El, Key, KeyEvent, Tx, Waker, col, el, icon, row, text};
+use rune::{El, Key, KeyEvent, Tx, Waker, col, el, icon, row, text};
 use rune_ui::{
-    AppShell, Button, ButtonSize, ChordBar, ChordHint, ChordState, ConfirmState, Density,
-    EmptyState, NavItem, Paint, PaletteState, SidebarState, Toast, ToastHost, ToastOverlay, icons,
-    interact, nav_group, ornament,
+    Button, ButtonSize, ChordState, ConfirmState, DirectionTheme, EmptyState, NavItem, Paint,
+    SidebarState, Tickable, Toast, WorkspaceState, icons, interact, nav_group, ornament,
 };
 use tb_core::{RunStatus, TrialStatus};
 
 use crate::client::{self, Bridge, Req};
 use crate::data::Dataset;
 use crate::picker::NewRun;
-use crate::theme::{self, BenchTheme, verdict};
+use crate::theme::verdict;
 use crate::views::{self, Hint, diff, engines, pareto, runs, tasks, trajectory};
-use crate::{commands, demo, overlays, ui};
+use crate::{demo, overlays, preferences, settings, ui};
 
 pub const WINDOW: (f32, f32) = (1440.0, 900.0);
 pub const MIN: (f32, f32) = (720.0, 480.0);
@@ -27,7 +26,7 @@ const SIDEBAR_W: f32 = 212.0;
 const RAIL_AT: f32 = 1100.0;
 const RAIL_W: f32 = 52.0;
 /// The air rune-ui's desktop shell keeps over a full-bleed pane.
-const SHELL_TOP: f32 = 8.0;
+pub(crate) const SHELL_TOP: f32 = 8.0;
 const BANNER_H: f32 = 34.0;
 const HINTS_H: f32 = 28.0;
 const START_TBD: &str = "systemctl --user start tbd";
@@ -43,6 +42,7 @@ pub struct Launch {
     pub demo: bool,
     pub dark: Option<bool>,
     pub daemon: Option<String>,
+    pub direction: Option<DirectionTheme>,
 }
 
 pub static LAUNCH: OnceLock<Launch> = OnceLock::new();
@@ -131,6 +131,7 @@ impl View {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Dialog {
     Shortcuts,
+    Settings,
     NewRun,
 }
 
@@ -211,20 +212,19 @@ pub fn press_of(ev: &KeyEvent) -> Option<Press> {
     })
 }
 
-pub const HARNESSES: [&str; 5] = ["opencode", "claude-code", "codex", "pi", "oracle"];
-pub const ENGINES: [&str; 4] = ["local-ns", "docker", "modal", "ssh"];
-pub const ATTEMPTS: [u32; 3] = [1, 3, 5];
+pub const HARNESSES: [&str; 6] = ["opencode", "claude-code", "codex", "pi", "oracle", "custom"];
+pub const ENGINES: [&str; 6] = ["docker", "local-ns", "modal", "ssh", "plugin", "harbor"];
+pub const ATTEMPTS: [u32; 4] = [1, 3, 5, 10];
 
 pub struct App {
-    pub theme: BenchTheme,
-    pub dark: bool,
-    pub density: Density,
+    pub ws: WorkspaceState,
+    pub settings: settings::State,
+    prior_defaults: Option<settings::Defaults>,
+    preferences: preferences::Store,
+    waker: Option<Waker>,
     pub view: View,
     /// Where `Esc` returns to.
     pub back: Vec<View>,
-    pub sidebar: SidebarState,
-    pub palette: PaletteState,
-    pub toasts: ToastHost,
     pub dialog: Option<Dialog>,
     pub chord: ChordState,
     pub cancel: ConfirmState,
@@ -273,19 +273,26 @@ impl App {
     }
 
     pub fn with(launch: Launch) -> Self {
+        let preferences = preferences::Store::load(!launch.demo && !cfg!(test));
+        let saved = &preferences.current;
+        let mut ws = WorkspaceState::new(
+            launch.direction.unwrap_or_else(|| saved.direction()),
+            launch.dark.unwrap_or(saved.dark),
+        );
+        ws.sidebar = SidebarState::new(SIDEBAR_W);
+        ws.density = saved.density();
         let daemon = launch
             .daemon
             .or_else(|| std::env::var("TB_DAEMON").ok().filter(|v| !v.is_empty()))
-            .unwrap_or_else(|| DEFAULT_DAEMON.to_owned());
+            .unwrap_or_else(|| saved.endpoint.clone());
         let mut app = Self {
-            theme: BenchTheme::Instrument,
-            dark: launch.dark.unwrap_or(true),
-            density: Density::Compact,
+            ws,
+            settings: settings::State::new(saved.defaults.clone(), daemon.clone()),
+            prior_defaults: None,
+            preferences,
+            waker: None,
             view: View::Runs,
             back: Vec::new(),
-            sidebar: SidebarState::new(SIDEBAR_W),
-            palette: PaletteState::default(),
-            toasts: ToastHost::new(),
             dialog: None,
             chord: ChordState::new("g"),
             cancel: ConfirmState::default(),
@@ -309,7 +316,21 @@ impl App {
         if launch.demo {
             app.load_demo();
         }
+        app.apply_display();
+        app.new_run.apply_defaults(&app.settings.defaults);
         app
+    }
+
+    fn apply_display(&mut self) {
+        let saved = &self.preferences.current;
+        self.runs.metric = saved.metric;
+        self.traj.wrap = saved.wrap;
+        self.traj.wall_time = saved.wall_time;
+        self.traj.preview_lines = self.settings.defaults.preview_lines;
+        self.pareto.x_axis = self.settings.defaults.x_axis;
+        self.pareto.log = self.settings.defaults.log;
+        self.engines
+            .set_interval(Duration::from_secs(self.settings.defaults.poll_secs.into()));
     }
 
     /// Swaps in the built-in fixture and points every workspace at something worth seeing.
@@ -321,6 +342,7 @@ impl App {
         self.traj = trajectory::State::default();
         self.diff = diff::State::default();
         self.settle();
+        self.apply_display();
     }
 
     /// Keeps every selection inside the data after it changes under them.
@@ -346,15 +368,52 @@ impl App {
 
     pub fn setup(&mut self, waker: Waker) {
         if !self.fixture {
-            self.bridge = Some(Bridge::spawn(self.daemon.clone(), waker));
+            self.waker = Some(waker.clone());
+            self.bridge = Some(Bridge::start_with_interval(
+                self.daemon.clone(),
+                waker,
+                Duration::from_secs(self.settings.defaults.poll_secs.into()),
+            ));
         }
+    }
+
+    pub fn reconnect(&mut self, endpoint: String, tx: &mut Tx) {
+        let Some(waker) = self.waker.clone() else {
+            self.toast(Toast::new("Demo fixture: no daemon connection"), tx);
+            return;
+        };
+        let Some(endpoint) = preferences::endpoint(&endpoint) else {
+            self.toast(
+                Toast::new("Enter an HTTP(S) endpoint without credentials or query parameters"),
+                tx,
+            );
+            return;
+        };
+        self.daemon.clone_from(&endpoint);
+        self.preferences.set_endpoint(endpoint);
+        self.bridge = None;
+        self.requested.clear();
+        self.data = Dataset::default();
+        self.runs = runs::State::default();
+        self.traj = trajectory::State::default();
+        self.tasks = tasks::State::default();
+        self.diff = diff::State::default();
+        self.pareto = pareto::State::default();
+        self.engines = engines::State::default();
+        self.new_run = NewRun::default();
+        self.new_run.apply_defaults(&self.settings.defaults);
+        self.cancel.disarm();
+        self.apply_display();
+        self.conn = Conn::Connecting { since: self.now };
+        self.setup(waker);
+        self.toast(Toast::new("Reconnecting to tbd"), tx);
     }
 
     pub fn nav_form(&self) -> NavForm {
         let (w, _) = self.win.get();
         if w < rune_ui::ShellLayout::COMPACT_NAV_WIDTH {
             NavForm::Top
-        } else if !self.sidebar.open {
+        } else if !self.ws.sidebar.open {
             NavForm::Hidden
         } else if w < RAIL_AT {
             NavForm::Rail
@@ -369,7 +428,7 @@ impl App {
         let nav = match self.nav_form() {
             NavForm::Top | NavForm::Hidden => 0.0,
             NavForm::Rail => RAIL_W,
-            NavForm::Sidebar => self.sidebar.width,
+            NavForm::Sidebar => self.ws.sidebar.width,
         };
         (w - nav).max(0.0)
     }
@@ -378,7 +437,7 @@ impl App {
     /// bar, and the offline banner.
     pub fn pane_h(&self) -> f32 {
         let top = match self.nav_form() {
-            NavForm::Top => 2.0 * SHELL_TOP + self.density.metrics().row_h_compact + 1.0,
+            NavForm::Top => 2.0 * SHELL_TOP + self.ws.density.metrics().row_h_compact + 1.0,
             _ => SHELL_TOP,
         };
         let banner = if self.offline() { BANNER_H + 1.0 } else { 0.0 };
@@ -440,7 +499,7 @@ impl App {
     }
 
     pub fn toast(&mut self, toast: Toast, tx: &mut Tx) {
-        self.toasts.push(toast, tx);
+        self.ws.toasts.push(toast, tx);
     }
 
     pub fn send(&self, req: Req) {
@@ -450,8 +509,9 @@ impl App {
     }
 
     pub fn set_dark(&mut self, dark: bool, tx: &mut Tx) {
-        self.dark = dark;
-        tx.color_motion(rune::Spring::new(0.18, 0.0));
+        if dark != self.ws.is_dark() {
+            self.ws.toggle_dark(tx);
+        }
     }
 
     /// Selects a run. A cancel waiting for its second press was about the run before it.
@@ -463,7 +523,7 @@ impl App {
     }
 
     pub fn step_theme(&mut self, by: isize) {
-        self.theme = self.theme.step(by);
+        crate::theme::step(&mut self.ws, by);
     }
 
     /// Opens one attempt in the Trajectory Inspector.
@@ -475,7 +535,8 @@ impl App {
             self.send(Req::LoadTrial(t.rec.trial_id.clone()));
         }
         let live = t.live();
-        self.traj.open(run, trial, live);
+        self.traj
+            .open(run, trial, live && self.settings.defaults.follow);
         self.go(View::Trajectory);
         tx.instant();
     }
@@ -524,14 +585,55 @@ impl App {
         }
     }
 
+    pub fn open_dialog(&mut self, dialog: Dialog) -> bool {
+        if self.dialog.is_some()
+            || !self.ws.open_modal(
+                "dialog",
+                "nav-commands",
+                rune_ui::layers::ModalScope::Window,
+            )
+        {
+            return false;
+        }
+        self.chord.cancel();
+        if dialog == Dialog::Settings {
+            self.settings.prepare();
+            self.prior_defaults = Some(self.settings.defaults.clone());
+        }
+        self.dialog = Some(dialog);
+        true
+    }
+
+    pub fn close_dialog(&mut self, tx: &mut Tx) {
+        self.ws
+            .close_modal::<App>("dialog", tx, |_| "nav-commands".into());
+        if self.dialog.take() == Some(Dialog::Settings) {
+            if let Some(old) = self.prior_defaults.take() {
+                let d = &self.settings.defaults;
+                if (old.k, old.concurrency, old.timeout, old.notify)
+                    != (d.k, d.concurrency, d.timeout, d.notify)
+                    || old.engine != d.engine
+                    || old.harness != d.harness
+                    || old.model != d.model
+                {
+                    self.new_run.apply_defaults(d);
+                }
+            }
+            self.engines
+                .set_interval(Duration::from_secs(self.settings.defaults.poll_secs.into()));
+        }
+        tx.blur();
+    }
+
     fn show_new_run(&mut self, tx: &mut Tx) -> bool {
         if self.offline() {
             self.say_offline(tx);
             return false;
         }
-        self.palette.close();
+        if !self.open_dialog(Dialog::NewRun) {
+            return false;
+        }
         self.new_run.seed(&self.data);
-        self.dialog = Some(Dialog::NewRun);
         tx.focus_when_shown(overlays::FILTER_INPUT, false);
         true
     }
@@ -540,11 +642,7 @@ impl App {
     pub fn launch(&mut self, tx: &mut Tx) {
         if !self.new_run.check() {
             // The keyboard goes to the field that has to change.
-            let at_fault = match self.new_run.mod_error {
-                Some(_) => overlays::MOD_INPUT,
-                None => overlays::FILTER_INPUT,
-            };
-            tx.focus(at_fault, false);
+            tx.focus_when_shown(self.new_run.error_input(), false);
             return;
         }
         if self.offline() {
@@ -554,8 +652,7 @@ impl App {
         // What was typed as a selector is part of the selection the sheet reopens on.
         self.new_run.keep_typed(&self.data);
         let cmd = self.new_run.command();
-        self.dialog = None;
-        tx.blur();
+        self.close_dialog(tx);
         if self.is_demo() {
             self.toast(
                 Toast::new("Demo fixture: nothing launched").description(cmd),
@@ -614,7 +711,24 @@ impl App {
     /// Frame hook: daemon messages, the demo's live stream, and timers.
     pub fn poll(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.now = now;
-        let mut changed = self.toasts.tick(now, tx);
+        let mut changed = self.ws.tick(now, tx, &mut []) | self.ws.layers.tick(now, tx);
+        changed |= match self.dialog {
+            Some(Dialog::Settings) => self.settings.tick(tx),
+            Some(Dialog::NewRun) => self.new_run.tick(tx),
+            None if self.view == View::Tasks => self.tasks.tick(tx),
+            None if self.view == View::Diff => self.diff.tick(tx),
+            _ => false,
+        };
+        self.settings.defaults.x_axis = self.pareto.x_axis;
+        self.settings.defaults.log = self.pareto.log;
+        self.preferences.update(
+            &self.ws,
+            &self.settings.defaults,
+            &self.traj,
+            self.runs.metric,
+            now,
+            tx,
+        );
         changed |= self.cancel.tick(now);
         while let Some(msg) = self.bridge.as_ref().and_then(Bridge::try_recv) {
             client::apply(self, msg, tx);
@@ -736,10 +850,24 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     s.now = tx.clock();
     let bare = !ev.mods.shift && !ev.mods.alt;
 
+    if ev.key == Key::Escape && s.dialog.is_some() {
+        s.close_dialog(tx);
+        return true;
+    }
+    if s.ws.palette.is_open() && ev.key == Key::Escape {
+        if !s.ws.palette.pop_step() {
+            s.ws.palette.close();
+            tx.blur();
+        }
+        return true;
+    }
     if is_ctrl(ev, 'k') && bare {
         s.chord.cancel();
         if s.dialog.is_none() {
-            s.palette.toggle();
+            s.ws.palette.toggle();
+            if !s.ws.palette.is_open() {
+                tx.blur();
+            }
             tx.instant();
         }
         return true;
@@ -751,15 +879,15 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
     // The task list answers the arrows and Space whenever no field is being typed in; the
     // filter field hands them over itself.
-    if s.dialog == Some(Dialog::NewRun) && !s.palette.is_open() {
+    if s.dialog == Some(Dialog::NewRun) && !s.ws.palette.is_open() {
         let typing = tx.focused() == Some(overlays::FILTER_INPUT);
         return (typing || tx.focused().is_none()) && overlays::on_list_key(s, ev, tx, typing);
     }
-    if s.palette.is_open() || s.dialog.is_some() {
+    if s.ws.palette.is_open() || s.dialog.is_some() {
         return false;
     }
     if (is_ctrl(ev, 'b') || is_ctrl(ev, '\\')) && bare {
-        s.sidebar.toggle();
+        s.ws.sidebar.toggle();
         return true;
     }
     // Typing: only Esc is ours, and it always gives the keyboard back to the workspace.
@@ -811,7 +939,12 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
         Press::Char('t') => toggle_dark(s, tx),
         Press::Char('[') => s.step_theme(-1),
         Press::Char(']') => s.step_theme(1),
-        Press::Char('?') => s.dialog = Some(Dialog::Shortcuts),
+        Press::Char('?') => {
+            s.open_dialog(Dialog::Shortcuts);
+        }
+        Press::Char(',') => {
+            s.open_dialog(Dialog::Settings);
+        }
         Press::Char('d') => s.compare_previous(tx),
         Press::Char('r') => s.refresh(tx),
         Press::Char('n' | 'R') => s.open_new_run(tx),
@@ -847,76 +980,10 @@ fn copy_suggested(s: &mut App, tx: &mut Tx) {
     }
 }
 
-pub fn view(s: &App, cx: &mut Cx<App>) -> El {
-    cx.keyboard_focus_only();
-    cx.press_on_return();
-    s.win.set(cx.window_size());
-    let p = theme::paint_for(cx, s.theme, s.dark, s.density);
-    let mut layer = Vec::new();
-
-    let mut body = col().key("body").w_full().h_full().min_w(0.0).min_h(0.0);
-    if let Some(banner) = banner(s, p) {
-        body = body.child(banner).child(ui::hrule(p));
-    }
-    body = body
-        .child(
-            el().key(format!("view-{}", s.view.key()))
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(workspace(s, p)),
-        )
-        .child(hints(s, p));
-
-    let railed = s.nav_form() == NavForm::Rail;
-    if railed {
-        body = row()
-            .key("railed")
-            .w_full()
-            .h_full()
-            .min_h(0.0)
-            .items_stretch()
-            .child(rail(s, p))
-            .child(ui::vrule(p).h(s.win.get().1).mt(-SHELL_TOP))
-            .child(body.grow(1.0).shrink().w(0.0));
-    }
-    let mut shell = AppShell::new(format!("{} \u{2013} tetrabench", s.view.title()), body)
-        .fill_body(true)
-        .style(s.theme.shell())
-        .sidebar_toggle(false)
-        .sidebar_top(12.0)
-        .header_idiomatic();
-    let mut sidebar = s.sidebar;
-    if railed {
-        // The rail stands in for the sidebar, which is left out whole.
-        sidebar.open = false;
-    } else {
-        shell = shell.head(brand(s, p)).nav(nav(s, p)).foot(foot(s, p));
-    }
-    let window = shell
-        .sidebar(&sidebar, |s: &mut App| &mut s.sidebar)
-        .build(p);
-
-    if s.chord.active {
-        ChordBar::new(
-            "g",
-            View::ALL
-                .into_iter()
-                .map(|v| ChordHint::new(v.chord().to_ascii_uppercase().to_string(), v.title()))
-                .collect(),
-        )
-        .mount(p, &mut layer);
-    }
-    overlays::mount(s, p, &mut layer);
-    if s.palette.is_open() {
-        commands::mount(s, p, &mut layer);
-    }
-    ToastOverlay::new(&s.toasts, |s: &mut App| &mut s.toasts).mount(p, cx, &mut layer);
-    rune_kit::root(window, layer)
-}
+pub use crate::frame::view;
 
 /// The open workspace, or what stands in for it while there is nothing to show.
-fn workspace(s: &App, p: Paint) -> El {
+pub(crate) fn workspace(s: &App, p: Paint) -> El {
     if s.vacant() {
         return vacant(s, p);
     }
@@ -1042,7 +1109,7 @@ fn strip_scheme(url: &str) -> &str {
 
 /// The daemon is unreachable: one slim line that says so, what is on screen, and when it
 /// tries again.
-fn banner(s: &App, p: Paint) -> Option<El> {
+pub(crate) fn banner(s: &App, p: Paint) -> Option<El> {
     let Conn::Offline {
         attempt,
         error,
@@ -1118,7 +1185,7 @@ fn conn_mark(s: &App, p: Paint) -> (El, String) {
 }
 
 /// The wordmark, and under it the one fact that is always true: what this window is reading.
-fn brand(s: &App, p: Paint) -> El {
+pub(crate) fn brand(s: &App, p: Paint) -> El {
     let (dot, line) = conn_mark(s, p);
     row()
         .key("brand")
@@ -1151,7 +1218,7 @@ fn brand(s: &App, p: Paint) -> El {
 }
 
 /// The sidebar drawn in to its icons: the same keys, the same presses, names on hover.
-fn rail(s: &App, p: Paint) -> El {
+pub(crate) fn rail(s: &App, p: Paint) -> El {
     let item = |key: String, glyph: &'static rune::Icon, name: String, on: bool| {
         let base = row().key(key).size(36.0, 32.0).center();
         let base = if on {
@@ -1230,11 +1297,15 @@ fn rail(s: &App, p: Paint) -> El {
 }
 
 fn theme_icon(s: &App) -> &'static rune::Icon {
-    if s.dark { &icons::MOON } else { &icons::SUN }
+    if s.ws.is_dark() {
+        &icons::MOON
+    } else {
+        &icons::SUN
+    }
 }
 
 fn theme_action(s: &App) -> &'static str {
-    if s.dark {
+    if s.ws.is_dark() {
         "Switch to light"
     } else {
         "Switch to dark"
@@ -1242,12 +1313,12 @@ fn theme_action(s: &App) -> &'static str {
 }
 
 fn toggle_dark(s: &mut App, tx: &mut Tx) {
-    let next = !s.dark;
+    let next = !s.ws.is_dark();
     s.set_dark(next, tx);
 }
 
-fn nav(s: &App, p: Paint) -> Vec<El> {
-    let shell = s.theme.shell();
+pub(crate) fn nav(s: &App, p: Paint) -> Vec<El> {
+    let shell = s.ws.shell;
     let mut items: Vec<El> = View::ALL
         .into_iter()
         .map(|v| {
@@ -1322,12 +1393,32 @@ fn nav(s: &App, p: Paint) -> Vec<El> {
     items
 }
 
-fn foot(s: &App, p: Paint) -> El {
-    interact::hover_row(row().key("theme-toggle"), p, 0.0)
+pub(crate) fn foot(s: &App, p: Paint) -> El {
+    let settings = interact::hover_row(row().key("nav-settings"), p, 0.0)
+        .press(p.k.c.pressed)
+        .role("button")
+        .label("Settings")
+        .on_press(|s: &mut App| {
+            s.open_dialog(Dialog::Settings);
+        })
+        .w_full()
+        .h(28.0)
+        .px(p.m.sidebar_px + 4.0)
+        .gap(8.0)
+        .center_y()
+        .child(icon(&icons::SLIDERS, 12.0).color(p.muted()).a11y_hidden())
+        .child(
+            text("Settings")
+                .font(p.row_title())
+                .color(p.muted())
+                .grow(1.0),
+        )
+        .child(text(",").font(ui::fig(p, 11.0)).color(p.muted()));
+    let mode = interact::hover_row(row().key("theme-toggle"), p, 0.0)
         .press(p.k.c.pressed)
         .role("button")
         .label(theme_action(s))
-        .help(s.theme.label())
+        .help(s.ws.theme.label())
         .on_press(toggle_dark)
         .w_full()
         .h(28.0)
@@ -1341,11 +1432,16 @@ fn foot(s: &App, p: Paint) -> El {
                 .color(p.muted())
                 .grow(1.0),
         )
-        .child(text("t").font(ui::fig(p, 11.0)).color(p.faint()))
+        .child(text("t").font(ui::fig(p, 11.0)).color(p.muted()));
+    col()
+        .key("appearance-footer")
+        .w_full()
+        .child(settings)
+        .child(mode)
 }
 
 /// The keys that matter where you are, along the bottom edge.
-fn hints(s: &App, p: Paint) -> El {
+pub(crate) fn hints(s: &App, p: Paint) -> El {
     let hint = |key: &str, what: &str| {
         row()
             .gap(5.0)
@@ -1395,14 +1491,13 @@ fn hints(s: &App, p: Paint) -> El {
         .child(el().grow(1.0))
         .child(
             action("nav-commands", "Ctrl+K", "commands").on_press(|s: &mut App, tx: &mut Tx| {
-                s.palette.open();
+                s.ws.palette.open();
                 tx.instant();
             }),
         )
-        .child(
-            action("nav-keys", "?", "keys")
-                .on_press(|s: &mut App| s.dialog = Some(Dialog::Shortcuts)),
-        )
+        .child(action("nav-keys", "?", "keys").on_press(|s: &mut App| {
+            s.open_dialog(Dialog::Shortcuts);
+        }))
 }
 
 /// The workspace's keys, or an empty one's.

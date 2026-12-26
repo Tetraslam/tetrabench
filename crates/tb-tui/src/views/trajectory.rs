@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 
-use opentui::prelude::Color;
+use opentui::prelude::{Color, KeyEvent};
 use serde_json::Value;
 use tb_core::{AtifStep, StepKind, TrialRecord, TrialStatus};
 
@@ -14,6 +14,80 @@ use crate::app::{Line, State};
 
 /// Bound on wrapped lines per frame, so a huge tool output cannot stall it.
 const MAX_DETAIL_LINES: usize = 4000;
+const VIEWS: [&str; 4] = ["all", "calls", "think", "errors"];
+const FILTERS: [&str; 4] = ["all", "live", "failed", "passed"];
+
+#[derive(Debug)]
+pub(crate) struct Options {
+    pub preview: usize,
+    view: usize,
+    filter: usize,
+    expanded: bool,
+    wall: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            preview: 2,
+            view: 0,
+            filter: 0,
+            expanded: false,
+            wall: false,
+        }
+    }
+}
+
+pub(crate) fn accepts(s: &State, t: &TrialRecord) -> bool {
+    match s.timeline.filter {
+        1 => live(t),
+        2 => matches!(
+            t.status,
+            TrialStatus::Failed | TrialStatus::Errored | TrialStatus::TimedOut
+        ),
+        3 => t.status == TrialStatus::Passed,
+        _ => true,
+    }
+}
+
+pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
+    if key.matches("b") {
+        s.picker = !s.picker;
+    } else if s.picker && key.matches("p") {
+        s.timeline.filter = (s.timeline.filter + 1) % FILTERS.len();
+        s.shift_rollout(0);
+    } else if key.matches("v") {
+        s.timeline.view = (s.timeline.view + 1) % VIEWS.len();
+        s.patch = false;
+        s.row = 0;
+        s.detail_scroll.set(None);
+    } else if key.matches("e") {
+        s.timeline.expanded = !s.timeline.expanded;
+    } else if key.matches("t") {
+        s.timeline.wall = !s.timeline.wall;
+    } else {
+        return false;
+    }
+    true
+}
+
+fn visible_steps<'a>(s: &'a State, terms: &'a [String]) -> impl Iterator<Item = &'a AtifStep> {
+    s.trace.steps.iter().filter(move |step| {
+        let visible = match s.timeline.view {
+            1 => step.kind() == StepKind::ToolCall || !step.tool_calls.is_empty(),
+            2 => {
+                step.kind() == StepKind::Thinking
+                    || step
+                        .reasoning_content
+                        .as_deref()
+                        .is_some_and(|r| !r.trim().is_empty())
+            }
+            3 => step.kind() == StepKind::Error,
+            _ => true,
+        };
+        visible && step_matches(step, terms)
+    })
+}
 
 /// Rows `j`/`k` can reach: matching steps, or matching diff lines.
 pub(crate) fn len(s: &State) -> usize {
@@ -23,11 +97,7 @@ pub(crate) fn len(s: &State) -> usize {
             .filter(|l| matches_all(&terms, |t| find_ci(l.text, t).is_some()))
             .count()
     } else {
-        s.trace
-            .steps
-            .iter()
-            .filter(|x| step_matches(x, &terms))
-            .count()
+        visible_steps(s, &terms).count()
     }
 }
 
@@ -63,9 +133,37 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
         info.put("diff", p.ink)
             .put(&format!(" +{added}"), p.pass)
             .put(&format!(" -{removed}  "), p.fail);
+    } else {
+        info.put("v ", p.muted)
+            .put(VIEWS[s.timeline.view], p.accent)
+            .put("   e ", p.muted)
+            .put(
+                if s.timeline.expanded {
+                    "expanded"
+                } else {
+                    "compact"
+                },
+                p.ink,
+            )
+            .put("   t ", p.muted)
+            .put(
+                if s.timeline.wall {
+                    "wall UTC"
+                } else {
+                    "relative"
+                },
+                p.ink,
+            )
+            .put("   ", p.ink);
     }
-    if !terms.is_empty() {
+    if !terms.is_empty() || (!s.patch && s.timeline.view != 0) {
         info.put(&format!("{shown} of {total}"), p.muted);
+    }
+    if !s.picker {
+        info.right(
+            &format!("b rollouts · {}", FILTERS[s.timeline.filter]),
+            p.muted,
+        );
     }
     lines.push(info.done());
     lines.extend(body);
@@ -167,11 +265,12 @@ fn live_line(s: &State, t: &TrialRecord, elapsed: &str, width: usize) -> Line {
     {
         row.put(&format!(" step {}", step.step_id), p.ink);
         let room = width.saturating_sub(row.used() + cols(&stats) + cols(paused) + 3);
-        if room >= 4 && !(s.follow && step.tool_calls.is_empty()) {
+        if room >= 7 && step.kind() == StepKind::Assistant && step_summary(step).is_empty() {
+            row.put(" · working", p.muted);
+        } else if room >= 4 && !(s.follow && step.tool_calls.is_empty()) {
             let action = if step.tool_calls.is_empty() {
                 match step.kind() {
                     StepKind::Thinking => "thinking…".to_owned(),
-                    StepKind::Assistant if step_summary(step).is_empty() => "thinking…".to_owned(),
                     _ => kind_label(step).to_owned(),
                 }
             } else {
@@ -191,26 +290,35 @@ fn live_line(s: &State, t: &TrialRecord, elapsed: &str, width: usize) -> Line {
 fn picker(s: &State, trial: &TrialRecord, width: usize, height: usize) -> Vec<Line> {
     let p = s.palette();
     let all = s.rollouts();
-    let at = all
-        .iter()
-        .position(|t| t.trial_id == trial.trial_id)
-        .unwrap_or_default();
+    let at = all.iter().position(|t| t.trial_id == trial.trial_id);
+    let index = at.map_or(0, |i| i + 1);
     let mut rows = vec![
         Row::new(width, p.ink)
             .put(
-                &format!("rollouts  {}/{}   [ ] move   b close", at + 1, all.len()),
+                &format!(
+                    "rollouts  {index}/{}   p {}   [ ] move   b close",
+                    all.len(),
+                    FILTERS[s.timeline.filter]
+                ),
                 p.muted,
             )
             .done(),
     ];
-    for i in window(at, all.len(), height.saturating_sub(1)) {
+    if all.is_empty() {
+        rows.push(
+            Row::new(width, p.ink)
+                .put("  no matching rollouts · p changes filter", p.muted)
+                .done(),
+        );
+    }
+    for i in window(at.unwrap_or_default(), all.len(), height.saturating_sub(1)) {
         let t = all[i];
         let mut row = Row::new(width, p.ink);
-        let col = (width.saturating_sub(23) / 3).min(32);
-        row.put(if i == at { "› " } else { "  " }, p.accent)
+        let col = (width.saturating_sub(25) / 3).min(32);
+        row.put(if Some(i) == at { "› " } else { "  " }, p.accent)
             .put(
                 &fit(&t.task_id, col),
-                if i == at { p.accent } else { p.ink },
+                if Some(i) == at { p.accent } else { p.ink },
             )
             .to(col + 4)
             .put(&fit(model(t), col), p.ink)
@@ -355,8 +463,11 @@ fn step_summary(step: &AtifStep) -> String {
         );
     }
     let message = value_text(&step.message);
-    let text = first_line(&message);
-    if !text.is_empty() {
+    if let Some(text) = message
+        .lines()
+        .map(str::trim)
+        .find(|l| printable(l).any(|c| !c.is_whitespace()))
+    {
         return text.to_owned();
     }
     if let Some(result) = step.observation.iter().flat_map(|o| &o.results).next() {
@@ -370,19 +481,14 @@ type Body = (usize, usize, Vec<Line>);
 fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Body {
     let p = s.palette();
     let total = s.trace.steps.len();
-    let steps: Vec<_> = s
-        .trace
-        .steps
-        .iter()
-        .filter(|x| step_matches(x, terms))
-        .collect();
+    let steps: Vec<_> = visible_steps(s, terms).collect();
     let running = s.trial().is_some_and(live);
     let mut gates = gate_lines(s, false);
     if steps.is_empty() {
         let text = match (total, running) {
             (0, true) => "waiting for the first step",
             (0, false) => "no steps recorded for this trial",
-            _ => "no step matches the search",
+            _ => "no matching steps · v changes view · Esc clears search",
         };
         let mut lines = vec![Row::new(width, p.ink).put(text, p.muted).done(), Vec::new()];
         lines.extend(gate_pane(s, gates, width, height.saturating_sub(2)));
@@ -401,8 +507,8 @@ fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
         gates = gate_lines(s, true);
     }
     let room = height - gate_height;
-    let mut lines = detail_pane(s, steps[current], terms, width, room);
-    // Only wrap the selected step. Fill the remaining rows with nearby previews,
+    let mut lines = detail_pane(s, steps[current], terms, width, room, true);
+    // Fill the remaining rows with nearby steps,
     // alternating around the selection so the live tail stays in view.
     let mut before = Vec::new();
     let mut after = Vec::new();
@@ -414,17 +520,11 @@ fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
             break;
         };
         let space = room - lines.len() - before.len() - after.len() - 1;
-        let mut block = preview(
-            s,
-            step,
-            terms,
-            width,
-            if !left && next.len() == 0 {
-                space
-            } else {
-                space.min(2)
-            },
-        );
+        let mut block = if s.timeline.expanded {
+            detail_pane(s, step, terms, width, space, false)
+        } else {
+            preview(s, step, terms, width, space.min(s.timeline.preview.max(1)))
+        };
         if left {
             before.push(Vec::new());
             before.extend(block.into_iter().rev());
@@ -457,18 +557,44 @@ fn timeline_body(s: &State, terms: &[String], width: usize, height: usize) -> Bo
     (steps.len(), total, before)
 }
 
+fn step_time(s: &State, step: &AtifStep) -> Option<String> {
+    let parse = |v: &str| chrono::DateTime::parse_from_rfc3339(v).ok();
+    let at = parse(step.timestamp.as_deref()?)?;
+    if s.timeline.wall {
+        return Some(at.to_utc().format("%H:%M:%S").to_string());
+    }
+    let start = s
+        .trial()
+        .and_then(|t| t.started_at.as_deref())
+        .and_then(parse)
+        .or_else(|| {
+            s.trace
+                .steps
+                .iter()
+                .find_map(|x| x.timestamp.as_deref().and_then(parse))
+        })?;
+    let seconds = (at - start).num_seconds();
+    let sign = if seconds < 0 { "-" } else { "+" };
+    let secs = seconds.unsigned_abs();
+    Some(format!("{sign}{}:{:02}", secs / 60, secs % 60))
+}
+
 fn step_head(s: &State, step: &AtifStep, selected: bool, width: usize) -> Row {
     let p = s.palette();
     let mut row = Row::new(width, p.ink);
     let label = if step.kind() == StepKind::Assistant && step_summary(step).is_empty() {
-        "working"
+        ""
     } else {
         kind_label(step)
     };
     row.put(if selected { "›" } else { " " }, p.accent)
         .put(&format!("{:>3}  ", step.step_id), p.muted)
         .put(
-            &format!("{label:<9}"),
+            &format!("{:>8}  ", step_time(s, step).as_deref().unwrap_or("·")),
+            p.muted,
+        )
+        .put(
+            &format!("{label:<8}"),
             if selected {
                 p.accent
             } else {
@@ -501,7 +627,7 @@ fn preview(s: &State, step: &AtifStep, terms: &[String], width: usize, space: us
     {
         summary = path.to_owned();
     }
-    if step.kind() == StepKind::Assistant && space > 1 {
+    if matches!(step.kind(), StepKind::Assistant | StepKind::Thinking) && space > 1 {
         let mut lines = Vec::new();
         let parts = wrap(&summary, width.saturating_sub(indent), space + 1);
         for part in parts.iter().take(space) {
@@ -544,13 +670,14 @@ fn detail_pane(
     terms: &[String],
     width: usize,
     height: usize,
+    selected: bool,
 ) -> Vec<Line> {
     let p = s.palette();
     if width == 0 || height == 0 {
         return Vec::new();
     }
     let kind = step.kind();
-    let mut row = step_head(s, step, true, width);
+    let mut row = step_head(s, step, selected, width);
     let indent = row.used();
     let mut facts = Row::new(width, p.ink);
     if let Some(ms) = step.extra.as_ref().and_then(|e| e.duration_ms) {
@@ -625,6 +752,12 @@ fn detail_pane(
         text.section("output", p.muted);
         text.push(&value_text(&r.content), p.muted);
     }
+    let leading = text
+        .lines
+        .iter()
+        .take_while(|(l, _)| l.trim().is_empty())
+        .count();
+    text.lines.drain(..leading);
     if text.lines.is_empty() {
         text.push(
             if kind == StepKind::Assistant {
@@ -646,14 +779,22 @@ fn detail_pane(
         .unwrap_or(0);
     let overflow = text.len() > room;
     let body = room.saturating_sub(usize::from(overflow)).max(1);
-    let start = s
-        .detail_scroll
-        .get()
-        .unwrap_or_else(|| hit.saturating_sub(2))
-        .min(text.len().saturating_sub(body));
-    s.detail_scroll.set(Some(start));
+    let start = (if selected {
+        s.detail_scroll.get()
+    } else {
+        None
+    })
+    .unwrap_or_else(|| hit.saturating_sub(2))
+    .min(text.len().saturating_sub(body));
+    if selected {
+        s.detail_scroll.set(Some(start));
+    }
     for (i, (line, color)) in text.iter().skip(start).take(body).enumerate() {
-        row.to(indent).put_marked(line, *color, p.warn, terms);
+        if i == 0 && line.trim().is_empty() && kind == StepKind::Assistant {
+            row.to(indent).put("…", p.muted);
+        } else {
+            row.to(indent).put_marked(line, *color, p.warn, terms);
+        }
         if i == 0 && facts.used() > 0 && row.used() + facts.used() + 2 <= width {
             row.to(width - facts.used());
             for (text, color) in facts.done() {
@@ -1033,6 +1174,86 @@ mod tests {
     use super::*;
     use serde_json::json;
     use tb_core::ToolCall;
+
+    #[test]
+    fn step_filter_search_and_navigation_agree() {
+        let mut s = State::default();
+        s.trace.steps = vec![
+            AtifStep::new(1, StepKind::Assistant, "ready"),
+            AtifStep::new(2, StepKind::ToolCall, "read"),
+            AtifStep::new(3, StepKind::Thinking, "inspect"),
+            AtifStep::new(4, StepKind::Error, "broken"),
+        ];
+        for (view, expected) in [4, 1, 1, 1].into_iter().enumerate() {
+            s.timeline.view = view;
+            assert_eq!(len(&s), expected);
+            assert_eq!(timeline_body(&s, &[], 96, 20).0, expected);
+        }
+        s.query = "READY".into();
+        assert_eq!(len(&s), 0);
+        s.query = "BROKEN".into();
+        assert_eq!(len(&s), 1);
+    }
+
+    #[test]
+    fn timestamps_use_first_step_when_start_unknown() {
+        let mut s = State::default();
+        let mut step = AtifStep::new(1, StepKind::Assistant, "");
+        assert_eq!(step_time(&s, &step), None);
+        step.timestamp = Some("2026-01-01T23:59:45Z".into());
+        s.trace.steps.push(step.clone());
+        step.timestamp = Some("2026-01-02T01:01:00+01:00".into());
+        assert_eq!(step_time(&s, &step).as_deref(), Some("+1:15"));
+        s.timeline.wall = true;
+        assert_eq!(step_time(&s, &step).as_deref(), Some("00:01:00"));
+    }
+
+    #[test]
+    fn expanded_neighbors_keep_selection_scroll_and_never_show_empty_say() {
+        let mut s = State::default();
+        s.trace.steps = vec![
+            AtifStep::new(1, StepKind::Assistant, " \n "),
+            AtifStep::new(2, StepKind::ToolResult, "first\nsecond\nthird"),
+        ];
+        for (width, height) in [(96, 28), (120, 36)] {
+            for expanded in [false, true] {
+                s.timeline.expanded = expanded;
+                let (_, _, lines) = timeline_body(&s, &[], width, height);
+                let rows = lines
+                    .iter()
+                    .map(|l| l.iter().map(|(text, _)| text.as_str()).collect::<String>())
+                    .collect::<Vec<_>>();
+                assert!(rows.len() <= height && rows.iter().all(|l| cols(l) <= width));
+                let text = rows.join("\n");
+                assert!(text.contains("thinking…") && !text.contains("say"));
+                assert_eq!(text.contains("third"), expanded);
+                assert_eq!(s.detail_scroll.get(), Some(0));
+            }
+        }
+    }
+
+    #[test]
+    fn drawer_filters_distinguish_failures_from_cancellations() {
+        use TrialStatus::{Cancelled, Failed, Passed, RunningAgent, TimedOut};
+        let mut s = State::default();
+        let statuses = [Cancelled, Failed, Passed, RunningAgent, TimedOut];
+        for (filter, expected) in [5, 1, 2, 1].into_iter().enumerate() {
+            s.timeline.filter = filter;
+            assert_eq!(
+                statuses
+                    .iter()
+                    .filter(|&&status| accepts(
+                        &s,
+                        &TrialRecord {
+                            status,
+                            ..Default::default()
+                        }
+                    ))
+                    .count(),
+                expected
+            );
+        }
+    }
 
     #[test]
     fn live_status_uses_the_latest_call_even_when_paused() {

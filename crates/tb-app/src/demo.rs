@@ -1666,9 +1666,12 @@ fn engines() -> Engines {
     pool.extend([Slot::Idle; 6]);
     pool.push(Slot::Booting);
     pool.extend([Slot::Empty; 9]);
-    let hour = |samples| History {
-        samples,
-        from_daemon: true,
+    let hour = |mut samples: Vec<f32>, current| {
+        samples.push(current);
+        History {
+            samples,
+            from_daemon: true,
+        }
     };
     let layer = |harness: &str, version: &str, size: f32, hits: u64, age_h: i64| Layer {
         harness: harness.into(),
@@ -1731,10 +1734,11 @@ fn engines() -> Engines {
         pool_hit_rate: 0.962.into(),
         pool_checkouts: (9_787, 10_174).into(),
         pool_hits: hour(
-            wave(48, 0.955, 0.03, 1)
+            wave(47, 0.955, 0.03, 1)
                 .into_iter()
                 .map(|v| v.min(1.0))
                 .collect(),
+            0.962,
         ),
         oracle_p50_ms: 212.0.into(),
         ns_isolated: true.into(),
@@ -1743,7 +1747,7 @@ fn engines() -> Engines {
         ns_base: String::from("~/.cache/tetrabench/local-ns").into(),
         ns_snapshots: 0.into(),
         ns_spawn_p50_ms: 31.0.into(),
-        ns_spawns: hour(wave(48, 31.0, 5.0, 2)),
+        ns_spawns: hour(wave(47, 31.0, 5.0, 2), 31.0),
         ns_free_bytes: 443_025_876_582.into(),
         sandboxes: Some(vec![
             sandbox(1, "tensor-kernel-fusion", "running", 412, 0.93),
@@ -1756,10 +1760,11 @@ fn engines() -> Engines {
         pending_uploads: 14,
         synced_bytes: 8_820_621_312.into(),
         queue: hour(
-            wave(48, 11.0, 9.0, 3)
+            wave(47, 11.0, 9.0, 3)
                 .into_iter()
                 .map(|v| v.max(0.0).round())
                 .collect(),
+            14.0,
         ),
         layers: Some(vec![
             layer("opencode", "2.6.7", 184.2, 9_114, 71),

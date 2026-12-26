@@ -1,69 +1,53 @@
 //! The command palette: every workspace, every run, and every action, by name.
 
-use rune::{El, Tx, el};
-use rune_ui::palette::row_key;
-use rune_ui::{CommandPalette, Paint, PaletteItem, icons, ornament};
-
 use crate::app::{App, Dialog, View};
 use crate::ui;
+use rune::{El, Tx, el};
+use rune_ui::{DirectionTheme, Paint, PaletteItem, icons};
 
-/// Mounts the palette and dresses it as the rest of the instrument is: the leading bar on the
-/// selected row, ruled capitals over each group, and a thumb where the list runs on.
-pub fn mount(s: &App, p: Paint, layer: &mut Vec<El>) {
-    let items = items(s);
-    let hits = s.palette.hits(&items);
-    let selected = s
-        .palette
+pub fn selected(s: &App, items: &mut Vec<PaletteItem>) -> Option<String> {
+    let palette = &s.ws.palette;
+    let len = items.len();
+    items.extend(s.ws.appearance_items());
+    let hits = palette.hits(items);
+    let key = palette
         .selected(hits.len())
-        .and_then(|at| hits.get(at))
-        .and_then(|hit| items.get(hit.item))
-        .map(|item| row_key(&item.id));
-    let mut mounted = Vec::new();
-    CommandPalette::new(&s.palette, items, |s: &mut App| &mut s.palette, run)
-        .placeholder("Go to a workspace, open a run, or run a command")
-        .mount(p, &mut mounted);
-    layer.extend(
-        mounted
-            .into_iter()
-            .map(|e| dress(e, p, selected.as_deref())),
-    );
+        .and_then(|i| hits.get(i))
+        .map(|hit| rune_ui::palette::row_key(&palette.active_items(items)[hit.item].id));
+    items.truncate(len);
+    key
 }
 
-fn dress(mut e: El, p: Paint, selected: Option<&str>) -> El {
-    let key = e.key.as_deref().unwrap_or_default().to_owned();
-    if let Some(group) = key.strip_prefix("palette-heading-") {
-        e.children = vec![
-            ornament::section_label(p, "group", group, 3)
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        ];
-        return e;
-    }
-    if key == "esc-hint" {
-        return ui::keys(p, "esc-hint", &["Esc"]);
-    }
-    if selected == Some(key.as_str()) {
-        return p.corner(e, p.m.radii.sm).child(
-            el().key("select-bar")
-                .absolute(0.0, 0.0)
-                .w(3.0)
-                .h_full()
-                .fill(p.accent())
-                .inert()
-                .a11y_hidden(),
-        );
-    }
-    if key == "count" {
-        return e.color(p.muted());
-    }
-    e.children = std::mem::take(&mut e.children)
-        .into_iter()
-        .map(|c| dress(c, p, selected))
-        .collect();
-    match key.as_str() {
-        "palette-scroll" => ui::scroller(p, e),
-        _ => e,
+/// AppFrame owns input, submenus and focus. Match the cockpit's selection rail.
+pub fn style_palette(node: &mut El, p: Paint, selected: Option<&str>) {
+    match node.key_ref() {
+        Some("window") => {}
+        Some("palette-scrim") => {
+            *node = std::mem::replace(node, el()).fill(p.k.c.scrim);
+        }
+        Some("palette-scroll") => {
+            // Decorate the existing rows before the scroll bar wraps this viewport.
+            for child in &mut node.children {
+                style_palette(child, p, selected);
+            }
+            *node = ui::scroller(p, std::mem::replace(node, el()));
+        }
+        Some(key) if Some(key) == selected => {
+            *node = std::mem::replace(node, el()).radius(p.m.radii.sm).child(
+                el().key("select-bar")
+                    .absolute(0., 0.)
+                    .h_full()
+                    .w(3.)
+                    .fill(p.accent())
+                    .inert()
+                    .a11y_hidden(),
+            );
+        }
+        _ => {
+            for child in &mut node.children {
+                style_palette(child, p, selected);
+            }
+        }
     }
 }
 
@@ -124,30 +108,34 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
     }
     out.extend([
         PaletteItem::new(
-            "appearance",
-            if s.dark {
+            "toggle-mode",
+            if s.ws.is_dark() {
                 "Switch to light"
             } else {
                 "Switch to dark"
             },
             "Window",
         )
-        .icon(if s.dark { &icons::SUN } else { &icons::MOON })
+        .icon(if s.ws.is_dark() {
+            &icons::SUN
+        } else {
+            &icons::MOON
+        })
         .keys(&["T"])
         .aliases(&["dark", "light", "theme"]),
         PaletteItem::new("theme-next", "Next direction theme", "Window")
             .icon(&icons::PALETTE)
             .keys(&["]"])
-            .subtitle(s.theme.label()),
+            .subtitle(s.ws.theme.label()),
         PaletteItem::new("theme-prev", "Previous direction theme", "Window")
             .icon(&icons::PALETTE)
             .keys(&["["]),
-        PaletteItem::new(
-            "theme-reset",
-            "Back to the Bench Instrument theme",
-            "Window",
-        )
-        .icon(&icons::PALETTE),
+        PaletteItem::new("theme-reset", "Back to Hardware Specimen", "Window")
+            .icon(&icons::PALETTE),
+        PaletteItem::new("settings", "Settings", "Window")
+            .icon(&icons::SLIDERS)
+            .keys(&[","])
+            .aliases(&["preferences", "defaults", "connection"]),
         PaletteItem::new("sidebar", "Hide or show the sidebar", "Window")
             .icon(&icons::LAYOUT_LEFT)
             .keys(&["Ctrl", "B"]),
@@ -156,6 +144,10 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
             .keys(&["?"]),
         PaletteItem::new("demo", "Load the demo fixture", "Window").icon(&icons::BOOK),
     ]);
+    out.extend(DirectionTheme::EXPERIMENTAL.iter().map(|t| {
+        PaletteItem::new(format!("theme:{}", t.id()), t.label(), "Experimental")
+            .icon(&icons::PALETTE)
+    }));
     for (i, r) in s.data.runs.iter().enumerate() {
         let st = r.stats();
         out.push(
@@ -200,15 +192,20 @@ pub fn run(s: &mut App, id: &str, tx: &mut Tx) {
             s.tasks.show_miner();
         }
         "cancel" => s.press_cancel(tx),
-        "appearance" => {
-            let next = !s.dark;
+        "toggle-mode" => {
+            let next = !s.ws.is_dark();
             s.set_dark(next, tx);
         }
         "theme-next" => s.step_theme(1),
         "theme-prev" => s.step_theme(-1),
-        "theme-reset" => s.theme = crate::theme::BenchTheme::Instrument,
-        "sidebar" => s.sidebar.toggle(),
-        "shortcuts" => s.dialog = Some(Dialog::Shortcuts),
+        "theme-reset" => s.ws.set_theme(crate::theme::DEFAULT),
+        "sidebar" => s.ws.sidebar.toggle(),
+        "shortcuts" => {
+            s.open_dialog(Dialog::Shortcuts);
+        }
+        "settings" => {
+            s.open_dialog(Dialog::Settings);
+        }
         "demo" => {
             s.load_demo();
             s.toast(rune_ui::Toast::new("Demo fixture loaded"), tx);

@@ -131,13 +131,13 @@ fn live_trial(app: &App) -> (usize, usize) {
 fn state(rt: &Rt) -> impl PartialEq + std::fmt::Debug + use<> {
     let s = &rt.state;
     (
-        (s.view, s.back.clone(), s.dialog, s.palette.is_open()),
+        (s.view, s.back.clone(), s.dialog, s.ws.palette.is_open()),
         (s.runs.run, s.runs.task, s.runs.pane),
         (s.traj.trial, s.traj.step, s.traj.tab, s.traj.expanded),
-        (s.pareto.highlight.clone(), s.pareto.linear),
+        (s.pareto.highlight.clone(), !s.pareto.log),
         (s.diff.a, s.diff.b),
         s.tasks.miner,
-        (s.dark, s.toasts.len()),
+        (s.ws.is_dark(), s.ws.toasts.len()),
     )
 }
 
@@ -337,7 +337,7 @@ fn the_theme_control_toggles_as_t_does_in_the_sidebar_and_the_rail() {
         for dark in [false, true] {
             click(&mut mouse, "theme-toggle");
             type_keys(&mut keys, "t");
-            assert_eq!(mouse.state.dark, dark, "{size:?}");
+            assert_eq!(mouse.state.ws.is_dark(), dark, "{size:?}");
             assert_eq!(state(&mouse), state(&keys));
         }
     }
@@ -380,7 +380,20 @@ fn every_trajectory_tab_opens_as_tab_does() {
         assert!(press(&mut keys, &key(Key::Tab)));
         assert_eq!(mouse.state.traj.tab, tab);
         assert_eq!(state(&mouse), state(&keys));
-        assert!(shown(&mouse, &format!("tab-{id}/tab-rule")));
+        let active = format!("tab-{id}/label");
+        let weight = found(&mouse, &active)[0]
+            .text_style
+            .as_ref()
+            .unwrap()
+            .weight;
+        assert!(mouse.elements().iter().any(|el| {
+            el.path.contains("/traj-tabs/tab-")
+                && el.path.ends_with("/label")
+                && el
+                    .text_style
+                    .as_ref()
+                    .is_some_and(|style| style.weight < weight)
+        }));
     }
 }
 
@@ -439,7 +452,7 @@ fn dragging_across_a_selected_steps_text_does_not_fold_it() {
 }
 
 #[test]
-fn attempts_switch_by_click_as_by_full_stop() {
+fn attempts_switch_by_click_and_keyboard() {
     let mut app = App::demo();
     app.view = View::Trajectory;
     let (run, first, second) = app
@@ -459,8 +472,12 @@ fn attempts_switch_by_click_as_by_full_stop() {
     click(&mut mouse, &format!("attempt-{second}"));
     assert_eq!(mouse.state.traj.trial, Some((run, second)));
     assert_eq!(mouse.state.traj.tab, Tab::Verifier, "the tab is kept");
-    assert!(press(&mut mouse, &ch(',')));
+    assert!(press(&mut mouse, &ch('-')));
     assert_eq!(mouse.state.traj.trial, Some((run, first)));
+    assert!(press(&mut mouse, &ch('=')));
+    assert_eq!(mouse.state.traj.trial, Some((run, second)));
+    assert!(press(&mut mouse, &ch(',')));
+    assert_eq!(mouse.state.dialog, Some(Dialog::Settings));
 }
 
 #[test]
@@ -731,7 +748,7 @@ fn the_cost_scale_toggles_by_click_as_s_does() {
     for linear in [true, false] {
         click(&mut mouse, "scale");
         type_keys(&mut keys, "s");
-        assert_eq!(mouse.state.pareto.linear, linear);
+        assert_eq!(!mouse.state.pareto.log, linear);
         assert_eq!(state(&mouse), state(&keys));
     }
 }
@@ -961,32 +978,55 @@ fn commands_opens_the_palette_and_a_result_runs() {
     let (mut mouse, mut keys) = (at(View::Runs), at(View::Runs));
     click(&mut mouse, "nav-commands");
     assert!(press(&mut keys, &ctrl('k')));
-    assert!(mouse.state.palette.is_open() && keys.state.palette.is_open());
+    assert!(mouse.state.ws.palette.is_open() && keys.state.ws.palette.is_open());
     click(
         &mut mouse,
         &format!("palette-row-go:{}", View::Pareto.key()),
     );
     assert_eq!(mouse.state.view, View::Pareto);
-    assert!(!mouse.state.palette.is_open());
+    assert!(!mouse.state.ws.palette.is_open());
+}
+
+#[test]
+fn palette_escape_pops_the_direction_step_before_closing() {
+    let mut rt = at(View::Runs);
+    assert!(press(&mut rt, &ctrl('k')));
+    rt.update(|s, tx| {
+        assert!(s.ws.run_builtin("direction", tx));
+    });
+    rt.frame(DT);
+    assert_eq!(rt.state.ws.palette.breadcrumbs().len(), 1);
+    assert!(press(&mut rt, &key(Key::Escape)));
+    assert!(rt.state.ws.palette.is_open());
+    assert!(rt.state.ws.palette.breadcrumbs().is_empty());
+    assert!(press(&mut rt, &key(Key::Escape)));
+    assert!(!rt.state.ws.palette.is_open());
+    type_keys(&mut rt, ",");
+    assert_eq!(rt.state.dialog, Some(Dialog::Settings));
 }
 
 #[test]
 fn a_press_outside_closes_what_is_open_and_reaches_nothing_under_it() {
-    for over in ["palette", "shortcuts", "new-run"] {
+    for over in ["palette", "shortcuts", "new-run", "settings"] {
         let mut rt = at(View::Runs);
         rt.settle_all();
         rt.frame(DT);
         let (x, y) = rt.find("nav-engines").unwrap();
         rt.update(|s, tx| match over {
-            "palette" => s.palette.open(),
-            "shortcuts" => s.dialog = Some(Dialog::Shortcuts),
+            "palette" => s.ws.palette.open(),
+            "settings" => {
+                s.open_dialog(Dialog::Settings);
+            }
+            "shortcuts" => {
+                s.open_dialog(Dialog::Shortcuts);
+            }
             _ => s.open_new_run(tx),
         });
         rt.frame(DT);
         rt.settle_all();
         rt.frame(DT);
         click_at(&mut rt, x, y);
-        assert!(!rt.state.palette.is_open(), "{over}");
+        assert!(!rt.state.ws.palette.is_open(), "{over}");
         assert_eq!(rt.state.dialog, None, "{over}");
         assert_eq!(rt.state.view, View::Runs, "{over}: the nav was covered");
         // The keyboard is the workspace's again.
@@ -1015,11 +1055,11 @@ fn the_new_run_sheet_is_composed_and_launched_by_click() {
     click(&mut rt, "engine-0");
     click(&mut rt, "attempts-2");
     let n = &rt.state.new_run;
-    assert_eq!((n.harness, n.engine, n.k), (2, 0, 2));
-    let toasts = rt.state.toasts.len();
+    assert_eq!((n.harness, n.engine, n.k.value()), (2, 0, 5.));
+    let toasts = rt.state.ws.toasts.len();
     click(&mut rt, "new-run-launch");
     assert_eq!(rt.state.dialog, None);
-    assert_eq!(rt.state.toasts.len(), toasts + 1);
+    assert_eq!(rt.state.ws.toasts.len(), toasts + 1);
 
     type_keys(&mut rt, "n");
     click(&mut rt, "new-run-cancel");
@@ -1184,7 +1224,7 @@ fn an_empty_bench_offers_a_new_run_and_the_fixture() {
 fn offline_retries_and_loads_the_fixture_by_click() {
     let mut rt = vacant(offline());
     click(&mut rt, "retry-now");
-    assert_eq!(rt.state.toasts.len(), 1);
+    assert_eq!(rt.state.ws.toasts.len(), 1);
     assert!(says(&rt, "Reconnecting to tbd"));
     assert_eq!(
         rt.state.conn,
@@ -1248,6 +1288,31 @@ fn sheet(view: View) -> Rt {
     rt.frame(DT);
     assert_eq!(rt.state.dialog, Some(Dialog::NewRun));
     rt
+}
+
+#[test]
+fn typed_attempts_reach_the_exact_run_spec_and_preview() {
+    for attempts in [2, 8, 16, 64, 999] {
+        let mut rt = sheet(View::Runs);
+        click(&mut rt, "run-k");
+        rt.frame(0.65);
+        rt.update(|s, tx| {
+            assert!(s.new_run.tick(tx), "the click must wake the editor");
+        });
+        rt.frame(DT);
+        rt.frame(DT);
+        assert_eq!(focused(&rt).as_deref(), Some("run-k-input"));
+        type_text(&mut rt, &attempts.to_string());
+        rt.key(key(Key::Enter));
+        rt.frame(DT);
+        assert_eq!(rt.state.new_run.spec().k, attempts);
+        assert!(
+            rt.state
+                .new_run
+                .command()
+                .contains(&format!("-k {attempts} "))
+        );
+    }
 }
 
 fn focused(rt: &Rt) -> Option<String> {
@@ -1520,10 +1585,10 @@ fn the_mod_stack_switches_and_custom_asks_for_its_path() {
     click(&mut rt, "mod-0");
     assert!(!shown(&rt, "new-run-mod-input"));
     assert_eq!(rt.state.new_run.spec().mods, ["none"]);
-    let toasts = rt.state.toasts.len();
+    let toasts = rt.state.ws.toasts.len();
     click(&mut rt, "new-run-launch");
     assert_eq!(rt.state.dialog, None);
-    assert_eq!(rt.state.toasts.len(), toasts + 1);
+    assert_eq!(rt.state.ws.toasts.len(), toasts + 1);
 }
 
 #[test]

@@ -3,6 +3,7 @@
 //! placement, so they always tell the same story.
 
 use crate::app::{Line, State};
+use crate::views::analytics::Options;
 use flate2::{Compression, Crc, write::ZlibEncoder};
 use opentui::prelude::{App, Color, ImageView, Widget};
 use rune_font::{Cmap, FontRef, GlyphScratch, OutlineSink};
@@ -73,6 +74,8 @@ pub(crate) struct Cell {
     pub tasks: BTreeMap<String, Tally>,
     /// Mean over attempts with a recorded cost.
     pub cost: Option<f64>,
+    total_cost: Option<f64>,
+    tokens: f64,
     /// Ascending wall seconds of attempts with recorded timings.
     pub wall: Vec<f64>,
     pub timed_out: usize,
@@ -154,7 +157,7 @@ fn labels(keys: &[Key]) -> Vec<String> {
 }
 
 /// Groups scored trials, best pass rate first, then cheapest.
-pub(crate) fn cells(trials: &[TrialRecord]) -> Vec<Cell> {
+pub(crate) fn group<'a>(trials: impl Iterator<Item = &'a TrialRecord>) -> Vec<Cell> {
     let mut groups: BTreeMap<Key, (Cell, Tally, f64)> = BTreeMap::new();
     for t in trials {
         let Some(passed) = verdict(t) else { continue };
@@ -167,6 +170,7 @@ pub(crate) fn cells(trials: &[TrialRecord]) -> Vec<Cell> {
         let (cell, costed, cost) = groups.entry(key).or_default();
         cell.reference = matches!(t.harness.as_str(), "oracle" | "noop");
         cell.total.add(passed);
+        cell.tokens += t.tokens_in as f64 + t.tokens_out as f64;
         cell.tasks.entry(t.task_id.clone()).or_default().add(passed);
         cell.timed_out += usize::from(t.status == TrialStatus::TimedOut);
         let known = !matches!(t.cost_source.as_str(), "" | "unknown" | "none");
@@ -185,6 +189,7 @@ pub(crate) fn cells(trials: &[TrialRecord]) -> Vec<Cell> {
         .zip(names)
         .map(|((mut cell, costed, cost), label)| {
             cell.label = label;
+            cell.total_cost = (costed.n == cell.total.n).then_some(cost);
             cell.cost = if costed.n > 0 {
                 Some(cost / costed.n as f64)
             } else {
@@ -293,11 +298,86 @@ enum Rank {
     Dominated,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Axis {
+    Cost,
+    Total,
+    Wall,
+    Tokens,
+}
+impl Axis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Cost => "$/task",
+            Self::Total => "total $",
+            Self::Wall => "median wall",
+            Self::Tokens => "tokens/task",
+        }
+    }
+    pub fn value(self, c: &Cell) -> Option<f64> {
+        match self {
+            Self::Cost => c.cost,
+            Self::Total => c.total_cost,
+            Self::Wall => quantile(&c.wall, 0.5),
+            Self::Tokens => (c.tokens > 0.).then_some(c.tokens / c.total.n as f64),
+        }
+    }
+    fn tick(self, v: f64) -> String {
+        match self {
+            Self::Cost | Self::Total => tick_money(v),
+            Self::Wall => duration(v),
+            Self::Tokens if v >= 1000. => format!("{:.1}k", v / 1000.),
+            Self::Tokens => format!("{v:.0}"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Score {
+    One,
+    Any,
+    All,
+}
+impl Score {
+    fn depth(self, cells: &[Cell]) -> u64 {
+        if self == Self::One {
+            return 1;
+        }
+        contestants(cells)
+            .into_iter()
+            .flat_map(|c| c.tasks.values())
+            .map(|t| t.n)
+            .min()
+            .unwrap_or(1)
+    }
+    pub fn label(self, cells: &[Cell]) -> String {
+        let k = self.depth(cells);
+        match self {
+            Self::One => "pass@1".into(),
+            Self::Any => format!("pass@k ({k})"),
+            Self::All => format!("pass^k ({k})"),
+        }
+    }
+    fn value(self, c: &Cell, k: u64) -> f64 {
+        let estimate = if self == Self::All {
+            pass_pow_k
+        } else {
+            pass_at_k
+        };
+        c.tasks
+            .values()
+            .map(|t| estimate(t.n, t.c, k).unwrap_or_default())
+            .sum::<f64>()
+            / c.tasks.len() as f64
+    }
+}
+
 struct Point {
     label: String,
     cost: f64,
     acc: f64,
     rank: Rank,
+    ci: Option<tb_core::Interval>,
 }
 
 struct Scatter {
@@ -305,6 +385,7 @@ struct Scatter {
     points: Vec<Point>,
     hull: Vec<(f64, f64)>,
     log_x: bool,
+    axis: Axis,
     x: (f64, f64),
     y: (f64, f64),
 }
@@ -339,11 +420,11 @@ fn nice_step(span: f64, count: f64) -> f64 {
 }
 
 impl Scatter {
-    fn new(trials: &[TrialRecord]) -> Option<Self> {
-        let cells = cells(trials);
-        let costed: Vec<(&Cell, f64)> = contestants(&cells)
+    fn configured(cells: &[Cell], o: &Options) -> Option<Self> {
+        let k = o.y.depth(cells);
+        let costed: Vec<(&Cell, f64)> = contestants(cells)
             .into_iter()
-            .filter_map(|c| Some((c, c.cost?)))
+            .filter_map(|c| Some((c, o.x.value(c)?)))
             .collect();
         if costed.is_empty() {
             return None;
@@ -353,7 +434,7 @@ impl Scatter {
             .enumerate()
             .map(|(i, (c, cost))| ParetoPoint {
                 id: i.to_string(),
-                accuracy: c.total.rate(),
+                accuracy: o.y.value(c, k),
                 cost_usd: Some(*cost),
                 wall_ms: None,
             })
@@ -370,8 +451,25 @@ impl Scatter {
             .iter()
             .zip(&candidates)
             .map(|((c, cost), candidate)| {
-                let acc = c.total.rate();
+                let acc = candidate.accuracy;
+                // Wilson requires observed binary outcomes, not fractional
+                // estimates from overlapping subsets of uneven attempt sets.
+                let ci = if !o.ci {
+                    None
+                } else if k == 1
+                    && c.tasks
+                        .values()
+                        .all(|t| t.n * c.tasks.len() as u64 == c.total.n)
+                {
+                    Some(tb_core::wilson_ci_95(c.total.c, c.total.n))
+                } else if c.tasks.values().all(|t| t.n == k) {
+                    let n = c.tasks.len() as u64;
+                    Some(tb_core::wilson_ci_95((acc * n as f64).round() as u64, n))
+                } else {
+                    None
+                };
                 Point {
+                    ci,
                     label: c.label.clone(),
                     cost: *cost,
                     acc,
@@ -390,7 +488,7 @@ impl Scatter {
         let min = points.iter().map(|p| p.cost).fold(f64::INFINITY, f64::min);
         let max = points.iter().map(|p| p.cost).fold(0.0, f64::max);
         // A free model has no place on a log axis.
-        let log_x = min > 0.0 && max / min > 20.0;
+        let log_x = min > 0.0 && o.log;
         let x = if log_x {
             (min / 1.4, max * 1.4)
         } else if max > 0.0 {
@@ -398,8 +496,14 @@ impl Scatter {
         } else {
             (0.0, 0.01)
         };
-        let low = points.iter().map(|p| p.acc).fold(1.0, f64::min);
-        let high = points.iter().map(|p| p.acc).fold(0.0, f64::max);
+        let low = points
+            .iter()
+            .map(|p| p.ci.map_or(p.acc, |v| v.low))
+            .fold(1.0, f64::min);
+        let high = points
+            .iter()
+            .map(|p| p.ci.map_or(p.acc, |v| v.high))
+            .fold(0.0, f64::max);
         let mut y = (
             ((low * 10.0 - 0.5).floor() / 10.0).max(0.0),
             ((high * 10.0 + 0.5).ceil() / 10.0).min(1.0),
@@ -412,11 +516,26 @@ impl Scatter {
             };
         }
         Some(Self {
+            axis: o.x,
             points,
             hull,
             log_x,
             x,
             y,
+        })
+    }
+
+    fn title(&self) -> String {
+        format!(
+            "{}{}",
+            self.axis.label(),
+            if self.log_x { ", log" } else { ", linear" }
+        )
+    }
+
+    fn intervals(&self) -> impl Iterator<Item = [(f64, f64); 2]> + '_ {
+        self.points.iter().filter_map(|p| {
+            p.ci.map(|ci| [self.unit(p.cost, ci.low), self.unit(p.cost, ci.high)])
         })
     }
 
@@ -460,7 +579,13 @@ impl Scatter {
         let (lo, hi) = self.x;
         let values: Vec<f64> = if self.log_x {
             let decades = lo.log10().floor() as i32..=hi.log10().ceil() as i32;
-            let mantissas: &[f64] = if hi / lo > 300.0 { &[1.0] } else { &[1.0, 3.0] };
+            let mantissas: &[f64] = if hi / lo > 300.0 {
+                &[1.0]
+            } else if hi / lo < 8. {
+                &[1., 1.5, 2., 3., 5., 7.]
+            } else {
+                &[1.0, 3.0]
+            };
             decades
                 .flat_map(|d| mantissas.iter().map(move |m| m * 10f64.powi(d)))
                 .filter(|v| (lo..=hi).contains(v))
@@ -473,7 +598,7 @@ impl Scatter {
         };
         values
             .into_iter()
-            .map(|v| (self.unit(v, 0.0).0, tick_money(v)))
+            .map(|v| (self.unit(v, 0.0).0, self.axis.tick(v)))
             .collect()
     }
 
@@ -674,21 +799,29 @@ impl Canvas {
 }
 
 /// Pareto scatter as exactly `height` text lines.
-pub(crate) fn pareto_braille(
-    trials: &[TrialRecord],
+pub(crate) fn braille(
+    cells: &[Cell],
+    o: &Options,
     ink: Ink,
     width: usize,
     height: usize,
 ) -> Vec<Line> {
     const GUTTER: usize = 6;
     let height = height.max(4);
-    let Some(s) = Scatter::new(trials) else {
+    let Some(s) = Scatter::configured(cells, o) else {
         let mut out = vec![Vec::new(); height];
-        out[height / 2] = vec![(format!("  {}", empty_reason(trials)), ink.muted)];
+        out[height / 2] = vec![(empty_reason(cells, o), ink.muted)];
         return out;
     };
     let mut canvas = Canvas::new(width.saturating_sub(GUTTER).max(12), height - 1);
     let path = s.path();
+    let mut faint = ink.muted;
+    faint.r = faint.r.midpoint(ink.bg.r);
+    faint.g = faint.g.midpoint(ink.bg.g);
+    faint.b = faint.b.midpoint(ink.bg.b);
+    for [a, b] in s.intervals() {
+        canvas.stroke(a, b, faint);
+    }
     for w in path.windows(2) {
         canvas.stroke(w[0], w[1], ink.accent);
     }
@@ -760,7 +893,7 @@ pub(crate) fn pareto_braille(
         })
         .collect();
 
-    let title = if s.log_x { "$/task, log" } else { "$/task" };
+    let title = &s.title();
     let mut axis = vec![' '; canvas.cols];
     let mut put = |at: usize, text: &str| {
         let end = at + text.chars().count();
@@ -798,11 +931,11 @@ pub(crate) fn clip_text(text: &str, max: usize) -> String {
     out
 }
 
-fn empty_reason(trials: &[TrialRecord]) -> &'static str {
-    if trials.iter().any(|t| verdict(t).is_some()) {
-        "no cost data"
+fn empty_reason(cells: &[Cell], o: &Options) -> String {
+    if !cells.is_empty() {
+        format!("no {} data", o.x.label())
     } else {
-        "no scored trials yet"
+        "no scored trials yet".into()
     }
 }
 
@@ -1068,13 +1201,13 @@ fn text_width(size: f64, text: &str) -> f64 {
 }
 
 /// Pareto scatter as an RGBA PNG of exactly `width` × `height` (at least 160 × 96).
-pub(crate) fn pareto_png(trials: &[TrialRecord], ink: Ink, width: usize, height: usize) -> Vec<u8> {
+fn raster(cells: &[Cell], o: &Options, ink: Ink, width: usize, height: usize) -> Vec<u8> {
     let (w, h) = (width.max(160), height.max(96));
     let mut img = Raster::new(w, h, ink.bg);
     let (wf, hf) = (w as f64, h as f64);
     let size = (hf / 18.0).min(wf / 44.0).clamp(11.0, 30.0).round();
-    let Some(s) = Scatter::new(trials) else {
-        let text = empty_reason(trials);
+    let Some(s) = Scatter::configured(cells, o) else {
+        let text = &empty_reason(cells, o);
         let x = ((wf - text_width(size, text)) / 2.0).max(size);
         img.text(x, (hf - size) / 2.0, size, text, ink.muted);
         return img.png();
@@ -1090,13 +1223,13 @@ pub(crate) fn pareto_png(trials: &[TrialRecord], ink: Ink, width: usize, height:
     let at = |(x, y): (f64, f64)| (plot.x + x * plot.w, plot.y + y * plot.h);
     let hair = (size / 16.0).max(1.0);
 
-    img.text(size * 0.5, 0.0, size, "pass rate", ink.muted);
+    img.text(size * 0.5, 0.0, size, &o.y.label(cells), ink.muted);
     for (y, label) in s.y_ticks((plot.h / size / 3.0).clamp(2.0, 5.0)) {
         let y = at((0.0, y)).1;
         let x = plot.x - size * 0.6 - text_width(size, &label);
         img.text(x, y - line / 2.0, size, &label, ink.muted);
     }
-    let title = if s.log_x { "$/task, log" } else { "$/task" };
+    let title = &s.title();
     let base = plot.y + plot.h;
     let title_x = wf - size - text_width(size, title);
     img.text(title_x, base + size * 0.35, size, title, ink.muted);
@@ -1112,6 +1245,9 @@ pub(crate) fn pareto_png(trials: &[TrialRecord], ink: Ink, width: usize, height:
     }
 
     let path: Vec<(f64, f64)> = s.path().into_iter().map(at).collect();
+    for pair in s.intervals() {
+        img.stroke(&pair.map(at), hair, ink.muted, 0.42);
+    }
     img.stroke(&path, (size / 7.0).max(1.5), ink.accent, 0.9);
 
     let marks: Vec<(f64, f64)> = s.points.iter().map(|p| at(s.unit(p.cost, p.acc))).collect();
@@ -1174,7 +1310,8 @@ pub(crate) fn pareto_png(trials: &[TrialRecord], ink: Ink, width: usize, height:
 
 /// Pareto chart of the selected run for a Kitty `ImageView`.
 pub(crate) fn png(s: &State, width: usize, height: usize) -> Vec<u8> {
-    pareto_png(s.trials(), Ink::of(s), width, height)
+    let (cells, _) = s.plot.cells(s.trials(), &s.data.suites);
+    raster(&cells, &s.plot, Ink::of(s), width, height)
 }
 
 /// Device pixels behind an image slot, so the PNG maps 1:1 with no resampling.
@@ -1199,6 +1336,18 @@ pub(crate) fn pixel_size(app: &App, img: &ImageView) -> (usize, usize) {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    fn cells(trials: &[TrialRecord]) -> Vec<Cell> {
+        group(trials.iter())
+    }
+    impl Scatter {
+        fn new(trials: &[TrialRecord]) -> Option<Self> {
+            Self::configured(&cells(trials), &Options::default())
+        }
+    }
+    fn pareto_braille(t: &[TrialRecord], ink: Ink, w: usize, h: usize) -> Vec<Line> {
+        braille(&cells(t), &Options::default(), ink, w, h)
+    }
 
     pub(crate) const INK: Ink = Ink {
         bg: Color::hex(0x101315),
@@ -1274,6 +1423,39 @@ pub(crate) mod tests {
         for p in s.path() {
             assert!((0.0..=1.0).contains(&p.0) && (0.0..=1.0).contains(&p.1));
         }
+    }
+
+    #[test]
+    fn axes_use_observed_totals_and_common_attempt_depth() {
+        let mut trials = model("a", 6, 0.5);
+        for t in &mut trials {
+            t.tokens_in = 123;
+            t.tokens_out = 17;
+        }
+        let group = cells(&trials);
+        let c = &group[0];
+        assert_eq!(Axis::Cost.value(c), Some(0.5));
+        assert_eq!(Axis::Total.value(c), Some(5.));
+        assert_eq!(Axis::Wall.value(c), Some(51.));
+        assert_eq!(Axis::Tokens.value(c), Some(140.));
+        assert_eq!(Score::Any.depth(&group), 5);
+        assert_eq!(Score::Any.value(c, 5), 1.);
+        assert_eq!(Score::All.value(c, 5), 0.);
+        trials.push(trial("b", "sys/a", true, 0.));
+        let group = cells(&trials);
+        assert_eq!(Score::All.depth(&group), 1);
+        let mut opts = Options::default();
+        let plot = Scatter::configured(&group, &opts).unwrap();
+        assert!(!plot.log_x);
+        assert!(plot.intervals().count() > 0);
+        opts.ci = false;
+        assert_eq!(
+            Scatter::configured(&group, &opts)
+                .unwrap()
+                .intervals()
+                .count(),
+            0
+        );
     }
 
     #[test]
@@ -1405,7 +1587,7 @@ pub(crate) mod tests {
     fn png_is_well_formed() {
         assert!(FACE.is_some());
         for (trials, w, h) in [(field(), 1200, 520), (vec![], 640, 200), (field(), 1, 1)] {
-            let png = pareto_png(&trials, INK, w, h);
+            let png = raster(&cells(&trials), &Options::default(), INK, w, h);
             assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
             let word = |at: usize| u32::from_be_bytes(png[at..at + 4].try_into().unwrap()) as usize;
             let (w, h) = (w.max(160), h.max(96));

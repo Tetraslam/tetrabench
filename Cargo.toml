@@ -32,7 +32,7 @@ tb-tui = { path = "crates/tb-tui" }
 # Native GPU desktop UI (exact rev used by ~/Programming/rune-ui & runefin)
 rune-ui = { path = "../rune-ui/crates/rune-ui" }
 rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["tooling", "png", "jpeg", "webp", "embedded-fonts", "desktop-shell", "virtual-list", "text-edit", "text-selection", "layer-effects", "animated", "icons", "svg", "svg-raster", "a11y-tree", "accessibility", "retained-paint", "partial-damage", "cpu-boot", "wayland-csd-frame", "wayland-csd-title", "x11"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["extra-widgets"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["extra-widgets", "table", "menu"] }
 
 # Native TUI (same version as ~/Programming/runs)
 opentui = { version = "=0.9.17", features = ["tokio"] }

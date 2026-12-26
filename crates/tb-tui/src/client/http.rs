@@ -14,8 +14,6 @@ const TIMEOUT: Duration = Duration::from_secs(10);
 /// The first mining pass reads the whole OpenCode database.
 const MINE_TIMEOUT: Duration = Duration::from_secs(60);
 const PAGE: usize = 1000;
-/// Few enough to leave room for tasks in the same view.
-const MAX_SESSIONS: usize = 5;
 
 #[derive(Clone)]
 pub(super) struct Daemon {
@@ -119,11 +117,70 @@ impl Daemon {
         Ok(data)
     }
 
-    pub(super) async fn sessions(&self) -> Result<Vec<MineSessionSummary>> {
-        let path = format!("/api/mine/sessions?limit={MAX_SESSIONS}");
-        let mut sessions: Vec<MineSessionSummary> = self.get(&path, MINE_TIMEOUT).await?;
-        sessions.truncate(MAX_SESSIONS);
-        Ok(sessions)
+    pub(super) async fn sessions(
+        &self,
+        query: &tb_core::MineSessionsQuery,
+    ) -> Result<Vec<MineSessionSummary>> {
+        let response = self
+            .client
+            .get(format!("{}/api/mine/sessions", self.base))
+            .query(query)
+            .timeout(MINE_TIMEOUT)
+            .send()
+            .await?;
+        Ok(ok(response).await?.json().await?)
+    }
+
+    pub(super) async fn draft(&self, request: &tb_core::MineDraftRequest) -> Result<String> {
+        let response = self
+            .client
+            .post(format!("{}/api/mine/draft", self.base))
+            .json(request)
+            .timeout(MINE_TIMEOUT)
+            .send()
+            .await?;
+        let draft: tb_core::MineDraftResponse = ok(response).await?.json().await?;
+        let mut text = format!("Drafted {}", draft.task_dir.display());
+        if let Some(warning) = draft.warnings.first() {
+            text.push_str(&format!(" · {warning}"));
+        }
+        Ok(text)
+    }
+
+    pub(super) async fn check(&self, request: &tb_core::CheckTasksRequest) -> Result<String> {
+        // The daemon owns sandbox timeouts. Disconnecting cancels audits in progress.
+        let response = self
+            .client
+            .post(format!("{}/api/tasks/check", self.base))
+            .json(request)
+            .send()
+            .await?;
+        let results: tb_core::CheckTasksResponse = ok(response).await?.json().await?;
+        let [task] = results.as_slice() else {
+            bail!("expected one task, got {}", results.len());
+        };
+        if let Some(issue) = task.validation.errors.first() {
+            return Ok(format!("{} · {}", task.task_id, issue));
+        }
+        ensure!(task.validation.valid, "{} failed validation", task.task_id);
+        let mut text = format!("{} · lint OK", task.task_id);
+        for (label, requested, score) in [
+            ("oracle", request.oracle, task.oracle_reward),
+            ("noop", request.noop, task.noop_reward),
+        ] {
+            if requested {
+                let value = score.map_or_else(|| "missing".into(), |v| v.to_string());
+                text.push_str(&format!(" · {label} {value}"));
+            }
+        }
+        if !task.mutant_rewards.is_empty() {
+            let rejected = task.mutant_rewards.values().filter(|&&v| v == 0.).count();
+            text.push_str(&format!(
+                " · {rejected}/{} mutants rejected",
+                task.mutant_rewards.len()
+            ));
+        }
+        Ok(text)
     }
 
     pub(super) async fn trace(&self, trial_id: &str) -> Result<Trace> {

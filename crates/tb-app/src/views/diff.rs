@@ -1,13 +1,19 @@
 //! Run Diff Lab: a baseline and a candidate, task by task. Did B regress, is it more than
 //! noise, and which tasks flipped.
 
+mod estimate;
+use estimate::{Estimate, Metric};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::rc::Rc;
 
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, text};
-use rune_ui::{EmptyState, Paint, icons, interact, ornament};
-use tb_core::{GateResult, PairedBootstrap, RunDiff, TaskDiff, TaskFlip, TaskOutcome, TrialStatus};
+use rune_ui::{
+    EmptyState, Paint, Picker, PickerOption, PickerState, ScrubNumber, Segmented, icons, interact,
+    ornament,
+};
+use tb_core::{GateResult, RunDiff, TaskDiff, TaskFlip, TaskOutcome, TrialStatus};
 
 use super::Hint;
 use crate::app::{App, Press};
@@ -15,7 +21,38 @@ use crate::data::{Dataset, Run, Trial};
 use crate::theme::verdict;
 use crate::ui::{self, PAD};
 
-const RESAMPLES: usize = 10_000;
+const SCRUB: &str = "diff-samples";
+const LEVELS: [usize; 3] = [90, 95, 99];
+struct Controls {
+    pickers: [PickerState; 2],
+    samples: ScrubNumber,
+    confidence: usize,
+    metric: Metric,
+    filter: usize,
+}
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            pickers: Default::default(),
+            samples: ScrubNumber::new(10_000., 1_000., 50_000., 250.)
+                .expect("valid bootstrap range")
+                .decimals(0),
+            confidence: 1,
+            metric: Metric::Rate,
+            filter: 0,
+        }
+    }
+}
+impl Controls {
+    fn visible(&self, g: usize) -> bool {
+        match self.filter {
+            0 => true,
+            1 => g < 2,
+            n => n == g + 2,
+        }
+    }
+}
+
 /// Fixed, so the same pair of runs always reads the same interval.
 const SEED: u64 = 0x7e7a_be7c;
 
@@ -54,19 +91,25 @@ enum Open {
 struct PairKey {
     a: String,
     b: String,
-    scored: (usize, usize),
+    observations: (u64, u64),
+    samples: usize,
+    level: usize,
+    metric: Metric,
 }
 
 /// One computed comparison, with its tasks in the order the table lists them.
 struct Lab {
     key: PairKey,
     diff: RunDiff,
+    estimate: Estimate,
     groups: [Vec<usize>; 3],
 }
 
 impl Lab {
     fn compute(key: PairKey, a: &Run, b: &Run) -> Self {
-        let diff = RunDiff::compute(&a.records(), &b.records(), RESAMPLES, SEED);
+        // Build the task pairs once. Only bootstrap the selected metric.
+        let diff = RunDiff::compute(&a.records(), &b.records(), 0, SEED);
+        let estimate = Estimate::compute(a, b, &diff, key.metric, key.samples, key.level);
         let mut groups: [Vec<usize>; 3] = Default::default();
         for (i, t) in diff.tasks.iter().enumerate() {
             groups[match t.flip {
@@ -89,7 +132,12 @@ impl Lab {
                 .get(i)
                 .is_some_and(|t| t.flip == TaskFlip::UnchangedPass)
         });
-        Self { key, diff, groups }
+        Self {
+            key,
+            diff,
+            groups,
+            estimate,
+        }
     }
 
     fn group(&self, g: usize) -> impl Iterator<Item = &str> {
@@ -101,9 +149,12 @@ impl Lab {
 
     /// Where the cursor can stand, top to bottom: the flips, the unchanged tasks' summary row,
     /// and those tasks themselves while it is open.
-    fn stops(&self, unchanged: bool) -> Vec<&str> {
-        let mut out: Vec<&str> = self.group(0).chain(self.group(1)).collect();
-        if !self.groups[2].is_empty() {
+    fn stops(&self, unchanged: bool, controls: &Controls) -> Vec<&str> {
+        let mut out: Vec<&str> = (0..2)
+            .filter(|&g| controls.visible(g))
+            .flat_map(|g| self.group(g))
+            .collect();
+        if controls.visible(2) && !self.groups[2].is_empty() {
             out.push(UNCHANGED);
             if unchanged {
                 out.extend(self.group(2));
@@ -122,6 +173,7 @@ impl Lab {
 
 #[derive(Default)]
 pub struct State {
+    controls: Controls,
     pub a: usize,
     pub b: usize,
     /// The pair was chosen, by hand or by `settle`, rather than being the default.
@@ -138,6 +190,10 @@ pub struct State {
 }
 
 impl State {
+    pub fn tick(&mut self, tx: &mut Tx) -> bool {
+        rune_ui::Tickable::tick(&mut self.controls.samples, tx.clock(), tx)
+    }
+
     pub fn set(&mut self, a: usize, b: usize) {
         self.a = a;
         self.b = b;
@@ -149,7 +205,7 @@ impl State {
     }
 
     fn stops<'a>(&self, lab: &'a Lab) -> Vec<&'a str> {
-        lab.stops(self.unchanged)
+        lab.stops(self.unchanged, &self.controls)
     }
 
     fn cursor<'a>(&self, lab: &'a Lab) -> Option<&'a str> {
@@ -163,7 +219,7 @@ impl State {
 
     fn opened<'a>(&'a self, lab: &'a Lab) -> Option<&'a str> {
         match &self.open {
-            Open::Auto => lab.first_regression(),
+            Open::Auto => lab.first_regression().filter(|_| self.controls.visible(0)),
             Open::None => None,
             Open::Task(t) => Some(t),
         }
@@ -181,11 +237,38 @@ fn pair(s: &App) -> Option<(&Run, &Run)> {
 /// The comparison on screen, computed once per pair and per newly scored trial.
 fn lab(s: &App) -> Option<Rc<Lab>> {
     let (a, b) = pair(s)?;
-    let scored = |r: &Run| r.trials.iter().filter(|t| t.scored()).count();
+    let observations = |r: &Run| {
+        let mut hash = DefaultHasher::new();
+        for t in &r.trials {
+            (
+                &t.rec.task_id,
+                t.scored(),
+                t.passed(),
+                t.wall_ms(),
+                t.rec.cost_usd.to_bits(),
+            )
+                .hash(&mut hash);
+        }
+        hash.finish()
+    };
+    let controls = &s.diff.controls;
+    // Drag previews update the field, not a 50,000-sample calculation per frame.
+    let samples = if controls.samples.is_busy() {
+        s.diff
+            .cache
+            .borrow()
+            .as_ref()
+            .map_or(10_000, |lab| lab.key.samples)
+    } else {
+        controls.samples.value().round() as usize
+    };
     let key = PairKey {
         a: a.id.clone(),
         b: b.id.clone(),
-        scored: (scored(a), scored(b)),
+        observations: (observations(a), observations(b)),
+        samples,
+        level: LEVELS[controls.confidence],
+        metric: controls.metric,
     };
     if let Some(hit) = s.diff.cache.borrow().as_ref().filter(|l| l.key == key) {
         return Some(hit.clone());
@@ -296,6 +379,10 @@ fn open_side(s: &mut App, task: &str, candidate: bool, tx: &mut Tx) {
 }
 
 pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
+    if s.diff.controls.pickers.iter().any(PickerState::is_open) || s.diff.controls.samples.is_busy()
+    {
+        return false;
+    }
     let Some(lab) = lab(s).filter(|_| s.data.runs.len() > 1) else {
         return false;
     };
@@ -384,9 +471,10 @@ pub fn view(s: &App, p: Paint) -> El {
     let (Some((a, b)), Some(lab), true) = (pair(s), lab(s), two) else {
         return page.child(centred(needs_two(p)));
     };
-    let pair = pair_bar(s, p, a, b);
+    let mut layer = Vec::new();
+    let pair = pair_bar(s, p, a, b, &mut layer);
     if lab.diff.tasks.is_empty() {
-        return page.child(pair).child(centred(
+        return page.child(pair).children(layer).child(centred(
             EmptyState::new("diff-disjoint", &icons::LAYOUT_RIGHT, "No shared tasks")
                 .description(format!(
                     "{} scored {} tasks and {} scored {}, with none in common. Press a or b to pick another run.",
@@ -405,13 +493,15 @@ pub fn view(s: &App, p: Paint) -> El {
             .px(PAD)
             .py(12.0)
             .gap(6.0)
-            .child(finding(p, a, b, &lab.diff))
-            .child(deltas(s, p, a, b, &lab.diff)),
+            .child(finding(p, a, b, &lab))
+            .child(deltas(s, p, a, b, &lab)),
     )
     .child(ui::hrule(p))
     .child(pair)
     .child(ui::hrule(p))
+    .child(controls(s, p))
     .child(table(s, p, a, b, &lab))
+    .children(layer)
 }
 
 fn centred(inner: El) -> El {
@@ -427,7 +517,105 @@ fn needs_two(p: Paint) -> El {
 
 // ---- the pair ----------------------------------------------------------------------------
 
-fn pair_bar(s: &App, p: Paint, a: &Run, b: &Run) -> El {
+fn controls(s: &App, p: Paint) -> El {
+    let c = &s.diff.controls;
+    let values = row()
+        .center_y()
+        .gap(10.)
+        .child(
+            Segmented::new(
+                "diff-metric",
+                &["Rate", "Cost", "Wall"],
+                Some(c.metric as usize),
+            )
+            .label("Bootstrap metric")
+            .compact(true)
+            .on_pick(|s: &mut App, i, _| s.diff.controls.metric = Metric::ALL[i])
+            .build(p),
+        )
+        .child(ui::word(p, "Samples", p.muted()))
+        .child(
+            c.samples
+                .build(p, SCRUB, "Bootstrap samples", |s: &mut App| {
+                    &mut s.diff.controls.samples
+                })
+                .w(92.),
+        )
+        .child(
+            Segmented::new("diff-ci", &["90%", "95%", "99%"], Some(c.confidence))
+                .label("Confidence level")
+                .compact(true)
+                .on_pick(|s: &mut App, i, _| s.diff.controls.confidence = i)
+                .build(p),
+        );
+    let filters = Segmented::new(
+        "diff-filter",
+        &["All", "Flips", "Regressed", "Improved", "Unchanged"],
+        Some(c.filter),
+    )
+    .compact(true)
+    .label("Show tasks")
+    .on_pick(|s: &mut App, i, tx| {
+        s.diff.controls.filter = i;
+        s.diff.cursor = None;
+        s.diff.open = Open::Auto;
+        s.diff.unchanged = i == 4;
+        tx.instant();
+    })
+    .build(p);
+    let bar = if s.pane_w() < 1000. {
+        col().gap(5.)
+    } else {
+        row().center_y().gap(18.)
+    };
+    bar.key("diff-controls")
+        .w_full()
+        .px(PAD)
+        .py(6.)
+        .child(values)
+        .child(filters)
+}
+
+fn pair_bar(s: &App, p: Paint, a: &Run, b: &Run, layer: &mut Vec<El>) -> El {
+    let options: Vec<_> = s
+        .data
+        .runs
+        .iter()
+        .map(|r| PickerOption::new(&r.id, &r.id).detail(&r.name))
+        .collect();
+    let mut pick = |i: usize, r: &Run| {
+        Picker::new(
+            format!("run-{i}"),
+            &options,
+            Some(&r.id),
+            &s.diff.controls.pickers[i],
+            move |s: &mut App| &mut s.diff.controls.pickers[i],
+        )
+        .label(if i == 0 {
+            "Baseline run"
+        } else {
+            "Candidate run"
+        })
+        .min_width(300.)
+        .on_choose(move |s, id, _| {
+            if let Some(index) = s.data.run_index(id) {
+                if i == 0 {
+                    s.diff.set(index, s.diff.b);
+                } else {
+                    s.diff.set(s.diff.a, index);
+                }
+            }
+        })
+        .build(p, layer)
+    };
+    let picker = |trigger: El| {
+        row()
+            .center_y()
+            .pl(PAD - 10.)
+            .shrink()
+            .min_w(0.)
+            .child(trigger.shrink().min_w(0.))
+    };
     let mid = ui::tactile(row(), p)
         .key("swap")
         .role("button")
@@ -442,8 +630,10 @@ fn pair_bar(s: &App, p: Paint, a: &Run, b: &Run) -> El {
         .w_full()
         .h(44.0)
         .items_stretch()
+        .child(picker(pick(0, a)))
         .child(slot(s, p, a, false))
         .child(mid)
+        .child(picker(pick(1, b)))
         .child(slot(s, p, b, true))
 }
 
@@ -499,37 +689,19 @@ fn slot(s: &App, p: Paint, run: &Run, candidate: bool) -> El {
             p.muted(),
         ));
     }
-    slot.child(
-        ui::word(p, &run.id, p.muted())
-            .truncate()
-            .shrink()
-            .min_w(0.0),
-    )
-    .child(name)
-    .child(text(rate).font(ui::fig(p, 14.0)).color(p.text()).nowrap())
+    slot.child(name)
+        .child(text(rate).font(ui::fig(p, 14.0)).color(p.text()).nowrap())
 }
 
 // ---- the finding -------------------------------------------------------------------------
-
-/// Which way an interval clears zero, if it does.
-fn clears_zero(b: &PairedBootstrap) -> Option<bool> {
-    if b.n_pairs == 0 {
-        None
-    } else if b.ci95.low > 0.0 {
-        Some(true)
-    } else if b.ci95.high < 0.0 {
-        Some(false)
-    } else {
-        None
-    }
-}
 
 fn plural(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// The flips in words, and whether the overall change is more than noise.
-fn finding_copy(d: &RunDiff) -> (String, &'static str) {
+fn finding_copy(lab: &Lab) -> (String, &'static str) {
+    let d = &lab.diff;
     let flips = match (d.regressions, d.improvements) {
         (0, 0) => "No task flipped".to_owned(),
         (r, 0) => format!("B regressed on {}", plural(r, "task", "tasks")),
@@ -539,27 +711,32 @@ fn finding_copy(d: &RunDiff) -> (String, &'static str) {
             plural(r, "task", "tasks")
         ),
     };
-    let still = d.pass_rate.delta.abs() < 1e-9;
-    let weight = match clears_zero(&d.pass_rate) {
-        _ if still => "The overall pass rate did not move.",
-        None => "The overall change is within noise.",
-        Some(_) if d.pass_rate.p_value >= 0.05 => {
-            "Borderline: the interval excludes zero, the p-value does not agree."
+    let e = &lab.estimate;
+    let weight = if e.delta.abs() < 1e-9 {
+        "No change in the selected metric."
+    } else if !e.significant() {
+        "The overall change is within noise."
+    } else {
+        match (e.metric, e.delta > 0.) {
+            (Metric::Rate, true) => "Pass rate increased significantly.",
+            (Metric::Rate, false) => "Pass rate decreased significantly.",
+            (Metric::Cost, true) => "Cost per task increased significantly.",
+            (Metric::Cost, false) => "Cost per task decreased significantly.",
+            (Metric::Wall, true) => "Wall time increased significantly.",
+            (Metric::Wall, false) => "Wall time decreased significantly.",
         }
-        Some(true) => "The overall gain is significant.",
-        Some(false) => "The overall drop is significant.",
     };
     (flips, weight)
 }
 
-fn finding(p: Paint, a: &Run, b: &Run, d: &RunDiff) -> El {
+fn finding(p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
     let (head, note) = if a.id == b.id {
         (
             "A and B are the same run".to_owned(),
             "Every delta is zero. Press a or b to pick another.",
         )
     } else {
-        finding_copy(d)
+        finding_copy(lab)
     };
     row()
         .key("finding")
@@ -633,22 +810,26 @@ fn costs(a: &Run, b: &Run, d: &RunDiff) -> (f64, f64) {
     )
 }
 
-fn deltas(s: &App, p: Paint, a: &Run, b: &Run, d: &RunDiff) -> El {
+fn deltas(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
+    let d = &lab.diff;
     let v = verdict(p);
-    let boot = &d.pass_rate;
-    let ink = match clears_zero(boot) {
-        Some(true) => v.pass,
-        Some(false) => v.fail,
-        None => p.text(),
+    let e = &lab.estimate;
+    let ink = if !e.significant() {
+        p.text()
+    } else if (e.delta > 0.) == (e.metric == Metric::Rate) {
+        v.pass
+    } else {
+        v.fail
     };
     let (cost_a, cost_b) = costs(a, b, d);
-    let rate = format!("pass rate {} pts", signed(boot.delta * 100.0, 1));
+    let rate = format!("pass rate {}", Metric::Rate.format(d.pass_rate.delta));
     let ci = format!(
-        "paired 95% CI [{}, {}]",
-        signed(boot.ci95.low * 100.0, 1),
-        signed(boot.ci95.high * 100.0, 1)
+        "paired {}% CI [{}, {}]",
+        e.level,
+        e.metric.format(e.ci.low),
+        e.metric.format(e.ci.high)
     );
-    let prob = p_copy(boot.p_value);
+    let prob = p_copy(e.p);
     let probability = if prob.starts_with('<') {
         format!("p {prob}")
     } else {
@@ -664,14 +845,20 @@ fn deltas(s: &App, p: Paint, a: &Run, b: &Run, d: &RunDiff) -> El {
             .color(color)
             .nowrap()
     };
+    let (primary, other) = match e.metric {
+        Metric::Rate => (rate, [cost, wall]),
+        Metric::Cost => (cost, [rate, wall]),
+        Metric::Wall => (wall, [rate, cost]),
+    };
     let stats = line()
-        .child(metric("d-rate", rate, ink))
+        .child(metric("d-primary", primary, ink))
         .child(metric("d-ci", ci, p.muted()))
         .child(metric("d-p", probability, p.muted()));
+    let [first, second] = other;
     let resources = line()
-        .child(metric("d-cost", cost, p.muted()))
-        .child(metric("d-wall", wall, p.muted()));
-    let strip = if s.pane_w() < 800.0 {
+        .child(metric("d-first", first, p.muted()))
+        .child(metric("d-second", second, p.muted()));
+    let strip = if s.pane_w() < 900.0 {
         col().gap(4.0)
     } else {
         line()
@@ -718,7 +905,7 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
         .into_iter()
         .enumerate()
     {
-        if lab.groups[g].is_empty() {
+        if !s.diff.controls.visible(g) || lab.groups[g].is_empty() {
             continue;
         }
         let what = if g == 2 {
@@ -764,7 +951,7 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
         ("ONLY IN A", a, &d.only_in_a),
         ("ONLY IN B", b, &d.only_in_b),
     ] {
-        if ids.is_empty() {
+        if s.diff.controls.filter != 0 || ids.is_empty() {
             continue;
         }
         list = list.child(group_head(p, name, "not compared", ids.len()));
@@ -775,12 +962,24 @@ fn table(s: &App, p: Paint, a: &Run, b: &Run, lab: &Lab) -> El {
             list = list.child(lone_row(p, run, id, name == "ONLY IN B"));
         }
     }
-    let foot = if folded.is_some() { GROUP_H } else { 0.0 };
-    let room = s.diff.table_h - HEAD_H - 1.0 - foot;
-    let mut gap = 0.0;
+    if at == 0. && folded.is_none() {
+        list = list.child(row().px(PAD).py(12.).child(ui::word(
+            p,
+            "No tasks match this filter.",
+            p.muted(),
+        )));
+    }
+    // Keep a gutter above the pinned summary even on the first frame, before
+    // the table and the open inspection have reported their measured heights.
+    let (foot, mut gap) = if folded.is_some() {
+        (GROUP_H, 8.0)
+    } else {
+        (0.0, 0.0)
+    };
+    let room = s.diff.table_h - HEAD_H - p.hair.max(0.5) - foot - gap;
     if room > 0.0 && at > room {
         let shown = ui::whole_rows(&feet, flowing.clone(), room);
-        gap = room - shown;
+        gap += room - shown;
         list = list.h(shown);
         if flowing.contains(&room) {
             list = list.scroll_edge_fade(FLIP_H);
@@ -1030,10 +1229,44 @@ fn attempt<'a>(run: &'a Run, task: &str) -> Option<&'a Trial> {
     run.representative(task).and_then(|i| run.trials.get(i))
 }
 
+fn patch_body(diff: &str) -> (&str, &str) {
+    diff.split_once("\n@@ ")
+        .and_then(|(header, _)| {
+            let path = header.lines().last()?.strip_prefix("+++ ")?;
+            Some((
+                path.strip_prefix("b/").unwrap_or(path),
+                &diff[header.len() + 1..],
+            ))
+        })
+        .unwrap_or(("workspace diff", diff))
+}
+
+// Keep the first different source line aligned. Hunk counts and offsets
+// often differ even when both solutions share the same opening lines.
+fn preview_start(a: &str, b: &str, compact: bool) -> usize {
+    let (left, a) = patch_body(a);
+    let (right, b) = patch_body(b);
+    if left != right || a == b {
+        return 0;
+    }
+    let same = a
+        .lines()
+        .zip(b.lines())
+        .take_while(|(l, r)| l == r || (l.starts_with("@@ ") && r.starts_with("@@ ")))
+        .count();
+    let context = if compact { 0 } else { DIFF_LINES / 2 };
+    same.saturating_sub(context)
+        .min(a.lines().count().min(b.lines().count()).saturating_sub(1))
+}
+
 fn inspection(s: &App, p: Paint, a: &Run, b: &Run, task: &str) -> El {
-    let gates = paired_gates(attempt(a, task), attempt(b, task));
-    let left = side(s, p, a, task, &gates, false);
-    let right = side(s, p, b, task, &gates, true);
+    let (ta, tb) = (attempt(a, task), attempt(b, task));
+    let gates = paired_gates(ta, tb);
+    let skip = ta.zip(tb).map_or(0, |(l, r)| {
+        preview_start(&l.diff, &r.diff, s.pane_h() < 720.)
+    });
+    let left = side(s, p, a, task, &gates, false, skip);
+    let right = side(s, p, b, task, &gates, true, skip);
     let rule = || ui::vrule(p);
     let panel = if s.pane_w() < SIDE_BY_SIDE_AT {
         col()
@@ -1079,7 +1312,15 @@ fn verdict_word(t: &Trial) -> &'static str {
 }
 
 /// One side of the comparison: how its attempt went, and what it changed.
-fn side(s: &App, p: Paint, run: &Run, task: &str, pairs: &Gates, candidate: bool) -> (El, El) {
+fn side(
+    s: &App,
+    p: Paint,
+    run: &Run,
+    task: &str,
+    pairs: &Gates,
+    candidate: bool,
+    skip: usize,
+) -> (El, El) {
     let name = if candidate { "B" } else { "A" };
     let body = col().key(format!("side-{name}")).min_w(0.0).gap(4.0);
     let Some(t) = attempt(run, task) else {
@@ -1194,29 +1435,10 @@ fn side(s: &App, p: Paint, run: &Run, task: &str, pairs: &Gates, candidate: bool
     let changes = if t.diff.is_empty() {
         changes.child(ui::word(p, "workspace unchanged", p.muted()))
     } else {
-        // Start at the hunk rather than spending the preview on git headers.
-        let (file, patch) = t
-            .diff
-            .split_once("\n@@ ")
-            .and_then(|(header, _)| {
-                let path = header.lines().last()?.strip_prefix("+++ ")?;
-                Some((
-                    path.strip_prefix("b/").unwrap_or(path),
-                    &t.diff[header.len() + 1..],
-                ))
-            })
-            .unwrap_or(("workspace diff", &t.diff));
-        let (patch, lines) = if compact && patch.starts_with("@@ ") {
-            // Keep the next flip in view, even with several lines of context.
-            let start = patch
-                .match_indices('\n')
-                .map(|(i, _)| i + 1)
-                .find(|&i| patch[i..].starts_with(['+', '-']))
-                .unwrap_or(0);
-            (&patch[start..], 3)
-        } else {
-            (patch, DIFF_LINES)
-        };
+        let (file, body) = patch_body(&t.diff);
+        let start: usize = body.split_inclusive('\n').take(skip).map(str::len).sum();
+        let patch = &body[start..];
+        let lines = if compact { 3 } else { DIFF_LINES };
         changes
             .child(
                 row()
@@ -1284,6 +1506,88 @@ mod tests {
     }
 
     #[test]
+    fn patch_previews_show_the_differing_write_before_the_fold() {
+        let s = App::demo();
+        let (a, b) = pair(&s).unwrap();
+        let task = "wal-mvcc-crash-recovery";
+        let left = &attempt(a, task).unwrap().diff;
+        let right = &attempt(b, task).unwrap().diff;
+        for (compact, count) in [(true, 3), (false, DIFF_LINES)] {
+            let start = preview_start(left, right, compact);
+            assert!(
+                patch_body(left)
+                    .1
+                    .lines()
+                    .skip(start)
+                    .take(count)
+                    .any(|l| l.contains("os.fsync"))
+            );
+            assert!(
+                patch_body(right)
+                    .1
+                    .lines()
+                    .skip(start)
+                    .take(count)
+                    .any(|l| l.contains("checkpoint()"))
+            );
+        }
+    }
+
+    #[test]
+    fn compact_summary_keeps_a_gutter_from_first_layout() {
+        let mut app = App::demo();
+        app.view = crate::app::View::Diff;
+        let mut rt = rune::Runtime::new(
+            app,
+            crate::app::view,
+            (960., 640.),
+            rune::Env::new(true, 1.),
+        );
+        for time in [0., 0.1, 0.2] {
+            rt.frame(time);
+            let rect = |key: &str| {
+                rt.elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect
+            };
+            let list = rect(SCROLL);
+            assert!(list[1] + list[3] + 7.5 <= rect("unchanged")[1]);
+        }
+    }
+
+    #[test]
+    fn direct_picks_select_arbitrary_runs_and_controls_drive_statistics() {
+        let mut app = App::demo();
+        app.view = crate::app::View::Diff;
+        let mut rt = rune::Runtime::new(
+            app,
+            crate::app::view,
+            crate::app::WINDOW,
+            rune::Env::new(true, 1.),
+        );
+        rt.frame(0.);
+        for key in [
+            "run-0-trigger",
+            "run-0-option-2",
+            "run-1-trigger",
+            "run-1-option-3",
+            "diff-metric-1",
+            "diff-ci-2",
+            "diff-filter-1",
+        ] {
+            rt.click(key);
+            rt.frame(0.2);
+        }
+        assert_eq!((rt.state.diff.a, rt.state.diff.b), (2, 3));
+        let result = lab(&rt.state).unwrap();
+        assert_eq!(result.estimate.level, 99);
+        assert_eq!(result.estimate.metric, Metric::Cost);
+        assert_eq!(rt.state.diff.controls.filter, 1);
+    }
+
+    #[test]
     fn opens_on_the_two_nightlies_with_the_first_regression_expanded() {
         let s = App::demo();
         assert_eq!(ids(&s), ("r-0411".to_owned(), "r-0418".to_owned()));
@@ -1346,6 +1650,57 @@ mod tests {
     }
 
     #[test]
+    fn filters_change_the_cursor_and_rows_without_changing_the_estimate() {
+        let mut s = App::demo();
+        let initial = lab(&s).unwrap();
+        for (filter, count) in [(1, 3), (2, 2), (3, 1), (4, 1)] {
+            s.diff.controls.filter = filter;
+            assert_eq!(s.diff.stops(&initial).len(), count);
+            assert!(Rc::ptr_eq(&initial, &lab(&s).unwrap()));
+        }
+        assert_eq!(s.diff.cursor(&initial), Some(UNCHANGED));
+        assert_eq!(s.diff.opened(&initial), None);
+    }
+
+    #[test]
+    fn paired_metrics_use_shared_tasks_and_react_to_settings_and_corrections() {
+        let mut s = App::demo();
+        let initial = lab(&s).unwrap();
+        assert_eq!(initial.key.samples, 10_000);
+        let (a, b) = pair(&s).unwrap();
+        let reference = RunDiff::compute(&a.records(), &b.records(), 10_000, SEED);
+        assert_eq!(initial.estimate.ci, reference.pass_rate.ci95);
+        assert_eq!(initial.estimate.p, reference.pass_rate.p_value);
+        s.diff.controls.samples.set(0.);
+        let (a, b) = pair(&s).unwrap();
+        let (left, right) = costs(a, b, &initial.diff);
+        for (metric, delta) in [
+            (Metric::Rate, initial.diff.pass_rate.delta),
+            (Metric::Cost, right - left),
+            (Metric::Wall, initial.diff.wall_delta_ms),
+        ] {
+            s.diff.controls.metric = metric;
+            let [low, mid, high] = [0, 1, 2].map(|index| {
+                s.diff.controls.confidence = index;
+                let result = lab(&s).unwrap();
+                assert_eq!(result.key.samples, 1_000);
+                assert!((result.estimate.delta - delta).abs() < 1e-9);
+                result
+            });
+            assert!(low.estimate.ci.low >= mid.estimate.ci.low);
+            assert!(mid.estimate.ci.low >= high.estimate.ci.low);
+            assert!(low.estimate.ci.high <= mid.estimate.ci.high);
+            assert!(mid.estimate.ci.high <= high.estimate.ci.high);
+            assert_eq!(low.estimate.p, high.estimate.p);
+        }
+        let old = lab(&s).unwrap();
+        s.data.runs[s.diff.b].trials[0].rec.agent_ms += 1000;
+        assert!(lab(&s).unwrap().estimate.delta > old.estimate.delta);
+        s.diff.controls.samples.set(90_000.);
+        assert_eq!(lab(&s).unwrap().key.samples, 50_000);
+    }
+
+    #[test]
     fn thin_data_never_panics() {
         for keep in [0, 1, 2] {
             let mut s = App::demo();
@@ -1366,7 +1721,7 @@ mod tests {
     #[test]
     fn noise_is_called_noise() {
         let s = App::demo();
-        let (head, note) = finding_copy(&lab(&s).unwrap().diff);
+        let (head, note) = finding_copy(&lab(&s).unwrap());
         assert_eq!(head, "B regressed on 2 tasks, improved on 1");
         assert_eq!(note, "The overall change is within noise.");
         assert_eq!(signed(-0.0196, 2), "\u{2212}0.02");

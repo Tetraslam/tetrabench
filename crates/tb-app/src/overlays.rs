@@ -1,13 +1,14 @@
 //! What opens over the window: every key on one sheet, and the sheet a run is launched from.
 
+mod studio;
 use rune::{El, Key, KeyEvent, ScrollSpec, Tx, col, el, icon, row, text, text_input};
 use rune_ui::color::mix_srgb;
 use rune_ui::{
     Button, ButtonSize, ModalPanel, ModalSheet, ModalWidth, Paint, ScrimBounds, Segmented,
-    TextField, icons, interact, modal, ornament, surface,
+    ShortcutSheet, TextField, icons, interact, modal, ornament, surface,
 };
 
-use crate::app::{ATTEMPTS, App, Dialog, ENGINES, HARNESSES};
+use crate::app::{ATTEMPTS, App, Dialog, ENGINES};
 use crate::data::TaskInfo;
 use crate::picker::{MODS, NewRun};
 use crate::ui;
@@ -20,7 +21,7 @@ pub const MOD_INPUT: &str = "new-run-mod-input";
 pub const PICK_ROWS: &str = "new-run-tasks";
 const PICK_H: f32 = 32.0;
 /// The sheet is two columns wide: what to run, and how.
-const SHEET_W: f32 = 1000.0;
+const SHEET_W: f32 = 1080.0;
 /// Under this window width the two columns stand one over the other.
 const SHEET_SPLIT_W: f32 = 900.0;
 const CHIP_H: f32 = 26.0;
@@ -33,18 +34,27 @@ pub fn pick_key(task: &str) -> String {
 pub fn mount(s: &App, p: Paint, layer: &mut Vec<El>) {
     let Some(dialog) = s.dialog else { return };
     let panel = match dialog {
-        Dialog::Shortcuts => shortcuts(p, s.win.get().1 < 740.0),
+        Dialog::Shortcuts => shortcuts(p, s.win.get().0),
         Dialog::NewRun => new_run(s, p),
+        Dialog::Settings => crate::settings::panel(s, p),
     };
+    // The native modal fades overflow, but a persistent thumb also shows how
+    // much remains below the fold when the footer is pinned.
+    fn mark_scroll(p: Paint, node: &mut El) {
+        if node.key_ref() == Some("modal-body") {
+            *node = ui::scroller(p, std::mem::replace(node, col()));
+        } else {
+            for child in &mut node.children {
+                mark_scroll(p, child);
+            }
+        }
+    }
+    let mut panel = panel;
+    mark_scroll(p, &mut panel);
     ModalSheet::new("dialog", panel)
         .bounds(ScrimBounds::Window)
         // Closing a sheet always gives the keyboard back to the workspace.
-        .on_close_tx(|s: &mut App, tx: &mut Tx| {
-            s.dialog = None;
-            tx.blur();
-        })
-        .shell(s.theme.shell())
-        .sidebar(&s.sidebar)
+        .on_close_tx(App::close_dialog)
         .mount(p, layer);
 }
 
@@ -115,6 +125,7 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
             &[
                 (&["Ctrl", "K"], "Commands"),
                 (&["Ctrl", "B"], "Toggle sidebar"),
+                (&[","], "Settings"),
                 (&["T"], "Dark or light"),
                 (&["["], "Previous direction"),
                 (&["]"], "Next direction"),
@@ -148,7 +159,7 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
                 (&["F"], "Follow a live trial"),
                 (&["I"], "Toggle details"),
                 (&["[", "]"], "Prev, next rollout"),
-                (&[",", "."], "Prev, next attempt"),
+                (&["-", "="], "Prev, next attempt"),
                 (&["<", ">"], "Newer, older run"),
                 (&["B"], "Rollouts rail"),
             ],
@@ -174,61 +185,35 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
     ],
 ];
 
-fn shortcuts(p: Paint, compact: bool) -> El {
-    let group_gap = if compact { 8.0 } else { 16.0 };
-    let mut body = row()
-        .key("shortcut-columns")
-        .w_full()
-        .px(p.m.row_px)
-        .gap(24.0)
-        .items_start();
-    for (i, groups) in SHORTCUTS.iter().enumerate() {
-        let mut column = col()
-            .key(format!("column-{i}"))
-            .grow(1.0)
-            .flex_basis(0.0)
-            .min_w(0.0);
-        for (g, (title, keys)) in groups.iter().enumerate() {
-            column = column.child(
-                row()
-                    .w_full()
-                    .pt(if g == 0 { 0.0 } else { group_gap })
-                    .pb(if compact { 2.0 } else { 6.0 })
-                    .child(
-                        ornament::section_label(p, &format!("label-{g}"), title, 3)
-                            .grow(1.0)
-                            .shrink()
-                            .min_w(0.0),
-                    ),
-            );
-            for (j, (caps, what)) in keys.iter().enumerate() {
-                column = column.child(
-                    row()
-                        .key(format!("key-{g}-{j}"))
-                        .w_full()
-                        .h(if compact { 20.0 } else { 26.0 })
-                        .gap(8.0)
-                        .center_y()
-                        .child(
-                            text(*what)
-                                .font(p.row_title())
-                                .color(p.text())
-                                .truncate()
-                                .grow(1.0)
-                                .shrink()
-                                .min_w(0.0),
-                        )
-                        .child(ui::keys(p, "caps", caps)),
-                );
+fn shortcuts(p: Paint, width: f32) -> El {
+    let mut sheet =
+        ShortcutSheet::new("shortcuts-dialog", "Keys").close_button_tx(App::close_dialog);
+    for groups in SHORTCUTS {
+        for &(title, bindings) in groups {
+            sheet = sheet.section(title, bindings);
+        }
+    }
+    // ShortcutSheet's zero minimum shrinks all twelve groups onto one line.
+    // Give its wrapping row a readable column width, keeping native keycaps.
+    fn fit(el: &mut El, width: f32) {
+        if el.key_ref() == Some("shortcut-columns") {
+            *el = std::mem::replace(el, row()).gap(32.);
+            for group in &mut el.children {
+                *group = std::mem::replace(group, col()).min_w(if width >= 1060. {
+                    280.
+                } else {
+                    ((width - 128.) / 2.).max(224.)
+                });
+            }
+        } else {
+            for child in &mut el.children {
+                fit(child, width);
             }
         }
-        body = body.child(column);
     }
-    ModalPanel::new("shortcuts-dialog", "Keys", ModalWidth::Wide)
-        .close_button(|s: &mut App| s.dialog = None)
-        .body(body)
-        .build(p)
-        .max_w(SHEET_W)
+    let mut panel = sheet.build(p).max_w(SHEET_W);
+    fit(&mut panel, width);
+    panel
 }
 
 /// The arrows, Space and Enter in the new-run sheet's task list. `typing` is the filter field
@@ -257,15 +242,12 @@ pub fn on_list_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx, typing: bool) -> boo
 /// How many task rows the sheet shows at once: fewer where the columns are stacked.
 fn pick_rows(s: &App) -> usize {
     let (w, h) = s.win.get();
-    if w < SHEET_SPLIT_W || h < 600.0 {
+    if w < SHEET_SPLIT_W || h < 680. || (s.new_run.advanced && h < 880.) {
         4
+    } else if h < 740. || s.new_run.advanced {
+        5
     } else {
-        let custom = !s.new_run.oracle() && MODS[s.new_run.mods] == "custom";
-        if h < 720.0 {
-            6
-        } else {
-            7 + usize::from(custom)
-        }
+        7
     }
 }
 
@@ -563,117 +545,16 @@ fn task_picker(s: &App, p: Paint) -> El {
         );
     col()
         .key("new-run-tasks-pane")
-        .gap(14.0)
+        .gap(10.0)
         .child(head)
         .child(suite_chips(s, p))
         .child(filter_field(s, p))
         .child(pick_list(s, p))
-        .child(modal::field_error(p, "new-run-tasks-err", n.error))
-}
-
-/// How to run it: the model, the harness, the engine, the attempts and the mods.
-fn run_settings(s: &App, p: Paint) -> El {
-    let n = &s.new_run;
-    let roomy = s.win.get().1 >= 720.0;
-    let mut pane = col()
-        .key("new-run-settings")
-        .gap(if roomy { 22.0 } else { 14.0 });
-    if !n.oracle() {
-        let current = n.model.text.trim();
-        let models = NewRun::model_choices(&s.data)
-            .into_iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let on = m == current;
-                let pick = m.clone();
-                chip(p, format!("model-chip-{i}"), &m, None, on).on_press(move |s: &mut App| {
-                    s.new_run.model = rune::TextEdit::new(&pick);
-                })
-            })
-            .collect();
-        pane = pane.child(
-            col()
-                .key("new-run-model-pane")
-                .w_full()
-                .gap(12.0)
-                .child(
-                    TextField::new("new-run-model", &n.model, |s: &mut App| {
-                        &mut s.new_run.model
-                    })
-                    .label("Model")
-                    .placeholder("provider/model")
-                    .build(p),
-                )
-                .child(chips("model-chips", models)),
-        );
-    }
-    pane = pane
-        .child(choice(
+        .child(modal::field_error(
             p,
-            "new-run-harness",
-            "Harness",
-            Segmented::new("harness", &HARNESSES, Some(n.harness))
-                .label("Harness")
-                .compact(!roomy)
-                .on_pick(|s: &mut App, i, _tx| s.new_run.harness = i)
-                .build(p),
+            "new-run-tasks-err",
+            n.error.filter(|msg| *msg == crate::picker::NO_TARGET),
         ))
-        .child(
-            row()
-                .key("new-run-where")
-                .w_full()
-                .gap(20.0)
-                .items_start()
-                .child(choice(
-                    p,
-                    "new-run-engine",
-                    "Engine",
-                    Segmented::new("engine", &ENGINES, Some(n.engine))
-                        .label("Engine")
-                        .compact(!roomy)
-                        .on_pick(|s: &mut App, i, _tx| s.new_run.engine = i)
-                        .build(p),
-                ))
-                .child(choice(
-                    p,
-                    "new-run-k",
-                    "Attempts",
-                    Segmented::new("attempts", &ATTEMPTS.map(|k| k.to_string()), Some(n.k))
-                        .label("Attempts per task")
-                        .compact(false)
-                        .on_pick(|s: &mut App, i, _tx| s.new_run.k = i)
-                        .build(p),
-                )),
-        );
-    if !n.oracle() {
-        let mut mods = col().key("new-run-mod-pane").w_full().gap(10.0).child(
-            Segmented::new("mod", &MODS, Some(n.mods))
-                .label("Mod stack")
-                .compact(!roomy)
-                .segment_help(1, crate::picker::DOTAGENTS)
-                .segment_help(2, "A path, or a stack with ablations")
-                .on_pick(|s: &mut App, i, tx| {
-                    s.new_run.mods = i;
-                    s.new_run.mod_error = None;
-                    if MODS[i] == "custom" {
-                        tx.focus_when_shown(MOD_INPUT, false);
-                    }
-                })
-                .build(p),
-        );
-        if MODS[n.mods] == "custom" {
-            mods = mods.child(
-                TextField::new("new-run-mod", &n.mod_path, |s: &mut App| {
-                    &mut s.new_run.mod_path
-                })
-                .placeholder("./mods/lean or ~/dotagents?disable=skill:critique")
-                .error(n.mod_error)
-                .build(p),
-            );
-        }
-        pane = pane.child(choice(p, "new-run-mod-choice", "Mod", mods).w_full());
-    }
-    pane
 }
 
 /// The command the sheet stands for. It breaks between arguments, never inside one, and a flag
@@ -715,6 +596,8 @@ fn command(p: Paint, n: &NewRun) -> El {
                     .shrink()
                     .min_w(0.0)
                     .flex_wrap()
+                    .max_h(68.)
+                    .scroll(ScrollSpec::default())
                     .children(parts),
             )
             .child(
@@ -733,7 +616,7 @@ fn command(p: Paint, n: &NewRun) -> El {
 fn new_run(s: &App, p: Paint) -> El {
     let n = &s.new_run;
     let stacked = s.win.get().0 < SHEET_SPLIT_W;
-    let (tasks, settings) = (task_picker(s, p), run_settings(s, p));
+    let (tasks, settings) = studio::panes(s, p);
     let panes = if stacked {
         col()
             .key("new-run-panes")
@@ -745,58 +628,139 @@ fn new_run(s: &App, p: Paint) -> El {
         row()
             .key("new-run-panes")
             .w_full()
-            .gap(40.0)
+            .gap(28.0)
             .items_start()
-            .child(tasks.grow(1.12).flex_basis(0.0).min_w(0.0))
+            .child(tasks.grow(1.).flex_basis(0.0).min_w(0.0))
             .child(settings.grow(1.0).flex_basis(0.0).min_w(0.0))
     };
     let fields = col()
         .key("new-run-fields")
         .w_full()
         .px(p.m.row_px)
-        .gap(20.0)
-        .child(panes)
-        .child(command(p, n));
-    let lead = row().key("new-run-keys").gap(14.0).center_y().children(
-        [
-            (&["\u{2191}", "\u{2193}"][..], "move"),
-            (&["Space"][..], "toggle"),
-            (&["Ctrl", "\u{21b5}"][..], "launch"),
-        ]
-        .into_iter()
-        .enumerate()
-        .map(|(i, (caps, what))| {
-            row()
-                .key(format!("k{i}"))
-                .gap(5.0)
-                .center_y()
-                .child(ui::keys(p, "caps", caps))
-                .child(text(what).font(p.meta()).color(p.muted()).nowrap())
-        }),
-    );
-    ModalPanel::new("new-run-dialog", "New run", ModalWidth::Wide)
-        .body(fields)
-        .footer_lead(lead)
-        .button(
+        .child(panes);
+    let lead = row()
+        .key("new-run-mode")
+        .gap(14.)
+        .center_y()
+        .shrink()
+        .min_w(0.)
+        .child(
+            Segmented::new(
+                "run-mode",
+                &["Simple", "Advanced"],
+                Some(usize::from(n.advanced)),
+            )
+            .compact(true)
+            .label("Run controls")
+            .on_pick(|s: &mut App, i, _| s.new_run.advanced = i == 1)
+            .build(p),
+        )
+        .child(
+            text(n.trials(&s.data))
+                .key("trial-count")
+                .font(ui::fig_strong(p, 12.))
+                .color(p.text())
+                .wrap()
+                .min_w(0.)
+                .grow(1.)
+                .shrink(),
+        )
+        .w_full()
+        .child(
             Button::new("Cancel")
                 .key("new-run-cancel")
-                .on_press_tx(|s: &mut App, tx: &mut Tx| {
-                    s.dialog = None;
-                    tx.blur();
-                })
+                .on_press_tx(App::close_dialog)
                 .build(p),
         )
-        .button(ui::primary(
+        .child(ui::primary(
             p,
             Button::new("Launch")
                 .key("new-run-launch")
                 .disabled(s.offline())
                 .on_press_tx(|s: &mut App, tx: &mut Tx| s.launch(tx)),
-        ))
+        ));
+    let footer = col()
+        .key("launch-bar")
+        .w_full()
+        .gap(10.)
+        .child(command(p, n))
+        .child(lead);
+    ModalPanel::new("new-run-dialog", "New run", ModalWidth::Wide)
+        .body(fields)
+        .footer_lead(footer)
         .build(p)
         .max_w(if stacked {
             ModalWidth::Wide.px()
         } else {
             SHEET_W
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn shortcuts_wrap_and_the_matrix_footer_stays_visible() {
+        for (size, columns) in [((1440., 900.), 3), ((960., 640.), 2)] {
+            let mut rt = Runtime::new(App::demo(), crate::app::view, size, Env::new(true, 2.));
+            rt.frame(0.);
+            rt.update(|s, _| {
+                s.open_dialog(Dialog::Shortcuts);
+            });
+            rt.frame(0.1);
+            rt.settle_all();
+            rt.frame(0.1);
+            let groups: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|e| {
+                    e.key
+                        .as_deref()
+                        .is_some_and(|k| k.starts_with("shortcut-group-"))
+                })
+                .collect();
+            assert_eq!(
+                groups
+                    .iter()
+                    .filter(|e| e.rect[1] == groups[0].rect[1])
+                    .count(),
+                columns
+            );
+            assert!(
+                groups
+                    .iter()
+                    .all(|e| e.rect[2] >= 220. && e.rect[0] + e.rect[2] <= size.0)
+            );
+            rt.update(|s, tx| {
+                s.close_dialog(tx);
+                s.open_new_run(tx);
+                s.new_run.demo_matrix();
+            });
+            rt.frame(0.1);
+            rt.settle_all();
+            rt.frame(0.1);
+            for key in [
+                "new-run-command",
+                "new-run-copy",
+                "new-run-launch",
+                "trial-count",
+            ] {
+                let rect = rt
+                    .elements()
+                    .into_iter()
+                    .find(|e| e.key.as_deref() == Some(key))
+                    .unwrap()
+                    .rect;
+                assert!(
+                    rect[1] + rect[3] <= size.1 && rect[0] + rect[2] <= size.0,
+                    "{key} {rect:?}"
+                );
+            }
+            rt.click("remove-stack-0");
+            rt.frame(0.1);
+            assert_eq!(rt.state.new_run.spec().mods, ["none"]);
+        }
+    }
 }

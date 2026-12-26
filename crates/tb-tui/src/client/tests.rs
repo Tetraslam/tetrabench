@@ -1,6 +1,6 @@
 use super::*;
 use serde_json::json;
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tb_core::{
     AtifAgent, AtifTrajectory, RunDiff, RunSpec, RunStatus, RunWriter, StepKind, TaskFlip,
 };
@@ -274,6 +274,25 @@ async fn offline_worker_reads_disk_and_stops() {
     commands.send(Command::Refresh).unwrap();
     data(&mut updates).await;
 
+    for command in [
+        Command::Check(Default::default()),
+        Command::Draft(tb_core::MineDraftRequest {
+            session_id: "ses".into(),
+            output_dir: dir.path().join("draft"),
+            name: None,
+        }),
+        Command::Mine(Default::default()),
+    ] {
+        commands.send(command).unwrap();
+        let message = wait(&mut updates, |u| match u {
+            Update::Action(text) | Update::Sessions(Err(text)) => Some(text),
+            _ => None,
+        })
+        .await;
+        assert!(message.starts_with("Offline"));
+    }
+    assert!(!dir.path().join("draft").exists());
+
     drop(commands);
     tokio::time::timeout(Duration::from_secs(5), task)
         .await
@@ -300,7 +319,14 @@ async fn unreachable_daemon_falls_back_to_disk() {
     assert!(data.error.unwrap().contains("daemon unavailable"));
 }
 
-async fn respond(mut socket: TcpStream, drop_stream: Arc<Notify>) {
+#[derive(Default)]
+struct Server {
+    drop_stream: Notify,
+    mining: Notify,
+    release: Notify,
+}
+
+async fn respond(mut socket: TcpStream, server: Arc<Server>) {
     let mut request = vec![];
     while !request.ends_with(b"\r\n\r\n") {
         match socket.read_u8().await {
@@ -320,22 +346,26 @@ async fn respond(mut socket: TcpStream, drop_stream: Arc<Notify>) {
             serde_json::to_string(&event).unwrap()
         );
         let _ = socket.write_all(body.as_bytes()).await;
-        drop_stream.notified().await;
+        server.drop_stream.notified().await;
         return;
     }
     let step = |id| AtifStep::new(id, StepKind::Assistant, "live");
+    let payload = if request.starts_with("POST ") {
+        let len = request
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length: "))
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut body = vec![0; len];
+        socket.read_exact(&mut body).await.unwrap();
+        body
+    } else {
+        vec![]
+    };
     let body = match path {
         "/api/runs" => {
-            assert!(request.starts_with("POST /api/runs "));
-            let len = request
-                .lines()
-                .find_map(|line| line.strip_prefix("content-length: "))
-                .unwrap()
-                .parse()
-                .unwrap();
-            let mut body = vec![0; len];
-            socket.read_exact(&mut body).await.unwrap();
-            let spec: tb_core::CreateRunRequest = serde_json::from_slice(&body).unwrap();
+            let spec: tb_core::CreateRunRequest = serde_json::from_slice(&payload).unwrap();
             assert_eq!(spec.tasks, ["@systems-hard"]);
             assert_eq!(spec.k, 3);
             json!({"run_id":"new-run"})
@@ -351,9 +381,34 @@ async fn respond(mut socket: TcpStream, drop_stream: Arc<Notify>) {
         "/api/tasks" => json!({"tasks": [TaskSpec {
             id: "a".into(),
             path: "/bench/systems-hard/a".into(),
+            tags: vec!["io".into()],
             ..Default::default()
         }], "suites": []}),
-        "/api/mine/sessions?limit=5" => json!([MineSessionSummary {
+        "/api/tasks/check" => {
+            let check: tb_core::CheckTasksRequest = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(check.tasks, ["a"]);
+            assert!(check.oracle && check.noop);
+            assert_eq!(check.engine.as_deref(), Some("docker"));
+            json!([{"task_id":"a","validation":{"id":"a","path":"a","valid":true,
+                "errors":[],"warnings":[],"supported_engines":[]},
+                "oracle_reward":1.0,"noop_reward":0.0,"mutant_rewards":{"bug":0.0}}])
+        }
+        "/api/mine/draft" => {
+            let draft: tb_core::MineDraftRequest = serde_json::from_slice(&payload).unwrap();
+            assert_eq!(draft.session_id, "ses_2");
+            assert_eq!(draft.output_dir.to_str(), Some("benchmarks/mined"));
+            json!({"task_dir":"benchmarks/mined/ses_2","warnings":["review diff"]})
+        }
+        "/api/mine/sessions?limit=17&min_score=0.25&q=io%26net" => json!([MineSessionSummary {
+            session_id: "ses_2".into(),
+            ..Default::default()
+        }]),
+        "/api/mine/sessions?limit=7" => {
+            server.mining.notify_one();
+            server.release.notified().await;
+            json!([])
+        }
+        "/api/mine/sessions" => json!([MineSessionSummary {
             session_id: "ses_1".into(),
             ..Default::default()
         }]),
@@ -385,38 +440,93 @@ async fn respond(mut socket: TcpStream, drop_stream: Arc<Notify>) {
 async fn live_worker_loads_traces_and_reconnects() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
-    let drop_stream = Arc::new(Notify::new());
-    let server_drop = drop_stream.clone();
+    let server = Arc::new(Server::default());
+    let handler = server.clone();
     tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
-            tokio::spawn(respond(socket, server_drop.clone()));
+            tokio::spawn(respond(socket, handler.clone()));
         }
     });
 
     let dir = tempfile::tempdir().unwrap();
     let (commands, mut updates, _task) = start(dir.path().into(), url, false);
     connected(&mut updates, true).await;
-    let mut seen = BTreeMap::new();
-    let loaded = wait(&mut updates, |u| match u {
-        Update::Event(event) => {
-            seen.insert(event.event_name(), ());
-            None
+    let mut seen = BTreeSet::new();
+    let mut loaded = None;
+    wait(&mut updates, |u| {
+        match u {
+            Update::Event(event) => {
+                seen.insert(event.event_name());
+            }
+            Update::Sessions(Ok(sessions)) => {
+                assert_eq!(sessions[0].session_id, "ses_1");
+                seen.insert("sessions");
+            }
+            Update::Data(data) => loaded = Some(data),
+            _ => {}
         }
-        // Sessions arrive in a later snapshot than the runs.
-        Update::Data(data) if !data.sessions.is_empty() => Some(data),
-        _ => None,
+        (seen.len() == 2 && loaded.is_some()).then_some(())
     })
     .await;
+    let loaded = loaded.unwrap();
     assert_eq!(loaded.trials["live"][0].trial_id, "t1");
     assert_eq!(loaded.tasks, ["a"]);
     assert_eq!(loaded.suites["a"], "systems-hard");
+    assert_eq!(loaded.task_tags["a"], ["io"]);
     assert!(loaded.error.unwrap().contains("engines: /api/engines: 404"));
-    if seen.is_empty() {
-        wait(&mut updates, |u| {
-            matches!(u, Update::Event(_)).then_some(())
-        })
-        .await;
-    }
+    // Queue a second ranking behind the first. The audit proves the worker read
+    // both commands and remained responsive while mining was in flight.
+    commands
+        .send(Command::Mine(tb_core::MineSessionsQuery {
+            limit: Some(7),
+            ..Default::default()
+        }))
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), server.mining.notified())
+        .await
+        .unwrap();
+    commands
+        .send(Command::Mine(tb_core::MineSessionsQuery {
+            limit: Some(17),
+            min_score: Some(0.25),
+            q: Some("io&net".into()),
+        }))
+        .unwrap();
+    let action = |u| match u {
+        Update::Action(msg) => Some(msg),
+        _ => None,
+    };
+    commands
+        .send(Command::Check(tb_core::CheckTasksRequest {
+            tasks: vec!["a".into()],
+            oracle: true,
+            noop: true,
+            engine: Some("docker".into()),
+        }))
+        .unwrap();
+    assert_eq!(
+        wait(&mut updates, action).await,
+        "a · lint OK · oracle 1 · noop 0 · 1/1 mutants rejected"
+    );
+    server.release.notify_one();
+    let sessions = wait(&mut updates, |u| match u {
+        Update::Sessions(result) => Some(result.unwrap()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(sessions[0].session_id, "ses_2");
+    commands
+        .send(Command::Draft(tb_core::MineDraftRequest {
+            session_id: "ses_2".into(),
+            output_dir: "benchmarks/mined".into(),
+            name: None,
+        }))
+        .unwrap();
+    assert_eq!(
+        wait(&mut updates, action).await,
+        "Drafted benchmarks/mined/ses_2 · review diff"
+    );
+    assert_eq!(data(&mut updates).await.sessions[0].session_id, "ses_2");
 
     commands
         .send(Command::Inspect {
@@ -445,7 +555,7 @@ async fn live_worker_loads_traces_and_reconnects() {
     .await;
     assert_eq!(accepted.unwrap(), "new-run");
     data(&mut updates).await;
-    drop_stream.notify_one();
+    server.drop_stream.notify_one();
     connected(&mut updates, false).await;
     connected(&mut updates, true).await;
     data(&mut updates).await;

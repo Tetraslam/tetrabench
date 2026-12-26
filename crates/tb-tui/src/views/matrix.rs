@@ -5,7 +5,7 @@ use std::{
     ops::Range,
 };
 
-use opentui::prelude::Color;
+use opentui::prelude::{Color, KeyEvent};
 use tb_core::{RunStatus, RunSummary, TrialRecord, TrialStatus};
 
 use crate::app::{Line, State};
@@ -13,6 +13,33 @@ use crate::app::{Line, State};
 const RAIL: usize = 32;
 const RAIL_MIN_WIDTH: usize = RAIL + 3 + 76;
 const GAP: usize = 4;
+const METRICS: [&str; 5] = ["pass@1", "pass@k", "pass^k", "cost", "wall"];
+const SORTS: [&str; 4] = ["name", "suite", "hardest", "easiest"];
+
+#[derive(Debug, Default)]
+pub(crate) struct Options {
+    pub metric: usize,
+    sort: usize,
+    hide_oracle: bool,
+}
+
+pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
+    if key.matches("m") {
+        s.grid.metric = (s.grid.metric + 1) % METRICS.len();
+        return true;
+    }
+    if key.matches("s") {
+        s.grid.sort = (s.grid.sort + 1) % SORTS.len();
+    } else if key.matches("o") {
+        s.grid.hide_oracle = !s.grid.hide_oracle;
+        s.col = 0;
+    } else {
+        return false;
+    }
+    s.row = 0;
+    s.attempt = 0;
+    true
+}
 
 /// One matrix column. Harness and mod stack are part of the identity so that
 /// ablation runs never pool two different configurations into one pass rate.
@@ -35,40 +62,82 @@ impl<'a> Variant<'a> {
     }
 }
 
-/// Tasks and variants are sorted, so live updates never move the selection.
+/// Rendering, movement and opening a trial all use the same projection.
 struct Grid<'a> {
     tasks: Vec<&'a str>,
     variants: Vec<Variant<'a>>,
-    cells: BTreeMap<(usize, usize), Vec<&'a TrialRecord>>,
+    cells: BTreeMap<(&'a str, Variant<'a>), Vec<&'a TrialRecord>>,
 }
 
 impl<'a> Grid<'a> {
-    fn new(trials: &'a [TrialRecord]) -> Self {
-        let tasks: BTreeSet<_> = trials.iter().map(|t| t.task_id.as_str()).collect();
-        let variants: BTreeSet<_> = trials.iter().map(Variant::of).collect();
-        let tasks: Vec<_> = tasks.into_iter().collect();
-        let variants: Vec<_> = variants.into_iter().collect();
-        let mut cells: BTreeMap<_, Vec<&TrialRecord>> = BTreeMap::new();
+    fn new(s: &'a State) -> Self {
+        Self::project(s, s.trials())
+    }
+
+    fn project(s: &State, trials: &'a [TrialRecord]) -> Self {
+        let terms: Vec<_> = s.query.split_whitespace().map(str::to_lowercase).collect();
+        let mut cells = BTreeMap::<_, Vec<_>>::new();
+        let mut tasks = BTreeSet::new();
+        let mut variants = BTreeSet::new();
         for t in trials {
-            if let (Ok(row), Ok(col)) = (
-                tasks.binary_search(&t.task_id.as_str()),
-                variants.binary_search(&Variant::of(t)),
-            ) {
-                cells.entry((row, col)).or_default().push(t);
+            if s.grid.hide_oracle && (t.harness == "oracle" || t.model == "oracle") {
+                continue;
             }
+            if !terms
+                .iter()
+                .all(|q| find_ci(&t.task_id, q).is_some() || find_ci(&t.model, q).is_some())
+            {
+                continue;
+            }
+            let variant = Variant::of(t);
+            variants.insert(variant);
+            tasks.insert(t.task_id.as_str());
+            cells
+                .entry((t.task_id.as_str(), variant))
+                .or_default()
+                .push(t);
         }
         for cell in cells.values_mut() {
             cell.sort_by_key(|t| t.attempt);
         }
+        let mut tasks: Vec<_> = tasks.into_iter().collect();
+        match s.grid.sort {
+            1 => tasks.sort_by_key(|task| s.data.suites.get(*task)),
+            2 | 3 => {
+                // Equal weight per variant, unscored tasks last in both directions.
+                let mut rates = BTreeMap::new();
+                for ((task, _), cell) in &cells {
+                    let n = cell.iter().filter(|t| scored(t)).count();
+                    if n > 0 {
+                        let (sum, count) = rates.entry(*task).or_insert((0.0, 0));
+                        *sum += cell.iter().filter(|t| passed(t)).count() as f64 / n as f64;
+                        *count += 1;
+                    }
+                }
+                let rank = |task: &&str| {
+                    rates.get(*task).map_or(f64::INFINITY, |(sum, count)| {
+                        let rate = sum / f64::from(*count);
+                        if s.grid.sort == 2 { rate } else { -rate }
+                    })
+                };
+                tasks.sort_by(|a, b| rank(a).total_cmp(&rank(b)));
+            }
+            _ => {}
+        }
         Self {
             tasks,
-            variants,
+            variants: variants.into_iter().collect(),
             cells,
         }
     }
 
     fn cell(&self, row: usize, col: usize) -> &[&'a TrialRecord] {
-        self.cells.get(&(row, col)).map_or(&[], Vec::as_slice)
+        let (Some(task), Some(variant)) = (self.tasks.get(row), self.variants.get(col)) else {
+            return &[];
+        };
+        self.cells
+            .get(&(*task, *variant))
+            .map_or(&[], Vec::as_slice)
     }
 
     fn cursor(&self, s: &State) -> (usize, usize) {
@@ -150,11 +219,20 @@ struct Summary {
     scored: u64,
     passed: u64,
     /// Mean over cells, so an uneven number of attempts does not reweight tasks.
-    pass_1: Option<f64>,
+    rate: Option<f64>,
     median_ms: Option<u64>,
 }
 
-fn summarize<'a>(cells: impl Iterator<Item = &'a [&'a TrialRecord]>) -> Summary {
+/// Here k is the number of scored attempts in this cell: any vs. all.
+fn rate(metric: usize, c: u64, n: u64) -> f64 {
+    match metric {
+        1 => f64::from(c > 0),
+        2 => f64::from(c == n),
+        _ => c as f64 / n as f64,
+    }
+}
+
+fn summarize<'a>(cells: impl Iterator<Item = &'a [&'a TrialRecord]>, metric: usize) -> Summary {
     let mut out = Summary::default();
     let mut walls = Vec::new();
     let mut scored_cells = 0usize;
@@ -168,7 +246,7 @@ fn summarize<'a>(cells: impl Iterator<Item = &'a [&'a TrialRecord]>) -> Summary 
         }
         if n > 0 {
             scored_cells += 1;
-            sum += c as f64 / n as f64;
+            sum += rate(metric, c, n);
             out.scored += n;
             out.passed += c;
         }
@@ -176,7 +254,7 @@ fn summarize<'a>(cells: impl Iterator<Item = &'a [&'a TrialRecord]>) -> Summary 
     if scored_cells == 0 {
         return out;
     }
-    out.pass_1 = Some(sum / scored_cells as f64);
+    out.rate = Some(sum / scored_cells as f64);
     walls.sort_unstable();
     let mid = walls.len() / 2;
     out.median_ms = Some(if walls.len() % 2 == 1 {
@@ -189,7 +267,7 @@ fn summarize<'a>(cells: impl Iterator<Item = &'a [&'a TrialRecord]>) -> Summary 
 
 /// The trial under the matrix cursor.
 pub(crate) fn selected(s: &State) -> Option<&TrialRecord> {
-    let grid = Grid::new(s.trials());
+    let grid = Grid::new(s);
     let (row, col) = grid.cursor(s);
     let cell = grid.cell(row, col);
     cell.get(s.attempt.min(cell.len().saturating_sub(1)))
@@ -198,7 +276,7 @@ pub(crate) fn selected(s: &State) -> Option<&TrialRecord> {
 
 /// `(tasks, columns, attempts in the current cell)`.
 pub(crate) fn shape(s: &State) -> (usize, usize, usize) {
-    let grid = Grid::new(s.trials());
+    let grid = Grid::new(s);
     let (row, col) = grid.cursor(s);
     (
         grid.tasks.len(),
@@ -281,13 +359,13 @@ pub(super) fn pulse(s: &State) -> &'static str {
 
 fn main_pane(s: &State, width: usize, height: usize, has_rail: bool) -> Vec<Line> {
     let p = s.palette();
-    let grid = Grid::new(s.trials());
+    let grid = Grid::new(s);
     let run_index = s.run.min(s.data.runs.len() - 1);
     let run = &s.data.runs[run_index];
     let mut title = Row::new(width, p.ink);
     if !has_rail {
         title.put(
-            &format!("run {}/{}   ", run_index + 1, s.data.runs.len()),
+            &format!("[ ] run {}/{}   ", run_index + 1, s.data.runs.len()),
             p.muted,
         );
     }
@@ -304,8 +382,25 @@ fn main_pane(s: &State, width: usize, height: usize, has_rail: bool) -> Vec<Line
         p.ink,
     );
     let mut lines = vec![title.right(&progress, p.muted).done()];
+    let mut controls = Row::new(width, p.ink);
+    controls
+        .put("m ", p.muted)
+        .put(METRICS[s.grid.metric], p.accent)
+        .put("   s ", p.muted)
+        .put(SORTS[s.grid.sort], p.ink)
+        .put("   o oracle ", p.muted)
+        .put(if s.grid.hide_oracle { "off" } else { "on" }, p.ink);
+    let note = match s.grid.metric {
+        1 | 2 => "k = scored attempts per cell",
+        3 => "total per cell",
+        4 => "median per attempt",
+        _ => "/ filter tasks or models",
+    };
+    lines.push(controls.right(note, p.muted).done());
     if grid.tasks.is_empty() {
-        let text = if run.status.is_terminal() {
+        let text = if !s.trials().is_empty() {
+            "no matches · Esc clears search · o toggles oracle"
+        } else if run.status.is_terminal() {
             "no trials recorded for this run"
         } else {
             "waiting for the first trial"
@@ -314,7 +409,7 @@ fn main_pane(s: &State, width: usize, height: usize, has_rail: bool) -> Vec<Line
         lines.truncate(height);
         return lines;
     }
-    lines.push(summary_line(s, &grid, run, width));
+    lines.push(summary_line(s, &grid, width));
     lines.push(vec![]);
 
     let (row, col) = grid.cursor(s);
@@ -452,17 +547,21 @@ fn visible(at: usize, widths: &[usize], room: usize) -> Range<usize> {
     }
 }
 
-fn summary_line(s: &State, grid: &Grid<'_>, run: &RunSummary, width: usize) -> Line {
+fn summary_line(s: &State, grid: &Grid<'_>, width: usize) -> Line {
     let p = s.palette();
-    let x = summarize(grid.cells.values().map(Vec::as_slice));
+    let metric = if s.grid.metric < 3 { s.grid.metric } else { 0 };
+    let x = summarize(grid.cells.values().map(Vec::as_slice), metric);
     let mut row = Row::new(width, p.ink);
-    let Some(rate) = x.pass_1 else {
+    let Some(rate) = x.rate else {
         return row.put("no scored trials yet", p.muted).done();
     };
     let items = [
-        ("pass@1", format!("{:.0}%", rate * 100.0)),
+        (METRICS[metric], format!("{:.0}%", rate * 100.0)),
         ("passed", format!("{}/{}", x.passed, x.scored)),
-        ("cost", money(run.cost_usd)),
+        (
+            "cost",
+            money(grid.cells.values().flatten().map(|t| t.cost_usd).sum()),
+        ),
         ("median", x.median_ms.map_or("-".into(), duration)),
     ];
     for (label, value) in items {
@@ -501,13 +600,25 @@ fn cell_text(s: &State, cell: &[&TrialRecord]) -> (String, Color) {
         let queued = cell.iter().any(|t| t.status == TrialStatus::Queued);
         return (if queued { "queued" } else { "cancel" }.into(), p.muted);
     }
+    if s.grid.metric == 3 {
+        return (money(cell.iter().map(|t| t.cost_usd).sum()), p.ink);
+    }
+    if s.grid.metric == 4 {
+        return (
+            summarize([cell].into_iter(), 0)
+                .median_ms
+                .map_or("-".into(), duration),
+            p.ink,
+        );
+    }
     let c = cell.iter().filter(|t| passed(t)).count();
-    let color = match c {
-        0 => p.fail,
-        c if c == n => p.pass,
+    let value = rate(s.grid.metric, c as u64, n as u64);
+    let color = match value {
+        0.0 => p.fail,
+        1.0 => p.pass,
         _ => p.ink,
     };
-    (format!("{:.0}%", 100.0 * c as f64 / n as f64), color)
+    (format!("{:.0}%", 100.0 * value), color)
 }
 
 pub(super) fn status_color(s: &State, status: TrialStatus) -> Color {
@@ -851,6 +962,63 @@ mod tests {
     }
 
     #[test]
+    fn cancellations_count_only_toward_cost() {
+        let mut s = State::default();
+        let trials = [
+            trial("a", "", 0, TrialStatus::Passed),
+            trial("a", "", 1, TrialStatus::Failed),
+            trial("a", "", 2, TrialStatus::Cancelled),
+        ];
+        let cell = [&trials[0], &trials[1], &trials[2]];
+        for (metric, expected) in ["50%", "100%", "0%", "$1.50", "1.5s"]
+            .into_iter()
+            .enumerate()
+        {
+            s.grid.metric = metric;
+            assert_eq!(cell_text(&s, &cell).0, expected);
+        }
+    }
+
+    #[test]
+    fn projection_sorts_filters_and_keeps_the_correct_cell() {
+        use TrialStatus::{Failed, Passed, Queued};
+        let mut s = State::default();
+        s.data.suites.insert("a".into(), "z".into());
+        s.data.suites.insert("b".into(), "x".into());
+        s.data.suites.insert("c".into(), "x".into());
+        let mut trials = [
+            trial("a", "", 0, Passed),
+            trial("b", "", 0, Failed),
+            trial("c", "", 0, Queued),
+            trial("b", "", 0, Passed),
+        ];
+        trials[3].model = "oracle".into();
+        for (sort, expected) in [
+            ["a", "b", "c"],
+            ["b", "c", "a"],
+            ["b", "a", "c"],
+            ["a", "b", "c"],
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            s.grid.sort = sort;
+            let grid = Grid::project(&s, &trials);
+            assert_eq!(grid.tasks, expected);
+            assert_eq!(grid.cell(0, 1)[0].task_id, expected[0]);
+        }
+        s.query = "B P/M".into();
+        let grid = Grid::project(&s, &trials);
+        assert_eq!(grid.tasks, ["b"]);
+        assert_eq!(grid.variants.len(), 1);
+        assert_eq!(grid.cell(0, 0)[0].status, Failed);
+        s.query = "oracle".into();
+        assert_eq!(Grid::project(&s, &trials).tasks, ["b"]);
+        s.grid.hide_oracle = true;
+        assert!(Grid::project(&s, &trials).tasks.is_empty());
+    }
+
+    #[test]
     fn mods_get_their_own_column_and_attempts_sort() {
         use TrialStatus::{Failed, Passed};
         let trials = [
@@ -858,7 +1026,7 @@ mod tests {
             trial("b", "x", 0, Passed),
             trial("a", "y", 0, Passed),
         ];
-        let grid = Grid::new(&trials);
+        let grid = Grid::project(&State::default(), &trials);
         assert_eq!(grid.tasks, ["a", "b"]);
         assert_eq!(grid.variants.len(), 2);
         assert_eq!(grid.cell(1, 0)[0].attempt, 0);
@@ -876,12 +1044,15 @@ mod tests {
             trial("b", "", 2, RunningAgent),
             trial("c", "", 0, Cancelled),
         ];
-        let grid = Grid::new(&trials);
-        let x = summarize(grid.cells.values().map(Vec::as_slice));
+        let grid = Grid::project(&State::default(), &trials);
+        let summary = |metric| summarize(grid.cells.values().map(Vec::as_slice), metric);
+        let x = summary(0);
         assert_eq!((x.passed, x.scored), (3, 4));
-        assert_eq!(x.pass_1, Some(0.75));
+        assert_eq!(x.rate, Some(0.75));
+        assert_eq!(summary(1).rate, Some(1.0));
+        assert_eq!(summary(2).rate, Some(0.5));
         assert_eq!(x.median_ms, Some(1500));
-        assert_eq!(summarize([].into_iter()), Summary::default());
+        assert_eq!(summarize([].into_iter(), 0), Summary::default());
     }
 
     #[test]

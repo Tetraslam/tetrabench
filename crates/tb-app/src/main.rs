@@ -12,8 +12,11 @@ mod client;
 mod commands;
 mod data;
 mod demo;
+mod frame;
 mod overlays;
 mod picker;
+mod preferences;
+mod settings;
 mod theme;
 mod ui;
 mod views;
@@ -39,6 +42,11 @@ fn parse(args: Vec<String>) -> (Launch, Vec<String>) {
             "--demo" => launch.demo = true,
             "--dark" => launch.dark = Some(true),
             "--light" => launch.dark = Some(false),
+            "--theme" => {
+                launch.direction = value(&mut it)
+                    .as_deref()
+                    .and_then(rune_ui::DirectionTheme::from_id)
+            }
             "--daemon" => launch.daemon = value(&mut it),
             "--width" => w = value(&mut it).and_then(|v| v.parse::<f32>().ok()),
             "--height" => h = value(&mut it).and_then(|v| v.parse::<f32>().ok()),
@@ -119,11 +127,21 @@ fn spec() -> AppSpec<App> {
             ("engines-down", |s| {
                 scene_engines(s, include_str!("../fixtures/engines-down.json"));
             }),
-            ("palette", |s| s.palette.open()),
-            ("shortcuts", |s| s.dialog = Some(Dialog::Shortcuts)),
+            ("palette", |s| s.ws.palette.open()),
+            ("shortcuts", |s| {
+                s.open_dialog(Dialog::Shortcuts);
+            }),
+            ("settings", |s| {
+                s.open_dialog(Dialog::Settings);
+            }),
+            ("new-run-advanced", |s| {
+                s.new_run.seed(&s.data);
+                s.new_run.demo_matrix();
+                s.open_dialog(Dialog::NewRun);
+            }),
             ("new-run", |s| {
                 s.new_run.seed(&s.data);
-                s.dialog = Some(Dialog::NewRun);
+                s.open_dialog(Dialog::NewRun);
             }),
             ("new-run-task", |s| {
                 scene_view(s, View::Tasks);
@@ -138,13 +156,13 @@ fn spec() -> AppSpec<App> {
                 s.new_run.mods = 2;
                 s.new_run.mod_path =
                     rune::TextEdit::new("~/Programming/dotagents?disable=skill:critique");
-                s.dialog = Some(Dialog::NewRun);
+                s.open_dialog(Dialog::NewRun);
             }),
             ("new-run-filter", |s| {
                 s.new_run.seed(&s.data);
                 s.new_run.filter = rune::TextEdit::new("cache");
                 s.new_run.mods = 1;
-                s.dialog = Some(Dialog::NewRun);
+                s.open_dialog(Dialog::NewRun);
             }),
             ("search", |s| {
                 scene_view(s, View::Trajectory);
@@ -206,6 +224,7 @@ fn main() {
     let _ = LAUNCH.set(launch);
     rune::set_app_id("dev.tetraslam.tetrabench");
     RuneApp::new(spec())
+        .prewarm_shaders(rune_ui::reactive_field::shaders())
         .args(argv)
         .window_options(WindowOptions::default().min_size(MIN).resizable(true))
         .run();

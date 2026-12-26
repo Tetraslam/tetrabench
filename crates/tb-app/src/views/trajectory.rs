@@ -1,6 +1,7 @@
 //! Trajectory Inspector: one attempt read top to bottom, as the agent lived it. The trace holds
 //! the page; the verifier's gates, timings and cost stand beside it as evidence.
 
+mod controls;
 pub mod find;
 
 use rune::{
@@ -19,6 +20,7 @@ use crate::client::{self, Req};
 use crate::data::{self, Run, Trial};
 use crate::theme::verdict;
 use crate::ui;
+use controls::{Rollouts, Trace};
 use find::{Find, Terms};
 
 const SEARCH: &str = "traj-search";
@@ -41,9 +43,6 @@ const NUM_W: f32 = 38.0;
 const NUM_W_HOURS: f32 = 52.0;
 const KIND_W: f32 = 60.0;
 const TRAIL_W: f32 = 72.0;
-/// Output lines shown by a step at rest, and by the selected step before `Enter` opens it.
-const REST_LINES: usize = 3;
-const OPEN_LINES: usize = 16;
 /// The most lines any one block lays out; the artifact on disk has the rest.
 const MAX_LINES: usize = 4000;
 const LOG_ROW: f32 = 18.0;
@@ -79,7 +78,6 @@ impl Tab {
     }
 }
 
-#[derive(Default)]
 pub struct State {
     /// Run index, then trial index within that run.
     pub trial: Option<(usize, usize)>,
@@ -91,6 +89,13 @@ pub struct State {
     pub tab: Tab,
     /// Whether the selected step shows its whole output.
     pub expanded: bool,
+    pub preview_lines: usize,
+    pub wrap: bool,
+    pub wall_time: bool,
+    expand_all: bool,
+    trace: Trace,
+    rollouts: Rollouts,
+    rollout_search: SearchBarState,
     pub search: SearchBarState,
     /// Steps that contain the query, in order.
     matches: Vec<usize>,
@@ -106,6 +111,32 @@ pub struct State {
     pub run: Option<String>,
 }
 
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            trial: None,
+            step: 0,
+            follow: false,
+            tab: Tab::Timeline,
+            expanded: false,
+            preview_lines: 6,
+            wrap: true,
+            wall_time: false,
+            expand_all: false,
+            trace: Trace::All,
+            rollouts: Rollouts::All,
+            rollout_search: SearchBarState::default(),
+            search: SearchBarState::default(),
+            matches: Vec::new(),
+            find: Find::default(),
+            shown: false,
+            rail_hidden: false,
+            details: false,
+            run: None,
+        }
+    }
+}
+
 impl State {
     pub fn open(&mut self, run: usize, trial: usize, live: bool) {
         *self = Self {
@@ -113,6 +144,11 @@ impl State {
             step: if live { usize::MAX } else { 0 },
             follow: live,
             rail_hidden: self.rail_hidden,
+            preview_lines: self.preview_lines,
+            wrap: self.wrap,
+            wall_time: self.wall_time,
+            rollouts: self.rollouts,
+            rollout_search: std::mem::take(&mut self.rollout_search),
             ..Self::default()
         };
     }
@@ -155,7 +191,8 @@ fn reveal_rollout(s: &App, tx: &mut Tx) {
     if rollouts_shown(s)
         && let Some((r, i)) = s.traj.trial
         && let Some(run) = s.data.runs.get(r)
-        && let Some(group) = rollout_groups(&run.trials).position(|g| g.contains(&i))
+        && run.trials.get(i).is_some_and(|t| s.traj.includes(t))
+        && let Some(group) = visible_groups(s, run).position(|g| g.contains(&i))
     {
         tx.scroll_into_view_in(ROLLOUTS_SCROLL, group_key(group));
     }
@@ -190,12 +227,36 @@ fn current(s: &App) -> Option<(&Run, &Trial)> {
     Some((run, run.trials.get(t)?))
 }
 
+fn visible_groups<'a>(
+    s: &'a App,
+    run: &'a Run,
+) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
+    rollout_groups(&run.trials)
+        .filter(|group| group.clone().any(|i| s.traj.includes(&run.trials[i])))
+}
+
 fn step_count(s: &App) -> usize {
     current(s).map_or(0, |(_, t)| t.steps.len())
 }
 
+fn visible_step(s: &App, at: usize, forward: bool) -> Option<usize> {
+    let steps = &current(s)?.1.steps;
+    let includes = |&i: &usize| s.traj.trace.includes(&steps[i]);
+    if forward {
+        (at..steps.len()).find(includes)
+    } else {
+        (0..steps.len().min(at.saturating_add(1))).rfind(includes)
+    }
+}
+
 fn selected(s: &App) -> usize {
-    s.traj.step.min(step_count(s).saturating_sub(1))
+    let at = s.traj.step.min(step_count(s).saturating_sub(1));
+    if s.traj.trace == Trace::All {
+        return at;
+    }
+    visible_step(s, at, true)
+        .or_else(|| visible_step(s, at, false))
+        .unwrap_or(at)
 }
 
 fn scroll_key(trial: &Trial, tab: Tab) -> String {
@@ -313,6 +374,7 @@ fn follow(s: &mut App, on: bool, tx: &mut Tx) {
     let Some(key) = current(s).map(|(_, t)| scroll_key(t, Tab::Timeline)) else {
         return;
     };
+    s.settings.defaults.follow = on;
     s.traj.follow = on;
     if on {
         s.traj.tab = Tab::Timeline;
@@ -342,11 +404,15 @@ fn switch_attempt(s: &mut App, by: isize, tx: &mut Tx) {
 }
 
 fn open_attempt(s: &mut App, run: usize, trial: usize, tx: &mut Tx) {
+    let trace = s.traj.trace;
+    let expand_all = s.traj.expand_all;
     let tab = s.traj.tab;
     let details = s.traj.details;
     let search = std::mem::take(&mut s.traj.search);
     let found = std::mem::take(&mut s.traj.find);
     s.open_trial(run, trial, tx);
+    s.traj.trace = trace;
+    s.traj.expand_all = expand_all;
     s.traj.tab = tab;
     s.traj.details = details;
     s.traj.search = search;
@@ -378,8 +444,17 @@ fn step_rollout(s: &mut App, by: isize, tx: &mut Tx) {
     let Some((run, trial)) = s.traj.trial else {
         return;
     };
-    let n = s.data.runs.get(run).map_or(0, |r| r.trials.len());
-    if let Some(to) = trial.checked_add_signed(by).filter(|&to| to < n) {
+    let Some(r) = s.data.runs.get(run) else {
+        return;
+    };
+    let filtering = rollouts_shown(s);
+    let visible = |&i: &usize| !filtering || s.traj.includes(&r.trials[i]);
+    let next = if by > 0 {
+        (trial.saturating_add(1)..r.trials.len()).find(visible)
+    } else {
+        (0..trial.min(r.trials.len())).rfind(visible)
+    };
+    if let Some(to) = next {
         open_rollout(s, run, to, tx);
     }
 }
@@ -448,11 +523,15 @@ pub fn on_stream(s: &mut App, tx: &mut Tx) {
     let key = scroll_key(trial, Tab::Timeline);
     let terms = Terms::parse(s.traj.query());
     let last = trial.steps.len().checked_sub(1);
-    if let Some(i) = last
-        && s.traj.matches.last() != Some(&i)
-        && terms.in_step(&trial.steps[i])
-    {
-        s.traj.matches.push(i);
+    if let Some(i) = last {
+        let matched = s.traj.trace.includes(&trial.steps[i]) && terms.in_step(&trial.steps[i]);
+        match (s.traj.matches.last() == Some(&i), matched) {
+            (false, true) => s.traj.matches.push(i),
+            (true, false) => {
+                s.traj.matches.pop();
+            }
+            _ => {}
+        }
     }
     if s.traj.follow {
         s.traj.step = last.unwrap_or(0);
@@ -487,7 +566,7 @@ pub fn scene_live(s: &mut App) {
         run.live().then_some((r, t))
     });
     if let Some((r, t)) = live {
-        s.traj.open(r, t, true);
+        s.traj.open(r, t, s.settings.defaults.follow);
         s.traj.step = selected(s);
     }
 }
@@ -507,9 +586,16 @@ pub fn scene_agent_output(s: &mut App) {
 
 pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
     if press == Press::Esc {
+        if s.traj.rollout_search.open {
+            s.traj.rollout_search.clear_and_close(tx);
+            return true;
+        }
         let open = s.traj.search.is_active();
         if open {
             clear_search(s, tx);
+        } else if s.traj.rollout_search.is_active() && rollouts_shown(s) {
+            s.traj.rollout_search.clear_and_close(tx);
+            return true;
         } else if s.traj.details {
             toggle_details(s, tx);
             return true;
@@ -555,11 +641,16 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
     let at = selected(s);
     match press {
         Press::Char('i') => toggle_details(s, tx),
-        Press::Down if on_trace => select(s, at + 1, tx),
-        Press::Up if on_trace => select(s, at.saturating_sub(1), tx),
-        Press::Home if on_trace => select(s, 0, tx),
+        Press::Down if on_trace => select(s, visible_step(s, at + 1, true).unwrap_or(at), tx),
+        Press::Up if on_trace => select(
+            s,
+            visible_step(s, at.saturating_sub(1), false).unwrap_or(at),
+            tx,
+        ),
+        Press::Home if on_trace => select(s, visible_step(s, 0, true).unwrap_or(at), tx),
         Press::End if on_trace && live => follow(s, true, tx),
-        Press::End if on_trace => select(s, usize::MAX, tx),
+        Press::End if on_trace => select(s, visible_step(s, usize::MAX, false).unwrap_or(at), tx),
+        Press::Char('e') if on_trace => controls::expand(s, tx),
         Press::Down => tx.scroll_page(page, 1),
         Press::Up => tx.scroll_page(page, -1),
         Press::Home => tx.scroll_to_instant(page, 0.0, 0.0),
@@ -573,8 +664,8 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         }
         Press::Char('[') => step_rollout(s, -1, tx),
         Press::Char(']') => step_rollout(s, 1, tx),
-        Press::Char(',') => switch_attempt(s, -1, tx),
-        Press::Char('.') => switch_attempt(s, 1, tx),
+        Press::Char('-') => switch_attempt(s, -1, tx),
+        Press::Char('=') => switch_attempt(s, 1, tx),
         Press::Char('m') if !s.traj.matches.is_empty() => next_match(s, 1, tx),
         Press::Char('M') if !s.traj.matches.is_empty() => next_match(s, -1, tx),
         _ => return false,
@@ -618,7 +709,7 @@ pub fn hints(s: &App) -> Vec<Hint> {
     if s.traj.tab == Tab::Timeline {
         out.push((
             &["↵"],
-            if s.traj.expanded {
+            if s.traj.expanded ^ s.traj.expand_all {
                 "fold output"
             } else {
                 "full output"
@@ -729,6 +820,7 @@ pub fn view(s: &App, p: Paint) -> El {
         .shrink()
         .min_w(0.0)
         .min_h(0.0)
+        .children((s.traj.tab == Tab::Timeline).then(|| controls::trace(s, p)))
         .children(find::strip(s, p))
         .child(body);
     if trial.live() {
@@ -853,8 +945,9 @@ fn rollouts(s: &App, p: Paint) -> El {
     };
     let n = run.trials.len();
     // Share headings only when each column means the same attempt throughout.
-    let groups: Vec<_> = rollout_groups(&run.trials).collect();
-    let columns = groups.first().filter(|first| {
+    let groups: Vec<_> = visible_groups(s, run).collect();
+    let filtering = s.traj.rollouts != Rollouts::All || !s.traj.rollout_search.query().is_empty();
+    let columns = groups.first().filter(|_| !filtering).filter(|first| {
         groups.iter().all(|group| {
             run.trials[group.clone()]
                 .iter()
@@ -914,8 +1007,10 @@ fn rollouts(s: &App, p: Paint) -> El {
                     .collect::<Vec<_>>(),
             )
         }));
-    let list: El = if n == 0 {
-        let copy = if s.traj.run.is_some() || run.live() {
+    let list: El = if groups.is_empty() {
+        let copy = if n > 0 {
+            "no matching rollouts"
+        } else if s.traj.run.is_some() || run.live() {
             "loading rollouts"
         } else {
             "no rollouts recorded"
@@ -956,16 +1051,26 @@ fn rollouts(s: &App, p: Paint) -> El {
     };
     base.child(run_picker(s, p, at, run))
         .child(ui::hrule(p))
+        .child(controls::rollouts(s, p))
         .child(label)
         .child(list)
 }
 
-/// A rollout's mark: breathing teal while it runs, its verdict once it has one.
+/// A steady ring distinguishes live attempts even without color or motion.
 fn rollout_mark(s: &App, p: Paint, t: &Trial) -> El {
     let v = verdict(p);
     let slot = |mark: El| row().w(14.0).h(14.0).center().child(mark);
     match t.rec.status {
-        _ if t.live() => slot(ui::run_dot(p, s.offline(), 7.0)),
+        _ if t.live() && s.offline() => slot(ui::stale_dot(p, 12.0)),
+        _ if t.live() => slot(
+            row()
+                .key("live-ring")
+                .size(12.0, 12.0)
+                .radius(6.0)
+                .border(1.5, v.live)
+                .center()
+                .child(ui::live_dot(v.live, 5.0)),
+        ),
         TrialStatus::Passed => slot(ui::dot(v.pass, 7.0)),
         TrialStatus::Failed => slot(ui::dot(v.fail, 7.0)),
         TrialStatus::TimedOut => slot(icon(&icons::CLOCK, 13.0).color(v.warn).a11y_hidden()),
@@ -991,12 +1096,14 @@ fn rollout_row(
     else {
         return el();
     };
-    let lead = trials.iter().find(|t| t.live()).unwrap_or(&trials[0]);
+    let mut shown = trials.iter().filter(|t| s.traj.includes(t));
+    let Some(lead) = shown.clone().find(|t| t.live()).or_else(|| shown.next()) else {
+        return el();
+    };
     let task = &lead.rec.task_id;
-    let on = s
-        .traj
-        .trial
-        .is_some_and(|(r, i)| r == run && indices.contains(&i));
+    let on = s.traj.trial.is_some_and(|(r, i)| {
+        r == run && indices.contains(&i) && s.traj.includes(&trials[i - indices.start])
+    });
     let mut line = row()
         .key(group_key(group))
         .w_full()
@@ -1022,6 +1129,9 @@ fn rollout_row(
             lead,
         ));
     for (i, trial) in indices.zip(trials) {
+        if !s.traj.includes(trial) {
+            continue;
+        }
         line = line.child(rollout_attempt(s, p, run, i, trial, shared));
     }
     line
@@ -1173,6 +1283,29 @@ fn status_word(p: Paint, t: &Trial) -> (&'static str, Color, bool) {
 fn head(s: &App, p: Paint, run: &Run, trial: &Trial) -> El {
     let rec = &trial.rec;
     let siblings: Vec<(usize, &Trial)> = run.trials_for(&rec.task_id).collect();
+    let railed = rollouts_shown(s);
+    let task = text(rec.task_id.clone())
+        .role("heading")
+        .level(1)
+        .font(ui::title(p, 16.0))
+        .color(p.text())
+        .truncate()
+        .shrink()
+        .min_w(0.0)
+        .help(rec.task_id.clone());
+    // Keep the run visible when the picker folds away, even for namesakes.
+    let identity = if railed {
+        task
+    } else {
+        col().shrink().min_w(0.0).child(task).child(
+            text(format!("{} · {}", ui::short_id(&run.id), run.name))
+                .key("traj-run")
+                .font(ui::fig(p, 11.0))
+                .color(p.muted())
+                .truncate()
+                .help(format!("{} · {}", run.id, run.name)),
+        )
+    };
     let mut header = row()
         .key("traj-head")
         .w_full()
@@ -1180,18 +1313,7 @@ fn head(s: &App, p: Paint, run: &Run, trial: &Trial) -> El {
         .px(ui::PAD)
         .center_y()
         .gap(12.0)
-        .child(
-            text(rec.task_id.clone())
-                .role("heading")
-                .level(1)
-                .font(ui::title(p, 16.0))
-                .color(p.text())
-                .truncate()
-                .shrink()
-                .min_w(0.0)
-                .help(rec.task_id.clone()),
-        );
-    let railed = rollouts_shown(s);
+        .child(identity);
     let room = trace_w(s) - if railed { 0.0 } else { 150.0 };
     if siblings.len() > 1 && room >= 590.0 + siblings.len() as f32 * 32.0 {
         header = header.child(attempts(s, p, &siblings));
@@ -1391,8 +1513,39 @@ fn timeline(s: &App, p: Paint, trial: &Trial) -> El {
             _ => quiet_line(p, "no steps recorded", false),
         };
     }
+    let selection = selected(s);
+    let stack = col().key("steps").w_full().growth(GrowthSpec::default());
+    let stack = if s.traj.trace == Trace::All {
+        stack
+            .virtual_rows(
+                trial.steps.len(),
+                48.0,
+                |_: &App, i| row_key(i).into(),
+                move |s: &App, i| step_row(s, p, i, selection),
+            )
+            .virtual_rows_append_only()
+            .virtual_rows_version(&trial.rec.trial_id)
+    } else {
+        // A live upsert can change kind without changing the step count.
+        let indices: std::rc::Rc<[usize]> = trial
+            .steps
+            .iter()
+            .enumerate()
+            .filter_map(|(i, step)| s.traj.trace.includes(step).then_some(i))
+            .collect();
+        if indices.is_empty() {
+            return quiet_line(p, "no steps match this filter", false);
+        }
+        let keys = indices.clone();
+        stack.virtual_rows(
+            indices.len(),
+            48.0,
+            move |_: &App, i| row_key(keys[i]).into(),
+            move |s: &App, i| step_row(s, p, indices[i], selection),
+        )
+    };
     let following = s.traj.follow && trial.live();
-    let sel = row_key(selected(s));
+    let sel = row_key(selection);
     let viewport = col()
         .key(scroll_key(trial, Tab::Timeline))
         .w_full()
@@ -1410,22 +1563,7 @@ fn timeline(s: &App, p: Paint, trial: &Trial) -> El {
             }
             false
         })
-        .child(
-            col()
-                .key("steps")
-                .w_full()
-                .growth(GrowthSpec::default())
-                .virtual_rows(
-                    trial.steps.len(),
-                    48.0,
-                    |_: &App, i| row_key(i).into(),
-                    move |s: &App, i| step_row(s, p, i),
-                )
-                .virtual_rows_append_only()
-                .virtual_rows_version(&trial.rec.trial_id)
-                .reveal_selected(true)
-                .virtual_selected_row(Some(&sel)),
-        );
+        .child(stack.reveal_selected(true).virtual_selected_row(Some(&sel)));
     scrolled(p, viewport)
 }
 
@@ -1455,13 +1593,13 @@ fn second_ink(p: Paint, on: bool) -> Color {
     }
 }
 
-fn step_row(s: &App, p: Paint, i: usize) -> El {
+fn step_row(s: &App, p: Paint, i: usize, selection: usize) -> El {
     let Some((step, first)) =
         current(s).and_then(|(_, t)| Some((t.steps.get(i)?, t.steps.first()?)))
     else {
         return el();
     };
-    let on = i == selected(s);
+    let on = i == selection;
     let base = row()
         .key(row_key(i))
         .w_full()
@@ -1502,7 +1640,11 @@ fn step_row(s: &App, p: Paint, i: usize) -> El {
     let long = current(s)
         .and_then(|(_, t)| elapsed(first, t.steps.last()?))
         .is_some_and(|e| e.len() > 6);
-    let num_w = if long { NUM_W_HOURS } else { NUM_W };
+    let num_w = if long || s.traj.wall_time {
+        NUM_W_HOURS
+    } else {
+        NUM_W
+    };
     let mut gutter = col().w(num_w).items_end().child(
         text((i + 1).to_string())
             .font(if on {
@@ -1513,7 +1655,15 @@ fn step_row(s: &App, p: Paint, i: usize) -> El {
             .color(if on { p.text() } else { p.muted() })
             .nowrap(),
     );
-    if let Some(at) = elapsed(first, step) {
+    let stamp = if s.traj.wall_time {
+        step.timestamp
+            .as_deref()
+            .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|at| at.format("%H:%M:%S").to_string())
+    } else {
+        elapsed(first, step)
+    };
+    if let Some(at) = stamp {
         gutter = gutter.child(text(at).font(ui::fig(p, 10.5)).color(quiet).nowrap());
     }
 
@@ -1522,7 +1672,7 @@ fn step_row(s: &App, p: Paint, i: usize) -> El {
     let mut body = if blank {
         waiting(p, awaited, current(s).is_some_and(|(_, t)| t.live()))
     } else {
-        step_body(p, step, on, on && s.traj.expanded, &terms)
+        step_body(p, step, on, &s.traj, &terms)
     }
     .grow(1.0)
     .shrink()
@@ -1747,10 +1897,23 @@ fn message_text(step: &AtifStep) -> String {
 /// Running copy, with `code` between backticks set in the mono face.
 fn prose(p: Paint, src: &str, ink: Color, max_lines: Option<usize>) -> El {
     // Clamped copy runs on, so a blank line never spends one of its few lines.
-    let src = match max_lines {
+    let mut src = match max_lines {
         Some(_) => src.split_whitespace().collect::<Vec<_>>().join(" "),
         None => src.trim().to_owned(),
     };
+    // End a collapsed thought on a word, not a partially drawn glyph. Long
+    // unbroken tokens still have a bounded layout until their step opens.
+    if let Some(lines) = max_lines
+        && let Some((at, _)) = src.char_indices().nth(lines * 68)
+        && let Some(end) = src[..at].rfind(' ')
+    {
+        let more = src[end..].split_whitespace().count();
+        src.truncate(end);
+        src.push_str(&format!(
+            " … {more} more word{}",
+            if more == 1 { "" } else { "s" }
+        ));
+    }
     let mut shown = String::with_capacity(src.len());
     let mut spans = Vec::new();
     if src.contains("```") || src.matches('`').count() % 2 == 1 {
@@ -1774,7 +1937,7 @@ fn prose(p: Paint, src: &str, ink: Color, max_lines: Option<usize>) -> El {
         .max_w(760.0)
         .selectable(true);
     match max_lines {
-        Some(n) => t.max_lines(n),
+        Some(n) => t.max_lines(n + 2),
         None => t,
     }
 }
@@ -1832,7 +1995,7 @@ fn excerpt(src: &str, terms: &Terms, max: usize) -> Option<String> {
     if at < max {
         return None;
     }
-    let skip = at - 1;
+    let skip = if max == 1 { at } else { at - 1 };
     let rest: Vec<&str> = src.lines().skip(skip).collect();
     Some(format!("… {skip} lines above\n{}", rest.join("\n")))
 }
@@ -1863,24 +2026,34 @@ fn output_edge(p: Paint, key: &str) -> El {
         .border_sides([0.0, 0.0, 0.0, 2.0], p.spec.border_strong)
 }
 
-fn output(p: Paint, key: &str, src: &str, on: bool, expanded: bool, terms: &Terms) -> El {
+fn output(p: Paint, key: &str, src: &str, on: bool, state: &State, terms: &Terms) -> El {
     let ink = rune_ui::color::mix_srgb(second_ink(p, on), p.text(), 0.18);
-    if expanded || (on && !src.trim_end().contains('\n')) {
+    let expanded = state.expand_all ^ (on && state.expanded);
+    if state.wrap && expanded {
         return full(p, key, src, ink);
     }
-    let max = if on { OPEN_LINES } else { REST_LINES };
+    let preview = state.preview_lines.clamp(1, MAX_LINES);
+    let max = if expanded { MAX_LINES } else { preview };
     let cut = excerpt(src, terms, max);
     let mut lines = cut.as_deref().unwrap_or(src).lines();
-    let mut block = output_edge(p, key);
-    for line in lines.by_ref().take(max + usize::from(cut.is_some())) {
-        block = block.child(
-            text(if line.is_empty() { " " } else { line }.to_owned())
-                .font(ui::fig(p, 12.5))
-                .color(ink)
-                .truncate()
-                .selectable(true),
-        );
-    }
+    let shown = lines
+        .by_ref()
+        .take(max + usize::from(cut.is_some()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = text(shown)
+        .font(ui::fig(p, 12.5))
+        .color(ink)
+        .selectable(true);
+    let mut block = output_edge(p, key).child(if state.wrap {
+        body.wrap().w_full()
+    } else {
+        col()
+            .key("output-x")
+            .w_full()
+            .scroll_x()
+            .child(body.nowrap())
+    });
     let remaining = lines.count();
     if remaining > 0 {
         block = block.child(ui::word(p, &ui::more_lines(remaining), ink));
@@ -1888,8 +2061,9 @@ fn output(p: Paint, key: &str, src: &str, on: bool, expanded: bool, terms: &Term
     block
 }
 
-fn step_body(p: Paint, step: &AtifStep, on: bool, expanded: bool, terms: &Terms) -> El {
+fn step_body(p: Paint, step: &AtifStep, on: bool, state: &State, terms: &Terms) -> El {
     let mut c = col().gap(9.0);
+    let open = on || state.expand_all;
     let kind = step.kind();
     if let Some(r) = step
         .reasoning_content
@@ -1900,7 +2074,7 @@ fn step_body(p: Paint, step: &AtifStep, on: bool, expanded: bool, terms: &Terms)
             p,
             r,
             rune_ui::color::mix_srgb(p.text(), p.muted(), 0.24),
-            (!on).then_some(3),
+            (!open).then_some(3),
         ));
     }
     let message = message_text(step);
@@ -1911,18 +2085,18 @@ fn step_body(p: Paint, step: &AtifStep, on: bool, expanded: bool, terms: &Terms)
             _ => p.text(),
         };
         let lines = if kind == StepKind::System { 1 } else { 3 };
-        c = c.child(prose(p, &message, ink, (!on).then_some(lines)));
+        c = c.child(prose(p, &message, ink, (!open).then_some(lines)));
     }
     let results = step.observation.as_ref().map_or(&[][..], |o| &o.results);
     let mut drawn = vec![false; results.len()];
     for (n, call) in step.tool_calls.iter().enumerate() {
-        c = c.child(call_block(p, n, call, on));
+        c = c.child(call_block(p, n, call, open));
         for (r, res) in results.iter().enumerate() {
             if !drawn[r] && res.source_call_id.as_deref() == Some(&call.tool_call_id) {
                 drawn[r] = true;
                 let out = data::value_text(&res.content);
                 if !out.trim().is_empty() {
-                    c = c.child(output(p, &format!("out-{r}"), &out, on, expanded, terms));
+                    c = c.child(output(p, &format!("out-{r}"), &out, on, state, terms));
                 }
             }
         }
@@ -1930,7 +2104,7 @@ fn step_body(p: Paint, step: &AtifStep, on: bool, expanded: bool, terms: &Terms)
     for (r, res) in results.iter().enumerate().filter(|(r, _)| !drawn[*r]) {
         let out = data::value_text(&res.content);
         if !out.trim().is_empty() {
-            c = c.child(output(p, &format!("out-{r}"), &out, on, expanded, terms));
+            c = c.child(output(p, &format!("out-{r}"), &out, on, state, terms));
         }
     }
     c
@@ -2518,6 +2692,139 @@ mod tests {
         took
     }
 
+    fn click(rt: &mut Runtime<App>, key: &str) {
+        rt.click(key);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn trace_controls_keep_original_step_numbers_and_search_scope() {
+        let mut rt = demo();
+        let (r, t) = rt.state.traj.trial.unwrap();
+        rt.update(|s, _| {
+            s.data.runs[r].trials[t].steps = vec![
+                AtifStep::new(1, StepKind::Thinking, "needle"),
+                AtifStep::new(2, StepKind::ToolCall, "needle"),
+                AtifStep::new(3, StepKind::Error, "needle"),
+                AtifStep::new(4, StepKind::ToolResult, "needle"),
+            ];
+        });
+        rt.frame(0.0);
+        click(&mut rt, "trace-calls");
+        assert_eq!(selected(&rt.state), 1);
+        assert!(drawn(&rt, "step-0").is_none());
+        press(&mut rt, Press::Down);
+        assert_eq!(selected(&rt.state), 3);
+        press(&mut rt, Press::Up);
+        assert_eq!(selected(&rt.state), 1);
+        rt.update(|s, _| scene_search(s, "needle"));
+        rt.frame(0.0);
+        assert_eq!(rt.state.traj.matches, [1, 3]);
+        for (key, i) in [("trace-errors", 2), ("trace-think", 0)] {
+            click(&mut rt, key);
+            assert_eq!(rt.state.traj.matches, [i]);
+            assert_eq!(selected(&rt.state), i);
+        }
+        click(&mut rt, "trace-all");
+        assert_eq!(rt.state.traj.matches, [0, 1, 2, 3]);
+    }
+
+    #[test]
+    fn output_controls_change_the_rendered_preview_and_survive_attempt_changes() {
+        let mut rt = demo();
+        let (r, t) = rt.state.traj.trial.unwrap();
+        rt.update(|s, _| {
+            s.traj.preview_lines = 1;
+            s.traj.wrap = true;
+            s.traj.wall_time = false;
+            let mut first = AtifStep::new(1, StepKind::ToolResult, "one\ntwo\nthree\nfour");
+            first.timestamp = Some("2026-12-08T11:42:17+02:00".into());
+            s.data.runs[r].trials[t].steps = vec![first.clone(), first];
+        });
+        rt.frame(0.0);
+        assert!(says(&rt, "step-1", "3 more lines"));
+        click(&mut rt, "trace-preview");
+        assert!(says(&rt, "step-1", "1 more line"));
+        assert_eq!(rt.state.settings.defaults.preview_lines, 3);
+        click(&mut rt, "trace-time");
+        assert!(says(&rt, "step-0", "11:42:17"));
+        click(&mut rt, "trace-wrap");
+        assert!(drawn(&rt, "output-x").is_some());
+        assert!(press(&mut rt, Press::Char('e')));
+        assert!(says(&rt, "step-1", "four"));
+        press(&mut rt, Press::Enter);
+        assert!(!says(&rt, "step-0", "four"));
+        assert!(says(&rt, "step-1", "four"));
+        click(&mut rt, "trace-expand");
+        assert!(says(&rt, "step-1", "1 more line"));
+        press(&mut rt, Press::Char('='));
+        let state = &rt.state.traj;
+        assert_eq!(state.trial, Some((r, t + 1)));
+        assert_eq!(state.preview_lines, 3);
+        assert!(!state.wrap && state.wall_time);
+    }
+
+    #[test]
+    fn rollout_filters_apply_to_attempts_and_bracket_keys() {
+        let mut rt = demo();
+        let (r, _) = rt.state.traj.trial.unwrap();
+        rt.update(|s, _| {
+            s.traj.open(r, 0, false);
+            let trials = &mut s.data.runs[r].trials;
+            trials.truncate(4);
+            for (i, status) in [
+                TrialStatus::Passed,
+                TrialStatus::RunningAgent,
+                TrialStatus::Errored,
+                TrialStatus::TimedOut,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                trials[i].rec.task_id = if i == 3 { "other" } else { "sample" }.into();
+                trials[i].rec.status = status;
+            }
+        });
+        rt.frame(0.0);
+        for (filter, index) in [
+            ("rollouts-live", 1),
+            ("rollouts-passed", 0),
+            ("rollouts-failed", 2),
+        ] {
+            click(&mut rt, filter);
+            for i in 0..3 {
+                assert_eq!(drawn(&rt, &format!("rollout-{i}")).is_some(), i == index);
+            }
+        }
+        rt.update(|s, _| s.traj.rollout_search.edit = TextEdit::new("SAMple"));
+        rt.frame(0.0);
+        assert!(drawn(&rt, "rollout-3").is_none());
+        for _ in 0..2 {
+            press(&mut rt, Press::Char(']'));
+            assert_eq!(rt.state.traj.trial, Some((r, 2)));
+        }
+        press(&mut rt, Press::Esc);
+        press(&mut rt, Press::Char(']'));
+        assert_eq!(rt.state.traj.trial, Some((r, 3)));
+    }
+
+    #[test]
+    fn only_explicit_follow_changes_the_live_default() {
+        let (mut rt, r, t) = live();
+        press(&mut rt, Press::Up);
+        assert!(rt.state.settings.defaults.follow && !rt.state.traj.follow);
+        rt.update(|s, tx| s.open_trial(r, t, tx));
+        rt.frame(0.0);
+        assert!(rt.state.traj.follow);
+        press(&mut rt, Press::Char('f'));
+        assert!(!rt.state.settings.defaults.follow);
+        rt.update(|s, tx| s.open_trial(r, t, tx));
+        rt.frame(0.0);
+        assert!(!rt.state.traj.follow);
+        click(&mut rt, "follow");
+        assert!(rt.state.settings.defaults.follow);
+    }
+
     #[test]
     fn ten_thousand_steps_draw_only_what_shows() {
         let mut app = App::demo();
@@ -2908,6 +3215,17 @@ mod tests {
         let (r, t) = rt.state.traj.trial.unwrap();
         assert!(press(&mut rt, Press::Char(']')));
         assert_eq!(rt.state.traj.trial, Some((r, t + 1)));
+        let assert_run = |rt: &Runtime<App>| {
+            let (run, _) = current(&rt.state).unwrap();
+            let mark = drawn(rt, "traj-run").unwrap();
+            assert!(mark.visible[2] > 0.0 && mark.visible[3] > 0.0);
+            let label = mark.text.unwrap();
+            assert!(label.contains(ui::short_id(&run.id)) && label.contains(&run.name));
+        };
+        assert_run(&rt);
+        rt.update(|s, _| scene_live(s));
+        rt.frame(0.0);
+        assert_run(&rt);
     }
 
     #[test]
@@ -2973,10 +3291,11 @@ mod tests {
         let mut rt = demo();
         let (r, t) = rt.state.traj.trial.unwrap();
         press(&mut rt, Press::Tab);
-        press(&mut rt, Press::Char('.'));
+        assert!(press(&mut rt, Press::Char('=')));
         assert_eq!(rt.state.traj.trial, Some((r, t + 1)));
         assert_eq!(rt.state.traj.tab, Tab::Verifier);
-        press(&mut rt, Press::Char(','));
+        assert!(!press(&mut rt, Press::Char(',')));
+        assert!(press(&mut rt, Press::Char('-')));
         assert_eq!(rt.state.traj.trial, Some((r, t)));
     }
 

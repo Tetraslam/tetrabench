@@ -4,11 +4,15 @@
 //! neither is ever drawn as a zero.
 
 use rune::{Align, Color, El, LoopSpec, ScrollSpec, Shape, Tx, canvas_with, col, el, row, text};
-use rune_ui::{Paint, Toast, interact, ornament};
+use rune_ui::{
+    Button, ButtonSize, ButtonTone, Paint, Picker, PickerOption, PickerState, Toast, interact,
+    ornament,
+};
 
 use super::Hint;
 use crate::app::{App, Conn, Press};
 use crate::data::{EngineRow, EngineState, Engines, History, Layer, Reading, Sandbox, Slot};
+use crate::picker::shell;
 use crate::theme::verdict;
 use crate::ui;
 
@@ -46,24 +50,49 @@ pub struct State {
     /// A poll is out and unanswered.
     asked: bool,
     due: f64,
+    interval: Option<f64>,
+    paused: bool,
+    options: bool,
+    compact: bool,
+    suite: Option<String>,
+    suite_picker: PickerState,
 }
 
 impl State {
+    /// A settings edit made while the daemon was connecting wins over startup.
+    pub(crate) fn initial_interval(&mut self, interval: std::time::Duration) {
+        if self.interval.is_none() {
+            self.set_interval(interval);
+        }
+    }
+
+    pub fn set_interval(&mut self, interval: std::time::Duration) {
+        let seconds = interval.as_secs_f64().max(1.);
+        if self.due > 0. {
+            self.due += seconds - self.interval.unwrap_or(POLL_SECS);
+        }
+        self.interval = Some(seconds);
+    }
+
     /// Whether to poll now. True once per answer, so a slow daemon is never asked twice.
     pub fn ask(&mut self, now: f64) -> bool {
-        let ask = !self.asked && now >= self.due;
+        let ask = !self.paused && !self.asked && now >= self.due;
         self.asked |= ask;
         ask
     }
 
     pub fn answered(&mut self, now: f64) {
         self.asked = false;
-        self.due = now + POLL_SECS;
+        self.due = now + self.interval.unwrap_or(POLL_SECS);
     }
 
     /// When to look again; never while an answer, which wakes the window itself, is on its way.
     pub fn due(&self) -> f64 {
-        if self.asked { f64::INFINITY } else { self.due }
+        if self.asked || self.paused {
+            f64::INFINITY
+        } else {
+            self.due
+        }
     }
 }
 
@@ -262,7 +291,7 @@ pub fn view(s: &App, p: Paint) -> El {
             .max_w(420.0)
     });
     let paired = s.pane_w() >= 2.0 * CELL_MIN;
-    let grid = col()
+    let mut grid = col()
         .key("engines-grid")
         .w_full()
         .min_h_frac(1.0)
@@ -275,17 +304,36 @@ pub fn view(s: &App, p: Paint) -> El {
             engine_table(s, k),
             pool(k),
             p,
-        ))
-        .child(band(
-            "band-daemon",
-            0.0,
-            s.pane_w() >= 860.0,
-            daemon(s, k),
-            store(k),
-            p,
-        ))
-        .child(band("band-ns", 1.0, paired, local_ns(k), sandboxes(k), p))
-        .child(band("band-sync", 1.0, paired, tigris(k), layers(k), p));
+        ));
+    if !s.engines.compact {
+        grid = grid
+            .child(band(
+                "band-daemon",
+                0.0,
+                s.pane_w() >= 860.0,
+                daemon(s, k),
+                store(k),
+                p,
+            ))
+            .child(band("band-ns", 1.0, paired, local_ns(k), sandboxes(k), p))
+            .child(band("band-sync", 1.0, paired, tigris(k), layers(k), p));
+    }
+    let mut layer = vec![];
+    let options = s.engines.options.then(|| controls(s, p, &mut layer));
+    let mut actions: Vec<_> = fault.into_iter().collect();
+    actions.push(
+        Button::new(if s.engines.paused {
+            "Polling paused"
+        } else {
+            "Options"
+        })
+        .key("engine-options")
+        .tone(ButtonTone::Ghost)
+        .size(ButtonSize::Small)
+        .active(s.engines.options)
+        .on_press(|s: &mut App| s.engines.options ^= true)
+        .build(p),
+    );
     col()
         .w_full()
         .h_full()
@@ -295,18 +343,105 @@ pub fn view(s: &App, p: Paint) -> El {
             "engines-head",
             "Engines & Workers",
             context,
-            fault.into_iter().collect(),
+            actions,
         ))
+        .children(options)
         .child(ui::hrule(p))
-        .child(
+        .child(ui::scroller(
+            p,
             col()
                 .key("engines-scroll")
                 .scroll(ScrollSpec::default())
+                .scroll_edge_fade(22.)
                 .w_full()
                 .grow(1.0)
                 .min_h(0.0)
                 .child(grid),
+        ))
+        .children(layer)
+}
+
+fn controls(s: &App, p: Paint, layer: &mut Vec<El>) -> El {
+    let state = &s.engines;
+    let suites: Vec<_> = s
+        .data
+        .suites()
+        .into_iter()
+        .map(|name| PickerOption::new(name, format!("@{name}")))
+        .collect();
+    let picker = Picker::new(
+        "smoke-suite",
+        &suites,
+        Some(smoke_suite(s)),
+        &state.suite_picker,
+        |s: &mut App| &mut s.engines.suite_picker,
+    )
+    .placeholder("@systems-hard")
+    .label("Smoke-test suite")
+    .on_choose(|s, id, _| s.engines.suite = Some(id.to_owned()))
+    .build(p, layer);
+    let button = |label: &str, key: &str| Button::new(label).key(key).size(ButtonSize::Small);
+    row()
+        .key("engine-controls")
+        .w_full()
+        .flex_wrap()
+        .px(ui::PAD)
+        .pb(8.)
+        .gap(8.)
+        .center_y()
+        .child(
+            button(
+                if state.asked {
+                    "Checking…"
+                } else {
+                    "Check now"
+                },
+                "engine-refresh",
+            )
+            .disabled(state.asked || !matches!(s.conn, Conn::Online { .. }))
+            .on_press(|s: &mut App| {
+                if !s.engines.asked {
+                    s.engines.asked = true;
+                    s.send(crate::client::Req::LoadEngines);
+                }
+            })
+            .build(p),
         )
+        .child(
+            button(
+                &format!("Poll every {}s", state.interval.unwrap_or(POLL_SECS)),
+                "engine-auto",
+            )
+            .active(!state.paused)
+            .disabled(s.is_demo())
+            .on_press(|s: &mut App| s.engines.paused ^= true)
+            .build(p),
+        )
+        .child(
+            button("Pool only", "engine-compact")
+                .active(state.compact)
+                .on_press(|s: &mut App| s.engines.compact ^= true)
+                .build(p),
+        )
+        .child(ui::eyebrow(p, "smoke test"))
+        .child(picker)
+        .child(
+            button("Copy", "engine-copy")
+                .disabled(s.data.engines.rows.is_empty())
+                .on_press_tx(|s: &mut App, tx| {
+                    on_key(s, Press::Enter, tx);
+                })
+                .build(p),
+        )
+}
+
+fn smoke_suite(s: &App) -> &str {
+    let preferred = s.engines.suite.as_deref().unwrap_or("systems-hard");
+    if s.data.tasks.iter().any(|t| t.suite == preferred) {
+        preferred
+    } else {
+        s.data.tasks.first().map_or("systems-hard", |t| &t.suite)
+    }
 }
 
 /// Two cells of the panel grid: side by side with a rule between when `paired`, else stacked.
@@ -794,8 +929,22 @@ fn slots(k: Panel) -> El {
             .child(note(p, format!("{} {name}", e.slots(slot))))
     };
     let mut group = col().key("slots").w(LEDGER_W).gap(6.0);
-    if e.busy() > 0 {
-        group = group.child(entry(Slot::Busy, "busy"));
+    let busy = e.busy();
+    if busy > 0 {
+        let mut bar = row().key("checked-out").grow(1.).gap(2.).a11y_hidden();
+        // Very large counts use a solid bar instead of sub-pixel segments.
+        let segments = if busy <= 32 { busy } else { 1 };
+        for _ in 0..segments {
+            bar = bar.child(el().grow(1.).h(6.).fill(k.live()));
+        }
+        group = group.child(
+            row()
+                .w_full()
+                .center_y()
+                .gap(10.)
+                .child(note(p, format!("{busy} busy")))
+                .child(bar),
+        );
     }
     let warm: Vec<Slot> = e
         .pool
@@ -806,6 +955,7 @@ fn slots(k: Panel) -> El {
     if warm.is_empty() {
         return group;
     }
+    group = group.child(ui::eyebrow(p, &format!("idle capacity · {}", warm.len())));
     let mut legend = row().w_full().gap(12.0).child(entry(Slot::Idle, "warm"));
     // Only telemetry tells a container on its way from room for one.
     if e.telemetry {
@@ -1339,6 +1489,10 @@ fn layer_cell(k: Panel, l: &Layer, column: &str) -> El {
 }
 
 pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
+    if matches!(press, Press::Esc) && s.engines.options {
+        s.engines.options = false;
+        return true;
+    }
     let rows = &s.data.engines.rows;
     let Some(last) = rows.len().checked_sub(1) else {
         return false;
@@ -1354,7 +1508,11 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
                 return false;
             };
             // The oracle over one suite is the cheapest end-to-end proof that an engine works.
-            let cmd = format!("tb run @systems-hard --oracle --engine {}", r.kind);
+            let cmd = format!(
+                "tb run {} --oracle --engine {}",
+                shell(&format!("@{}", smoke_suite(s))),
+                shell(&r.kind)
+            );
             tx.copy(cmd.clone());
             s.toast(Toast::new("Copied smoke-test command").description(cmd), tx);
             return true;
@@ -1379,6 +1537,23 @@ pub fn hints(s: &App) -> Vec<Hint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn changing_or_pausing_the_interval_keeps_the_last_answer_as_origin() {
+        let mut s = State::default();
+        s.answered(50.);
+        s.set_interval(std::time::Duration::from_secs(3));
+        assert_eq!(s.due(), 53.);
+        s.paused = true;
+        assert!(!s.ask(100.));
+        assert!(s.due().is_infinite());
+        s.paused = false;
+        assert!(s.ask(100.));
+        s.set_interval(std::time::Duration::from_secs(20));
+        assert!(!s.ask(150.));
+        s.answered(151.);
+        assert_eq!(s.due(), 171.);
+    }
 
     #[test]
     fn polls_wait_for_their_answer_then_rest() {

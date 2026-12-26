@@ -363,6 +363,17 @@ pub(crate) fn demo() -> Data {
         data.trials.insert(run.run_id, trials);
     }
     data.tasks = STORIES.iter().map(|story| story.task.into()).collect();
+    data.task_tags = STORIES
+        .iter()
+        .map(|story| {
+            let tag = if story.perf.is_some() {
+                "performance"
+            } else {
+                "correctness"
+            };
+            (story.task.into(), vec![tag.into()])
+        })
+        .collect();
     data.suites = STORIES
         .iter()
         .map(|story| (story.task.into(), story.suite.into()))
@@ -877,7 +888,7 @@ fn sessions(now: DateTime<Utc>) -> Vec<MineSessionSummary> {
             "ses_demo01",
             "daemon leaks sandboxes after SIGKILL",
             "sandboxd",
-            0.94,
+            94.,
             "debugging,systems",
             9,
             31,
@@ -887,7 +898,7 @@ fn sessions(now: DateTime<Utc>) -> Vec<MineSessionSummary> {
             "ses_demo02",
             "search p99 regressed after the schema change",
             "searchd",
-            0.89,
+            89.,
             "perf,sqlite",
             26,
             22,
@@ -897,7 +908,7 @@ fn sessions(now: DateTime<Utc>) -> Vec<MineSessionSummary> {
             "ses_demo03",
             "address review comments on cursor paging",
             "webapp",
-            0.83,
+            83.,
             "reviews",
             49,
             17,
@@ -907,7 +918,7 @@ fn sessions(now: DateTime<Utc>) -> Vec<MineSessionSummary> {
             "ses_demo04",
             "GRPO loss goes NaN at step 1200",
             "trainer",
-            0.78,
+            78.,
             "ml,debugging",
             73,
             14,
@@ -917,7 +928,7 @@ fn sessions(now: DateTime<Utc>) -> Vec<MineSessionSummary> {
             "ses_demo05",
             "rename config keys",
             "webapp",
-            0.21,
+            21.,
             "refactor",
             121,
             0,

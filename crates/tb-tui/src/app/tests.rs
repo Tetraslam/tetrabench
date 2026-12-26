@@ -44,7 +44,7 @@ fn make_live(s: &mut State) {
     t.ended_at = None;
 }
 
-/// `cargo test -p tb-tui print_frames -- --nocapture`
+/// `TB_TUI_FRAMES=/tmp/opencode/tb-tui-overhaul cargo test -p tb-tui print_frames`
 #[test]
 fn print_frames() {
     for (w, h) in [(120, 36), (96, 28), (80, 24)] {
@@ -56,7 +56,11 @@ fn print_frames() {
             ("3", "analytics"),
             ("4", "diff"),
             ("5", "tasks"),
+            ("tab", "mine"),
+            ("tab", "tasks-return"),
             ("n", "new-run"),
+            ("tab", "new-run-advanced"),
+            (",", "settings"),
             ("?", "help"),
             ("2", "live"),
         ] {
@@ -77,6 +81,11 @@ fn print_frames() {
                 ui.draw(&app);
             }
             let frame = snapshot(&app);
+            if let Some(dir) = std::env::var_os("TB_TUI_FRAMES") {
+                std::fs::create_dir_all(&dir).unwrap();
+                let path = std::path::Path::new(&dir).join(format!("{name}-{w}x{h}.txt"));
+                std::fs::write(path, &frame).unwrap();
+            }
             println!("--- {name} {w}x{h} ---\n{frame}");
             assert_eq!(frame.lines().count(), usize::from(h));
             let label = match name {
@@ -84,14 +93,20 @@ fn print_frames() {
                 "trajectory" => "authority-fencing",
                 "analytics" => "claude-opus",
                 "diff" => "lease-clock-skew",
-                "tasks" => "systems-hard",
-                "new-run" => "deepseek",
+                "tasks" | "tasks-return" => "systems-hard",
+                "mine" => "mine",
+                "new-run" => "Harness",
+                "new-run-advanced" => "Timeout",
+                "settings" => "Theme",
                 "help" => "follow",
                 "live" => "thinking…",
                 _ => unreachable!(),
             };
-            assert!(frame.contains(label), "{name} missing {label}\n{frame}");
-            if matches!(name, "new-run" | "help") {
+            assert!(
+                frame.to_lowercase().contains(&label.to_lowercase()),
+                "{name} missing {label}\n{frame}"
+            );
+            if matches!(name, "new-run-advanced" | "settings" | "help") {
                 app.press("escape");
             }
         }
@@ -149,6 +164,35 @@ fn follow_stays_paused_across_events_until_resumed() {
         assert_eq!(ui.state.row + 1, ui.state.trace.steps.len());
         expect(&app, &["working", "thinking…"]);
     }
+}
+
+#[test]
+fn live_upserts_ignore_other_runs_and_keep_late_steps_in_order() {
+    let (app, ui) = setup();
+    make_live(&mut ui.borrow_mut().state);
+    app.press("2");
+    let mut ui = ui.borrow_mut();
+    let s = &mut ui.state;
+    let trial = s.trial().unwrap();
+    let run = trial.run_id.clone();
+    let id = trial.trial_id.clone();
+    let n = s.trace.steps.len();
+    let event = |run: &str, step, text: &str| {
+        Update::Event(DaemonEvent::TrialStep {
+            run_id: run.into(),
+            trial_id: id.clone(),
+            step: Box::new(AtifStep::new(n as u64 + step, StepKind::Assistant, text)),
+        })
+    };
+    s.update(event(&run, 2, "started"));
+    s.update(event(&run, 1, "late"));
+    s.update(event(&run, 2, "completed"));
+    s.update(event("stale", 2, "wrong run"));
+    assert_eq!(s.trace.steps.len(), n + 2);
+    assert_eq!(s.trace.steps[n].output(), Some("late"));
+    assert_eq!(s.trace.steps[n + 1].output(), Some("completed"));
+    ui.draw(&app);
+    expect(&app, &["completed"]);
 }
 
 #[test]
@@ -211,7 +255,9 @@ fn five_views_and_focus_capture() {
             Tasks,
             &["5 Tasks", "local-ns", "docker", "modal", "systems-hard"],
         ),
-        ("tab", Matrix, &["1 Matrix"]),
+        ("tab", Tasks, &["Mine"]),
+        ("tab", Tasks, &["5 Tasks"]),
+        ("1", Matrix, &["1 Matrix"]),
         ("shift+tab", Tasks, &["5 Tasks"]),
         ("escape", Matrix, &["1 Matrix"]),
     ] {
@@ -437,29 +483,250 @@ fn new_run_prefills_task_cycles_fields_and_cancels() {
     let selected = ui.borrow().state.data.tasks[1].clone();
     let before = snapshot(&app);
     app.press("n");
-    expect(&app, &["new run", &selected, "Demo mode", "Esc cancel"]);
-    assert!(!snapshot(&app).contains("Enter launch"));
-    app.press("down");
-    app.press("right");
-    expect(&app, &["Harness     claude-code"]);
-    for _ in 0..3 {
+    expect(&app, &["new run", &selected, "Demo mode"]);
+    assert!(!snapshot(&app).contains("Timeout"));
+    for _ in 0..4 {
         app.press("j");
-        app.press("l");
     }
-    expect(&app, &["Attempts    3"]);
+    app.type_text("2");
     app.press("enter");
-    expect(&app, &["Demo mode"]);
+    expect(&app, &["k=2"]);
     app.press("escape");
     assert_eq!(snapshot(&app), before);
     app.press("1");
     app.press("n");
-    expect(&app, &["Target      @all"]);
+    expect(&app, &["@all"]);
     app.press("right");
     let frame = snapshot(&app);
-    assert!(frame.contains("Target      @") && !frame.contains("Target      @all"));
+    assert!(frame.contains('@') && !frame.contains("@all"));
     app.press("escape");
     app.press("?");
     expect(&app, &["new run"]);
+}
+
+#[test]
+fn typed_sweep_reaches_the_worker_without_rounding_or_axis_loss() {
+    let (app, ui) = setup();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    {
+        let mut ui = ui.borrow_mut();
+        ui.state.demo = false;
+        ui.state.tx = Some(tx);
+        ui.state.defaults.models = vec!["my/base".into()];
+        ui.state.defaults.harness = "opencode".into();
+    }
+    for key in ["5", "n", "j", "space", "i"] {
+        app.press(key);
+    }
+    app.type_text("my/variant");
+    for key in ["enter", "enter", "j", "j", "j"] {
+        app.press(key);
+    }
+    app.type_text("12");
+    app.press("enter");
+    expect(&app, &["k=12", "24 trials"]);
+    app.press("shift+h");
+    expect(&app, &["k=7"]);
+    app.press("shift+l");
+    app.press("a");
+    for value in ["17", "1234"] {
+        app.press("j");
+        app.type_text(value);
+        app.press("enter");
+    }
+    expect(&app, &["17", "1234"]);
+    app.press("ctrl+enter");
+    let Command::Launch(spec) = rx.try_recv().unwrap() else {
+        panic!("expected launch")
+    };
+    assert_eq!(spec.models, ["my/base", "my/variant"]);
+    assert_eq!(spec.k, 12);
+    assert_eq!(spec.concurrency, Some(17));
+    assert_eq!(spec.timeout_secs, Some(1234));
+    assert_eq!(spec.expand("typed").unwrap().len(), 24);
+}
+
+#[test]
+fn suite_checklist_and_ablations_submit_encoded_alternatives() {
+    let (app, ui) = setup();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    {
+        let mut ui = ui.borrow_mut();
+        ui.state.demo = false;
+        ui.state.tx = Some(tx);
+    }
+    app.press("n");
+    app.press("space");
+    for suite in ["@systems-hard", "@perf-extreme"] {
+        app.press("/");
+        app.press("ctrl+u");
+        app.type_text(suite);
+        app.press("enter");
+        app.press("space");
+    }
+    app.press("enter");
+    for key in ["j", "j", "space", "j", "space", "enter", "tab"] {
+        app.press(key);
+    }
+    for _ in 0..5 {
+        app.press("j");
+    }
+    app.press("i");
+    app.type_text("/mods/a+b?disable=skill:x&set=flag=a+b&strip-missing-secrets=true");
+    for key in ["enter", "enter"] {
+        app.press(key);
+    }
+    expect(&app, &["20 trials"]);
+    for value in ["study", "alpha, beta", "lab"] {
+        app.press("j");
+        app.press("enter");
+        app.type_text(value);
+        app.press("enter");
+    }
+    app.press("j");
+    app.press("space");
+    assert!(rx.try_recv().is_err());
+    app.press("ctrl+enter");
+    let Command::Launch(spec) = rx.try_recv().unwrap() else {
+        panic!("expected launch")
+    };
+    assert_eq!(spec.tasks, ["@systems-hard", "@perf-extreme"]);
+    assert_eq!(spec.harnesses, ["opencode", "claude-code"]);
+    assert_eq!(
+        spec.mods,
+        [
+            "none",
+            "/mods/a%2Bb?disable=skill:x&set=flag=a%2Bb&strip-missing-secrets=true"
+        ]
+    );
+    assert_eq!(spec.name, "study");
+    assert_eq!(spec.tags, ["alpha", "beta"]);
+    assert_eq!(spec.profile.as_deref(), Some("lab"));
+    assert!(spec.notify);
+}
+
+#[test]
+fn view_shortcuts_change_the_visible_data_and_settings_cancel_cleanly() {
+    let (app, ui) = setup();
+    for (screen, controls) in [
+        ("1", &["m", "s"][..]),
+        ("2", &["v", "t", "b", "p"]),
+        ("3", &["x", "y", "l", "c", "s"]),
+        ("4", &["r", "i", "m", "s"]),
+        ("5", &["tab"]),
+    ] {
+        app.press(screen);
+        for key in controls {
+            let before = snapshot(&app);
+            app.press(key);
+            assert_ne!(snapshot(&app), before, "screen {screen}: {key}");
+        }
+    }
+    app.press("1");
+    let before = snapshot(&app);
+    let metric = ui.borrow().state.grid.metric;
+    app.press(",");
+    expect(&app, &["Theme"]);
+    app.press("l");
+    app.press("escape");
+    assert_eq!(ui.borrow().state.grid.metric, metric);
+    assert_eq!(snapshot(&app), before);
+}
+
+#[test]
+fn matrix_search_survives_inspection_and_clear_restores_the_grid() {
+    let (app, ui) = setup();
+    let original = matrix::shape(&ui.borrow().state);
+    app.press("/");
+    app.type_text("wal-torn");
+    app.press("enter");
+    assert_eq!(matrix::shape(&ui.borrow().state).0, 1);
+    app.press("enter");
+    assert_eq!(ui.borrow().state.trial().unwrap().task_id, "wal-torn-write");
+    app.press("escape");
+    assert_eq!(matrix::shape(&ui.borrow().state).0, 1);
+    app.press("escape");
+    assert_eq!(matrix::shape(&ui.borrow().state), original);
+    app.press("/");
+    app.type_text("opus");
+    assert_eq!(matrix::shape(&ui.borrow().state).1, 1);
+    app.press("escape");
+    assert_eq!(matrix::shape(&ui.borrow().state), original);
+}
+
+#[test]
+fn diff_pickers_confirm_cancel_and_swap() {
+    let (app, ui) = setup();
+    let pair = || {
+        let ui = ui.borrow();
+        (ui.state.base, ui.state.run)
+    };
+    app.press("4");
+    let original = pair();
+    for key in ["a", "j", "escape"] {
+        app.press(key);
+    }
+    assert_eq!(pair(), original);
+    for key in ["a", "j", "enter", "b", "k", "enter"] {
+        app.press(key);
+    }
+    let updated = pair();
+    assert_ne!(updated.0, original.0);
+    assert_ne!(updated.1, original.1);
+    app.press("s");
+    assert_eq!(pair(), (updated.1, updated.0));
+}
+
+#[test]
+fn task_audit_and_draft_need_confirmation_and_keep_the_filtered_target() {
+    let (app, ui) = setup();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    {
+        let mut ui = ui.borrow_mut();
+        ui.state.demo = false;
+        ui.state.tx = Some(tx);
+    }
+    for key in ["5", "s", "t", "j"] {
+        app.press(key);
+    }
+    let id = tasks::selected(&ui.borrow().state).unwrap().to_owned();
+    app.press("n");
+    expect(&app, &[&id]);
+    app.press("escape");
+    for key in ["c", "o", "escape", "c", "o", "n", "e"] {
+        app.press(key);
+    }
+    assert!(rx.try_recv().is_err());
+    app.press("enter");
+    let Command::Check(req) = rx.try_recv().unwrap() else {
+        panic!("expected check")
+    };
+    assert_eq!(req.tasks, [id]);
+    assert!(req.oracle && req.noop && req.engine.is_some());
+    app.press("tab");
+    assert!(matches!(rx.try_recv(), Ok(Command::Mine(_))));
+    for (key, value) in [("s", "42"), ("l", "17")] {
+        app.press(key);
+        app.type_text(value);
+        app.press("enter");
+        let Command::Mine(query) = rx.try_recv().unwrap() else {
+            panic!("expected query")
+        };
+        assert_eq!(query.min_score, Some(42.));
+        if key == "l" {
+            assert_eq!(query.limit, Some(17));
+        }
+    }
+    for key in ["j", "d", "escape", "d"] {
+        app.press(key);
+    }
+    assert!(rx.try_recv().is_err());
+    app.press("enter");
+    let Command::Draft(req) = rx.try_recv().unwrap() else {
+        panic!("expected draft")
+    };
+    assert_eq!(req.session_id, "ses_demo02");
+    assert!(req.output_dir.starts_with("benchmarks/mined"));
 }
 
 #[test]
@@ -474,7 +741,7 @@ fn submit_once_then_watch_acknowledged_run_after_stale_snapshot() {
     }
     app.press("5");
     app.press("n");
-    expect(&app, &["Model       my/model"]);
+    expect(&app, &["my/model"]);
     app.press("enter");
     app.press("enter");
     expect(&app, &["Submitting"]);

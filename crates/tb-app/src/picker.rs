@@ -1,10 +1,12 @@
 //! The run being composed in the new-run sheet: which tasks, which model, which mods. Nothing
 //! here draws; `overlays` does that.
 
-use rune::TextEdit;
-use tb_core::RunSpec;
+mod plan;
+pub(crate) use plan::shell;
+use rune::{TextEdit, Tx};
+use rune_ui::{ScrubNumber, TagInput};
 
-use crate::app::{ATTEMPTS, ENGINES, HARNESSES};
+use crate::app::{ENGINES, HARNESSES};
 use crate::data::{Dataset, TaskInfo};
 
 /// Models offered before any run has named one.
@@ -40,12 +42,33 @@ pub struct NewRun {
     pub model: TextEdit,
     pub harness: usize,
     pub engine: usize,
-    pub k: usize,
+    pub advanced: bool,
+    pub also: Vec<usize>,
+    pub k: ScrubNumber,
+    pub concurrency: ScrubNumber,
+    pub timeout: ScrubNumber,
+    pub auto: bool,
+    pub task_default: bool,
+    pub name: TextEdit,
+    pub profile: TextEdit,
+    pub tags: TagInput,
+    pub notify: bool,
+    pub alternatives: Vec<TextEdit>,
+    pub disable: TextEdit,
+    pub enable: TextEdit,
+    pub set: TextEdit,
+    pub strip: bool,
     /// Index into [`MODS`].
     pub mods: usize,
     pub mod_path: TextEdit,
     pub error: Option<&'static str>,
     pub mod_error: Option<&'static str>,
+}
+
+fn integer(value: f64, min: f64, max: f64) -> ScrubNumber {
+    ScrubNumber::new(value, min, max, 1.)
+        .expect("bounded integer")
+        .decimals(0)
 }
 
 impl Default for NewRun {
@@ -59,8 +82,23 @@ impl Default for NewRun {
             cursor: None,
             model: TextEdit::new(MODELS[0]),
             harness: 0,
-            engine: 1,
-            k: 1,
+            engine: ENGINES.iter().position(|e| *e == "docker").unwrap_or(0),
+            advanced: false,
+            also: vec![],
+            k: integer(1., 1., 999.),
+            concurrency: integer(4., 1., 256.),
+            timeout: integer(600., 10., 14400.).unit(" s"),
+            auto: false,
+            task_default: true,
+            name: TextEdit::new(""),
+            profile: TextEdit::new(""),
+            tags: TagInput::default(),
+            notify: false,
+            alternatives: vec![],
+            disable: TextEdit::new(""),
+            enable: TextEdit::new(""),
+            set: TextEdit::new(""),
+            strip: false,
             mods: 0,
             mod_path: TextEdit::new(""),
             error: None,
@@ -423,26 +461,96 @@ impl NewRun {
         }
     }
 
-    /// Discovered tasks in the run, and whether typed selectors may add to them.
-    pub fn count(&self, data: &Dataset) -> (usize, bool) {
-        let n = data.tasks.iter().filter(|t| self.covers(t)).count();
-        (n, !self.custom.is_empty() || !self.typed().is_empty())
+    pub fn tick(&mut self, tx: &mut Tx) -> bool {
+        use rune_ui::Tickable;
+        let now = tx.clock();
+        Tickable::tick(&mut self.k, now, tx)
+            | Tickable::tick(&mut self.concurrency, now, tx)
+            | Tickable::tick(&mut self.timeout, now, tx)
     }
 
-    pub fn oracle(&self) -> bool {
-        HARNESSES[self.harness] == "oracle"
+    pub fn apply_defaults(&mut self, d: &crate::settings::Defaults) {
+        self.engine = ENGINES
+            .iter()
+            .position(|e| *e == d.engine)
+            .unwrap_or(self.engine);
+        self.harness = HARNESSES
+            .iter()
+            .position(|&name| name == d.harness)
+            .unwrap_or(0);
+        self.also.clear();
+        self.model = TextEdit::new(&d.model);
+        self.k.set(d.k.into());
+        self.auto = d.concurrency.is_none();
+        self.concurrency.set(d.concurrency.unwrap_or(4).into());
+        self.task_default = d.timeout.is_none();
+        self.timeout.set(d.timeout.unwrap_or(600) as f64);
+        self.notify = d.notify;
     }
 
-    /// The mod stack as the command line writes it. The oracle takes none.
-    pub fn mod_source(&self) -> Option<String> {
-        if self.oracle() {
-            return None;
+    pub fn demo_matrix(&mut self) {
+        self.advanced = true;
+        self.harness = 0;
+        self.also = vec![2];
+        self.model = TextEdit::new(MODELS[..2].join(", "));
+        self.mods = 0;
+        self.alternatives = vec![TextEdit::new(DOTAGENTS)];
+        self.disable = TextEdit::new("skill:critique");
+        self.auto = false;
+        self.tags = TagInput::new(["ablation"]);
+        self.notify = true;
+    }
+
+    pub fn harnesses(&self) -> impl Iterator<Item = usize> + '_ {
+        std::iter::once(self.harness).chain(self.also.iter().copied())
+    }
+
+    pub fn toggle_harness(&mut self, i: usize) {
+        if !self.advanced {
+            self.harness = i;
+            self.also.clear();
+        } else if self.harness == i {
+            if !self.also.is_empty() {
+                self.harness = self.also.remove(0);
+            }
+        } else if let Some(at) = self.also.iter().position(|&x| x == i) {
+            self.also.remove(at);
+        } else {
+            self.also.push(i);
         }
-        Some(match MODS[self.mods] {
-            "dotagents" => DOTAGENTS.to_owned(),
-            "custom" => self.mod_path.text.trim().to_owned(),
-            none => none.to_owned(),
-        })
+    }
+
+    pub fn takes_model(&self) -> bool {
+        self.harnesses()
+            .any(|i| !matches!(HARNESSES[i], "oracle" | "custom"))
+    }
+
+    pub fn models(&self) -> Vec<String> {
+        let mut out = vec![];
+        for m in self
+            .model
+            .text
+            .split(',')
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            if !out.iter().any(|x| x == m) {
+                out.push(m.to_owned());
+            }
+        }
+        out
+    }
+
+    pub fn toggle_model(&mut self, m: &str) {
+        let mut models = self.models();
+        if !self.advanced {
+            models = vec![m.to_owned()];
+        } else if let Some(at) = models.iter().position(|x| x == m) {
+            models.remove(at);
+        } else {
+            models.push(m.to_owned());
+        }
+        self.model = TextEdit::new(models.join(", "));
     }
 
     /// Models one click away: the defaults, then whatever the runs on screen were made with.
@@ -458,69 +566,6 @@ impl NewRun {
         }
         out.truncate(MODEL_CHIPS);
         out
-    }
-
-    /// The command this sheet stands for, as you would type it.
-    pub fn command(&self) -> String {
-        self.command_parts().join(" ")
-    }
-
-    /// That command in the pieces it may be broken between: a flag stays with its value.
-    pub fn command_parts(&self) -> Vec<String> {
-        let mut parts = vec!["tb run".to_owned()];
-        parts.extend(self.targets());
-        if self.oracle() {
-            parts.push("--oracle".to_owned());
-        } else {
-            parts.push(format!("--harness {}", HARNESSES[self.harness]));
-            parts.push(format!("--model {}", self.model.text.trim()));
-        }
-        if let Some(source) = self.mod_source().filter(|s| !s.is_empty()) {
-            parts.push(format!("--mod {source}"));
-        }
-        parts.push(format!("--engine {}", ENGINES[self.engine]));
-        parts.push(format!("-k {}", ATTEMPTS[self.k]));
-        parts
-    }
-
-    /// What `tbd` is asked to run. `@all` is every task, which the wire says with no selector.
-    pub fn spec(&self) -> RunSpec {
-        let targets = self.targets();
-        let name = match targets.as_slice() {
-            [] => String::new(),
-            [one] => bare(one).to_owned(),
-            [first, rest @ ..] => format!("{}+{}", bare(first), rest.len()),
-        };
-        let models = if self.oracle() {
-            Vec::new()
-        } else {
-            vec![self.model.text.trim().to_owned()]
-        };
-        RunSpec {
-            name,
-            tasks: targets.into_iter().filter(|t| t != "@all").collect(),
-            models,
-            harnesses: vec![HARNESSES[self.harness].to_owned()],
-            // Layers are joined with `+`; each may start at home.
-            mods: self
-                .mod_source()
-                .map(|s| s.split('+').map(home).collect::<Vec<_>>().join("+"))
-                .into_iter()
-                .collect(),
-            engine: ENGINES[self.engine].to_owned(),
-            k: ATTEMPTS[self.k],
-            ..RunSpec::default()
-        }
-    }
-
-    /// Why this cannot launch yet, noted on the field at fault.
-    pub fn check(&mut self) -> bool {
-        self.error = self.targets().is_empty().then_some(NO_TARGET);
-        self.mod_error = self
-            .mod_source()
-            .is_some_and(|s| s.is_empty())
-            .then_some(NO_MOD);
-        self.error.is_none() && self.mod_error.is_none()
     }
 }
 
@@ -672,12 +717,12 @@ mod tests {
         assert!(n.check());
         assert!(
             n.command()
-                .contains(" --mod ./mods/lean?disable=skill:critique ")
+                .contains(" --mod './mods/lean?disable=skill:critique' ")
         );
         assert_eq!(n.spec().mods, ["./mods/lean?disable=skill:critique"]);
 
         // The oracle runs the reference solution: no model, no mods.
-        n.harness = HARNESSES.len() - 1;
+        n.harness = HARNESSES.iter().position(|&h| h == "oracle").unwrap();
         assert!(n.check());
         assert!(!n.command().contains("--mod") && !n.command().contains("--model"));
         assert!(n.spec().mods.is_empty() && n.spec().models.is_empty());

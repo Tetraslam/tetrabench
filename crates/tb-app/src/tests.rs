@@ -7,7 +7,7 @@ use rune_ui::DirectionTheme;
 use tb_core::{RunStatus, TrialStatus};
 
 use crate::app::{self, App, Conn, Dialog, Launch, MIN, Press, View, WINDOW, press_of};
-use crate::theme::BenchTheme;
+use crate::theme::DEFAULT;
 use crate::views::runs::Pane;
 use crate::{commands, data, overlays, parse, spec};
 
@@ -82,7 +82,7 @@ impl Rig {
 
 fn runtime(app: App, size: (f32, f32), dark: bool) -> Runtime<App> {
     let mut rt = Runtime::new(app, app::view, size, Env::new(dark, 2.0));
-    rt.state.dark = dark;
+    rt.state.ws.dark = Some(dark);
     rt
 }
 
@@ -169,16 +169,16 @@ fn every_workspace_survives_ragged_data() {
 
 #[test]
 fn overlays_and_borrowed_directions_draw() {
-    for dialog in [Dialog::Shortcuts, Dialog::NewRun] {
+    for dialog in [Dialog::Shortcuts, Dialog::NewRun, Dialog::Settings] {
         let mut app = App::demo();
-        app.dialog = Some(dialog);
+        app.open_dialog(dialog);
         let mut rt = runtime(app, WINDOW, true);
         rt.frame(0.0);
         rt.frame(1.0);
         assert!(!rt.elements().is_empty(), "{dialog:?}");
     }
     let mut app = App::demo();
-    app.palette.open();
+    app.ws.palette.open();
     let mut rt = runtime(app, WINDOW, false);
     rt.frame(0.0);
     assert!(
@@ -194,7 +194,7 @@ fn overlays_and_borrowed_directions_draw() {
     ] {
         for view in View::ALL {
             let mut app = App::demo();
-            app.theme = BenchTheme::Direction(theme);
+            app.ws.set_theme(theme);
             app.view = view;
             let mut rt = runtime(app, WINDOW, false);
             rt.frame(0.0);
@@ -350,51 +350,72 @@ fn moving_to_another_run_withdraws_a_pending_cancel() {
 #[test]
 fn window_keys_toggle_theme_sidebar_palette_and_sheets() {
     let mut r = Rig::new();
-    assert!(r.app.dark);
+    assert!(r.app.ws.is_dark());
     r.keys("t");
-    assert!(!r.app.dark);
+    assert!(!r.app.ws.is_dark());
     r.keys("t");
-    assert!(r.app.dark);
+    assert!(r.app.ws.is_dark());
 
-    assert_eq!(r.app.theme, BenchTheme::Instrument);
+    assert_eq!(r.app.ws.theme, DEFAULT);
     r.keys("]");
-    assert_eq!(r.app.theme, BenchTheme::Direction(DirectionTheme::ALL[0]));
+    assert_ne!(r.app.ws.theme, DEFAULT);
     r.keys("[");
-    assert_eq!(r.app.theme, BenchTheme::Instrument);
+    assert_eq!(r.app.ws.theme, DEFAULT);
     r.keys("[");
-    assert!(matches!(r.app.theme, BenchTheme::Direction(_)));
+    assert_ne!(r.app.ws.theme, DEFAULT);
     r.keys("]");
-    assert_eq!(r.app.theme, BenchTheme::Instrument);
+    assert_eq!(r.app.ws.theme, DEFAULT);
 
-    let open = r.app.sidebar.open;
+    let open = r.app.ws.sidebar.open;
     assert!(r.press(ctrl('b')));
-    assert_ne!(r.app.sidebar.open, open);
+    assert_ne!(r.app.ws.sidebar.open, open);
     assert!(r.press(ctrl('b')));
-    assert_eq!(r.app.sidebar.open, open);
+    assert_eq!(r.app.ws.sidebar.open, open);
 
     assert!(r.press(ctrl('k')));
-    assert!(r.app.palette.is_open());
+    assert!(r.app.ws.palette.is_open());
     // While the palette is up, bare keys are its query, not ours.
     assert!(!r.press(ch('2')));
     assert_eq!(r.app.view, View::Runs);
     assert!(r.press(ctrl('k')));
-    assert!(!r.app.palette.is_open());
+    assert!(!r.app.ws.palette.is_open());
 
     r.keys("?");
     assert_eq!(r.app.dialog, Some(Dialog::Shortcuts));
     assert!(!r.press(ch('2')), "a sheet owns its keys");
-    r.app.dialog = None;
+    r.esc();
 
     r.keys("n");
     assert_eq!(r.app.dialog, Some(Dialog::NewRun));
-    r.app.dialog = None;
+    r.esc();
     r.keys("R");
     assert_eq!(r.app.dialog, Some(Dialog::NewRun));
-    r.app.dialog = None;
+    r.esc();
 
-    let toasts = r.app.toasts.len();
+    let toasts = r.app.ws.toasts.len();
     r.keys("r");
-    assert_eq!(r.app.toasts.len(), toasts + 1, "refresh says what it did");
+    assert_eq!(
+        r.app.ws.toasts.len(),
+        toasts + 1,
+        "refresh says what it did"
+    );
+}
+
+#[test]
+fn settings_owns_escape_and_preserves_the_studio_when_only_appearance_changes() {
+    let mut r = Rig::new();
+    r.app.new_run.k.set(64.);
+    r.keys(",");
+    assert!(r.app.ws.layers.hit("dialog").is_some());
+    r.app.ws.set_theme(DirectionTheme::TufteDataInk);
+    r.esc();
+    assert!(r.app.ws.layers.hit("dialog").is_none());
+    r.keys("n");
+    assert_eq!(r.app.new_run.spec().k, 64);
+    r.esc().keys(",");
+    r.app.settings.defaults.k = 16;
+    r.esc().keys("n");
+    assert_eq!(r.app.new_run.spec().k, 16);
 }
 
 #[test]
@@ -590,9 +611,9 @@ fn an_empty_bench_copies_the_command_it_suggests() {
     r.app.data = data::Dataset::default();
     let cmd = r.app.suggested().expect("a first command");
     assert!(cmd.starts_with("tb run ") && cmd.ends_with("--oracle"));
-    let toasts = r.app.toasts.len();
+    let toasts = r.app.ws.toasts.len();
     r.keys("c");
-    assert_eq!(r.app.toasts.len(), toasts + 1, "copying says so");
+    assert_eq!(r.app.ws.toasts.len(), toasts + 1, "copying says so");
     assert!(App::demo().suggested().is_none());
 }
 
@@ -755,11 +776,11 @@ fn the_palette_reaches_every_workspace_run_and_action() {
     assert_eq!((r.app.view, r.app.runs.run), (View::Runs, 3));
     commands::run(&mut r.app, "mine", &mut r.tx);
     assert!(r.app.view == View::Tasks && r.app.tasks.miner);
-    commands::run(&mut r.app, "appearance", &mut r.tx);
-    assert!(!r.app.dark);
+    commands::run(&mut r.app, "toggle-mode", &mut r.tx);
+    assert!(!r.app.ws.is_dark());
     commands::run(&mut r.app, "theme-next", &mut r.tx);
     commands::run(&mut r.app, "theme-reset", &mut r.tx);
-    assert_eq!(r.app.theme, BenchTheme::Instrument);
+    assert_eq!(r.app.ws.theme, DEFAULT);
     commands::run(&mut r.app, "new-run", &mut r.tx);
     assert_eq!(r.app.dialog, Some(Dialog::NewRun));
     // Cancel is only offered while the selected run is running.
@@ -776,7 +797,7 @@ fn the_new_run_sheet_writes_the_command_it_will_run() {
     assert_eq!(
         r.app.new_run.command(),
         "tb run @systems-hard --harness opencode --model ~deepseek/deepseek-flash-latest \
-         --mod none --engine docker -k 3"
+         --mod none --engine docker -k 1 -j 4 --name systems-hard"
     );
     r.app.new_run.mods = 1;
     assert!(
@@ -786,11 +807,11 @@ fn the_new_run_sheet_writes_the_command_it_will_run() {
             .contains(" --mod ~/Programming/dotagents ")
     );
     r.app.new_run.harness = 4;
-    r.app.new_run.engine = 0;
-    r.app.new_run.k = 0;
+    r.app.new_run.engine = 1;
+    r.app.new_run.k.set(8.);
     assert_eq!(
         r.app.new_run.command(),
-        "tb run @systems-hard --oracle --engine local-ns -k 1"
+        "tb run @systems-hard --oracle --engine local-ns -k 8 -j 4 --name systems-hard"
     );
     r.app.new_run.clear();
     r.app.launch(&mut r.tx);
@@ -938,6 +959,8 @@ fn every_scene_named_in_the_brief_exists_and_draws() {
         "live",
         "live-paused",
         "new-run",
+        "new-run-advanced",
+        "settings",
         "pareto",
         "diff",
         "tasks",

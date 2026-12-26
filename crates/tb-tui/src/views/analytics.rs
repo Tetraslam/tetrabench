@@ -7,12 +7,89 @@ use crate::{
         quantile,
     },
 };
-use opentui::prelude::Color;
+use opentui::prelude::{Color, KeyEvent};
 use std::collections::{BTreeMap, HashMap};
 use tb_core::{RunSummary, TrialRecord, wilson_ci_95};
 
 const MAX_TILES: usize = 6;
 const MAX_RUNS: usize = 12;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct Options {
+    pub log: bool,
+    pub x: charts::Axis,
+    pub y: charts::Score,
+    pub ci: bool,
+    suite: Option<String>,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            log: true,
+            x: charts::Axis::Cost,
+            y: charts::Score::One,
+            ci: true,
+            suite: None,
+        }
+    }
+}
+
+fn suite<'a>(task: &'a str, known: &'a Suites) -> Option<&'a str> {
+    task.rsplit_once('/')
+        .map(|(s, _)| s)
+        .or_else(|| known.get(task).map(String::as_str))
+}
+
+pub(crate) fn key(s: &mut State, key: &KeyEvent) -> bool {
+    use charts::{Axis::*, Score::*};
+    if key.matches("x") {
+        s.plot.x = match s.plot.x {
+            Cost => Total,
+            Total => Wall,
+            Wall => Tokens,
+            Tokens => Cost,
+        };
+    } else if key.matches("y") {
+        s.plot.y = match s.plot.y {
+            One => Any,
+            Any => All,
+            All => One,
+        };
+    } else if key.matches("l") {
+        s.plot.log = !s.plot.log;
+    } else if key.matches("c") {
+        s.plot.ci = !s.plot.ci;
+    } else if key.matches("s") {
+        let next = s
+            .trials()
+            .iter()
+            .filter_map(|t| suite(&t.task_id, &s.data.suites))
+            .filter(|name| Some(*name) > s.plot.suite.as_deref())
+            .min()
+            .map(str::to_owned);
+        s.plot.suite = next;
+    } else {
+        return false;
+    }
+    s.row = 0;
+    true
+}
+
+impl Options {
+    pub fn cells(&self, trials: &[TrialRecord], known: &Suites) -> (Vec<Cell>, usize) {
+        let mut count = 0;
+        let selected = trials
+            .iter()
+            .filter(|t| {
+                self.suite
+                    .as_deref()
+                    .is_none_or(|name| suite(&t.task_id, known) == Some(name))
+            })
+            .inspect(|_| count += 1);
+        (charts::group(selected), count)
+    }
+}
 
 /// The visible slice, scrolled by `s.row`. With `s.kitty` the Pareto plot is
 /// left out because the caller mounts it as an image above these lines.
@@ -31,29 +108,52 @@ pub(crate) fn max_row(s: &State, width: usize, height: usize) -> usize {
 type Suites = HashMap<String, String>;
 
 fn all(s: &State, width: usize, height: usize) -> Vec<Line> {
-    page(
+    configured(
         s.trials(),
         &s.data.runs,
         &s.data.suites,
         Ink::of(s),
-        width,
-        height,
+        (width, height),
         s.kitty,
+        &s.plot,
     )
 }
 
-fn page(
+fn configured(
     trials: &[TrialRecord],
     runs: &[RunSummary],
     known: &Suites,
     ink: Ink,
-    width: usize,
-    height: usize,
+    (width, height): (usize, usize),
     kitty: bool,
+    options: &Options,
 ) -> Vec<Line> {
-    let cells = charts::cells(trials);
+    let (cells, count) = options.cells(trials, known);
     let mut out: Vec<Line> = Vec::new();
+    let controls = vec![
+        (
+            format!("x {}   y {}   ", options.x.label(), options.y.label(&cells)),
+            ink.ink,
+        ),
+        (
+            format!(
+                "l {}   c Wilson {}   s {}",
+                if options.log { "log" } else { "linear" },
+                if options.ci { "on" } else { "off" },
+                options.suite.as_deref().unwrap_or("all suites")
+            ),
+            ink.muted,
+        ),
+    ];
+    out.push(controls);
     if cells.is_empty() {
+        if options.suite.is_some() {
+            out.push(vec![(
+                "No scored trials in this suite. Press s to change suites.".into(),
+                ink.muted,
+            )]);
+            return out.into_iter().map(|l| clip(l, width)).collect();
+        }
         out.push(vec![("no scored trials in this run yet".into(), ink.ink)]);
         out.push(vec![
             ("start one with ".into(), ink.muted),
@@ -61,24 +161,23 @@ fn page(
         ]);
     } else {
         let runners = charts::contestants(&cells);
+        let available = runners.iter().any(|c| options.x.value(c).is_some());
+        if available {
+            out.push(vec![
+                ("● frontier".into(), ink.accent),
+                ("   ○ undominated   • dominated".into(), ink.muted),
+            ]);
+        }
         if !kitty {
-            if runners.iter().any(|c| c.cost.is_some()) {
-                let mut heading = title("pass rate", ink);
-                if width >= 64 {
-                    heading.push((
-                        "     ● frontier   ○ undominated   • dominated".into(),
-                        ink.muted,
-                    ));
-                }
-                out.push(heading);
+            if available {
                 // Leave the ranking intact and start reliability below the fold.
-                let rows = height.saturating_sub(cells.len() + 4).clamp(8, 26);
-                out.extend(charts::pareto_braille(trials, ink, width, rows));
+                let rows = height.saturating_sub(cells.len() + 5).clamp(8, 26);
+                out.extend(charts::braille(&cells, options, ink, width, rows));
             } else {
-                out.push(vec![("no cost data".into(), ink.muted)]);
+                out.push(vec![(format!("no {} data", options.x.label()), ink.muted)]);
             }
         }
-        section(&mut out, leaderboard(&cells, trials, ink, width));
+        section(&mut out, leaderboard(&cells, count, ink, width, options.ci));
         section(&mut out, reliability(&runners, ink, width));
         if width >= 112 {
             let half = (width - 4) / 2;
@@ -99,10 +198,10 @@ fn page(
 // ---------------------------------------------------------------------------
 // Sections
 
-fn leaderboard(cells: &[Cell], trials: &[TrialRecord], ink: Ink, width: usize) -> Vec<Line> {
+fn leaderboard(cells: &[Cell], count: usize, ink: Ink, width: usize, show_ci: bool) -> Vec<Line> {
     let scored: u64 = cells.iter().map(|c| c.total.n).sum();
     let mut out = Vec::new();
-    let strip = if width >= 86 {
+    let strip = if width >= 86 && show_ci {
         width.saturating_sub(68).min(40)
     } else {
         0
@@ -111,7 +210,10 @@ fn leaderboard(cells: &[Cell], trials: &[TrialRecord], ink: Ink, width: usize) -
     // rank 4, passes 9, rate 6, interval 12, cost 9, latency 9
     let fixed = 40 + if timing { 9 } else { 0 } + if strip > 0 { strip + 2 } else { 0 };
     let name = name_width(cells.iter(), width.saturating_sub(fixed)).max(8);
-    let mut head = format!("{:>9}{:>6}{:>12}", "passed", "rate", "95% Wilson");
+    let mut head = format!("{:>9}{:>6}", "passed", "rate");
+    if show_ci {
+        head.push_str("  95% Wilson");
+    }
     if strip > 0 {
         head.push_str(&format!("  {:<strip$}", "0%"));
         let end = head.len() - 4;
@@ -139,14 +241,16 @@ fn leaderboard(cells: &[Cell], trials: &[TrialRecord], ink: Ink, width: usize) -
             (pad(&c.label, name), color),
             (format!("{:>9}", ratio(c.total)), ink.muted),
             (format!("{:>6}", percent(c.total.rate())), color),
-            (
+        ];
+        if show_ci {
+            line.push((
                 format!(
                     "{:>12}",
                     format!("{:.0}–{:.0}", ci.low * 100.0, ci.high * 100.0)
                 ),
                 ink.muted,
-            ),
-        ];
+            ));
+        }
         if strip > 0 {
             line.push(("  ".into(), ink.muted));
             line.extend(whisker(ci.low, c.total.rate(), ci.high, strip, ink));
@@ -158,11 +262,8 @@ fn leaderboard(cells: &[Cell], trials: &[TrialRecord], ink: Ink, width: usize) -
         }
         out.push(line);
     }
-    if scored < trials.len() as u64 {
-        out.push(vec![(
-            format!("{scored}/{} scored", trials.len()),
-            ink.muted,
-        )]);
+    if scored < count as u64 {
+        out.push(vec![(format!("{scored}/{count} scored"), ink.muted)]);
     }
     out
 }
@@ -251,10 +352,7 @@ fn suites(cells: &[&Cell], known: &Suites, ink: Ink, width: usize) -> Vec<Line> 
     let mut grouped = false;
     for (i, c) in cells.iter().enumerate() {
         for (task, tally) in &c.tasks {
-            let suite = task
-                .rsplit_once('/')
-                .map(|(s, _)| s)
-                .or_else(|| known.get(task.as_str()).map(String::as_str));
+            let suite = suite(task, known);
             grouped |= suite.is_some();
             let suite = suite.unwrap_or(task);
             let slot = groups
@@ -537,6 +635,26 @@ mod tests {
     use crate::charts::tests::{INK, field, model};
     use tb_core::TrialStatus;
 
+    fn page(
+        trials: &[TrialRecord],
+        runs: &[RunSummary],
+        known: &Suites,
+        ink: Ink,
+        width: usize,
+        height: usize,
+        kitty: bool,
+    ) -> Vec<Line> {
+        configured(
+            trials,
+            runs,
+            known,
+            ink,
+            (width, height),
+            kitty,
+            &Options::default(),
+        )
+    }
+
     fn text(lines: &[Line]) -> String {
         lines
             .iter()
@@ -561,6 +679,36 @@ mod tests {
                 ..Default::default()
             },
         ]
+    }
+
+    #[test]
+    fn selected_suite_filters_scored_attempts_before_aggregation() {
+        let opts = Options {
+            suite: Some("sys".into()),
+            ci: false,
+            ..Options::default()
+        };
+        let (cells, count) = opts.cells(&field(), &HashMap::new());
+        assert_eq!(count, 25);
+        assert!(
+            cells
+                .iter()
+                .all(|c| c.tasks.len() == 1 && c.tasks.contains_key("sys/a"))
+        );
+        for (width, height) in [(96, 28), (120, 36)] {
+            let lines = configured(
+                &field(),
+                &[],
+                &HashMap::new(),
+                INK,
+                (width, height),
+                false,
+                &opts,
+            );
+            let shown = text(&lines[..height.min(lines.len())]);
+            assert!(shown.contains("● frontier") && shown.contains("s sys"));
+            assert!(!shown.contains("95% Wilson"));
+        }
     }
 
     #[test]
@@ -609,7 +757,7 @@ mod tests {
             40,
             true,
         ));
-        assert!(kitty.starts_with("leaderboard"));
+        assert!(kitty.contains("leaderboard"));
     }
 
     #[test]

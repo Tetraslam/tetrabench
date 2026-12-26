@@ -28,6 +28,7 @@ pub(crate) struct Data {
     /// Keyed by run ID.
     pub trials: HashMap<String, Vec<TrialRecord>>,
     pub tasks: Vec<String>,
+    pub task_tags: HashMap<String, Vec<String>>,
     pub suite_names: Vec<String>,
     /// Task ID to the name of the directory containing it.
     pub suites: HashMap<String, String>,
@@ -45,6 +46,9 @@ pub(crate) struct Trace {
 
 #[derive(Debug)]
 pub(crate) enum Command {
+    Check(tb_core::CheckTasksRequest),
+    Mine(tb_core::MineSessionsQuery),
+    Draft(tb_core::MineDraftRequest),
     Launch(Box<tb_core::RunSpec>),
     Refresh,
     Inspect { run_id: String, trial_id: String },
@@ -52,6 +56,8 @@ pub(crate) enum Command {
 
 #[derive(Debug)]
 pub(crate) enum Update {
+    Action(String),
+    Sessions(Result<Vec<MineSessionSummary>, String>),
     Launched(Result<String, String>),
     /// Replaces everything loaded so far.
     Data(Data),
@@ -131,8 +137,10 @@ impl TuiDataSource {
 }
 
 enum Done {
+    Checked(anyhow::Result<String>),
+    Drafted(anyhow::Result<String>),
     Launched(anyhow::Result<String>),
-    Loaded(Data),
+    Loaded(Box<Data>),
     Mined(anyhow::Result<Vec<MineSessionSummary>>),
     Traced(String, anyhow::Result<Trace>),
 }
@@ -172,9 +180,34 @@ pub(crate) async fn worker(
         tokio::select! {
             command = commands.recv() => match command {
                 None => return,
-                Some(Command::Launch(spec))=>{
-                    let Some(daemon)=source.daemon.clone() else {send(Update::Launched(Err("offline: start tbd to launch runs".into())));continue;};
-                    jobs.spawn(async move {Done::Launched(daemon.launch(&spec).await)});
+                Some(Command::Mine(query)) => {
+                    if source.daemon.is_none() {
+                        send(Update::Sessions(Err("Offline · start tbd to mine sessions".into())));
+                        continue;
+                    }
+                    state.query = query;
+                    state.mine(&source, &mut jobs);
+                }
+                Some(Command::Check(request)) => {
+                    let Some(daemon) = source.daemon.clone() else {
+                        send(Update::Action("Offline · start tbd to check tasks".into()));
+                        continue;
+                    };
+                    jobs.spawn(async move { Done::Checked(daemon.check(&request).await) });
+                }
+                Some(Command::Draft(request)) => {
+                    let Some(daemon) = source.daemon.clone() else {
+                        send(Update::Action("Offline · start tbd to draft tasks".into()));
+                        continue;
+                    };
+                    jobs.spawn(async move { Done::Drafted(daemon.draft(&request).await) });
+                }
+                Some(Command::Launch(spec)) => {
+                    let Some(daemon) = source.daemon.clone() else {
+                        send(Update::Launched(Err("offline: start tbd to launch runs".into())));
+                        continue;
+                    };
+                    jobs.spawn(async move { Done::Launched(daemon.launch(&spec).await) });
                 }
                 Some(Command::Refresh) => {
                     state.refresh(&source, &mut jobs);
@@ -209,20 +242,18 @@ pub(crate) async fn worker(
             Some(done) = jobs.join_next() => match done {
                 Err(error) => {
                     // Which job died is unknown, so unblock all of them.
-                    state = State { sessions: state.sessions, ..Default::default() };
+                    state = State { sessions: state.sessions, query: state.query, ..Default::default() };
                     send(Update::Error(format!("background job failed: {error}")));
                 }
-                Ok(Done::Launched(result))=>{
-                    let accepted=result.is_ok();
-                    send(Update::Launched(result.map_err(|e|format!("{e:#}"))));
-                    if accepted {state.refresh(&source,&mut jobs);}
+                Ok(Done::Launched(result)) => {
+                    if result.is_ok() {
+                        state.refresh(&source, &mut jobs);
+                    }
+                    send(Update::Launched(result.map_err(|e| format!("{e:#}"))));
                 }
                 Ok(Done::Loaded(mut data)) => {
                     data.sessions.clone_from(&state.sessions);
-                    if let Some(error) = &state.mine_error {
-                        push_error(&mut data.error, error.clone());
-                    }
-                    send(Update::Data(data));
+                    send(Update::Data(*data));
                     // The snapshot may predate these.
                     for event in state.replay.drain(..) {
                         send(Update::Event(event));
@@ -234,16 +265,23 @@ pub(crate) async fn worker(
                 }
                 Ok(Done::Mined(result)) => {
                     state.mining = false;
-                    match result {
-                        Ok(sessions) => {
-                            state.sessions = sessions;
-                            state.mine_error = None;
+                    if std::mem::take(&mut state.remine) {
+                        state.mine(&source, &mut jobs);
+                    } else {
+                        if let Ok(sessions) = &result {
+                            state.sessions.clone_from(sessions);
                         }
-                        Err(error) => state.mine_error = Some(format!("mined sessions: {error:#}")),
+                        send(Update::Sessions(result.map_err(|e| format!("mined sessions: {e:#}"))));
                     }
-                    if !state.loading {
+                }
+                Ok(Done::Checked(result)) => {
+                    send(Update::Action(result.unwrap_or_else(|e| format!("Check failed: {e:#}"))));
+                }
+                Ok(Done::Drafted(result)) => {
+                    if result.is_ok() {
                         state.refresh(&source, &mut jobs);
                     }
+                    send(Update::Action(result.unwrap_or_else(|e| format!("Draft failed: {e:#}"))));
                 }
                 Ok(Done::Traced(trial_id, result)) => {
                     let streamed = state.tracing.remove(&trial_id).unwrap_or_default();
@@ -266,12 +304,13 @@ struct State {
     /// Another refresh was requested while one was in flight.
     reload: bool,
     mining: bool,
+    remine: bool,
+    query: tb_core::MineSessionsQuery,
     /// State events that arrived while a snapshot was in flight.
     replay: Vec<DaemonEvent>,
     /// Traces in flight, with the steps streamed since each was requested.
     tracing: HashMap<String, Vec<AtifStep>>,
     sessions: Vec<MineSessionSummary>,
-    mine_error: Option<String>,
 }
 
 impl State {
@@ -282,16 +321,18 @@ impl State {
         }
         self.loading = true;
         let source = source.clone();
-        jobs.spawn(async move { Done::Loaded(source.load().await) });
+        jobs.spawn(async move { Done::Loaded(Box::new(source.load().await)) });
     }
 
     fn mine(&mut self, source: &TuiDataSource, jobs: &mut JoinSet<Done>) {
-        if let Some(daemon) = &source.daemon
-            && !self.mining
-        {
+        if self.mining {
+            // Coalesce rapid filter changes. Never publish a stale ranking.
+            self.remine = true;
+        } else if let Some(daemon) = &source.daemon {
             self.mining = true;
             let daemon = daemon.clone();
-            jobs.spawn(async move { Done::Mined(daemon.sessions().await) });
+            let query = self.query.clone();
+            jobs.spawn(async move { Done::Mined(daemon.sessions(&query).await) });
         }
     }
 
@@ -329,7 +370,8 @@ impl Data {
                 Some((task.id.clone(), suite.to_string_lossy().into_owned()))
             })
             .collect();
-        self.tasks = tasks.into_iter().map(|task| task.id).collect();
+        self.tasks = tasks.iter().map(|task| task.id.clone()).collect();
+        self.task_tags = tasks.into_iter().map(|task| (task.id, task.tags)).collect();
     }
 }
 

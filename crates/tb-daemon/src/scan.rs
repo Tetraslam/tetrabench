@@ -116,14 +116,17 @@ fn writer_active(layout: &RunLayout) -> Result<bool> {
         Ok(()) => Ok(false),
         Err(fs::TryLockError::WouldBlock) => {
             // A concurrent fork() in this process inherits O_CLOEXEC descriptors briefly
-            // until exec(); re-check once after a short yield so transient fork windows
+            // until exec(); re-check boundedly so transient fork windows under load
             // never misclassify a dropped writer as still alive.
-            std::thread::sleep(std::time::Duration::from_millis(5));
-            match file.try_lock_shared() {
-                Ok(()) => Ok(false),
-                Err(fs::TryLockError::WouldBlock) => Ok(true),
-                Err(fs::TryLockError::Error(error)) => Err(error.into()),
+            for _ in 0..5 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                match file.try_lock_shared() {
+                    Ok(()) => return Ok(false),
+                    Err(fs::TryLockError::WouldBlock) => continue,
+                    Err(fs::TryLockError::Error(error)) => return Err(error.into()),
+                }
             }
+            Ok(true)
         }
         Err(fs::TryLockError::Error(error)) => Err(error.into()),
     }

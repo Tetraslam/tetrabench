@@ -351,7 +351,7 @@ fn local(s: &App) -> Vec<SearchHit> {
 }
 
 /// Splits the hits into steps of the open trace and rows for everything else.
-fn refold(s: &mut App) {
+pub(super) fn refold(s: &mut App) {
     let terms = Terms::parse(s.traj.query());
     let mut open_steps = HashSet::new();
     let mut rows: Vec<Row> = Vec::new();
@@ -389,7 +389,9 @@ fn refold(s: &mut App) {
     let matches = open.map_or_else(Vec::new, |t| {
         (t.steps.iter().enumerate())
             .filter(|(_, step)| {
-                !terms.is_empty() && open_steps.contains(&step.step_id) || terms.in_step(step)
+                s.traj.trace.includes(step)
+                    && (!terms.is_empty() && open_steps.contains(&step.step_id)
+                        || terms.in_step(step))
             })
             .map(|(i, _)| i)
             .collect()
@@ -472,6 +474,10 @@ fn land(s: &mut App, tx: &mut Tx) {
     let step = (goal.step_id).and_then(|id| trial.steps.iter().position(|x| x.step_id == id));
     let waiting = goal.step_id.is_some() && step.is_none() && !trial.steps_loaded;
     if let Some(step) = step {
+        if !s.traj.trace.includes(&trial.steps[step]) {
+            s.traj.trace = super::Trace::All;
+            refold(s);
+        }
         select(s, step, tx);
     }
     s.traj.find.goal = waiting.then_some(goal);

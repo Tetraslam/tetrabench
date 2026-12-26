@@ -14,14 +14,17 @@ use super::Hint;
 use crate::app::{App, Conn, Press, View};
 use crate::client::Req;
 use crate::data::{MineSession, Run, TaskInfo};
+use crate::picker::shell;
 use crate::theme::verdict;
 use crate::ui::{self, PAD, ROW_H};
+
+mod options;
 
 /// Panes narrower than this put the detail under the list instead of beside it.
 const SPLIT_W: f32 = 860.0;
 const SUITE_H: f32 = 42.0;
 const TASK_H: f32 = 32.0;
-const SESSION_H: f32 = 38.0;
+const SESSION_H: f32 = 48.0;
 const HEAD_H: f32 = 38.0;
 const COL_CHECK: f32 = 54.0;
 const COL_MUTANTS: f32 = 72.0;
@@ -37,6 +40,10 @@ const MINE_SEARCH_INPUT: &str = "mine-search-input";
 
 #[derive(Default)]
 pub struct State {
+    options: options::Options,
+    pub(crate) scan_id: u64,
+    pub(crate) scanning: bool,
+    pub(crate) drafted: std::collections::HashMap<String, String>,
     /// The OpenCode DB Miner tab; otherwise Suites & Tasks.
     pub miner: bool,
     /// Selected by id, so a refresh or a filter never moves the selection to a neighbour.
@@ -48,10 +55,14 @@ pub struct State {
     detail_h: f32,
     above_h: f32,
     /// The session whose detail was last asked of the daemon.
-    asked: Option<String>,
+    pub(crate) asked: Option<String>,
 }
 
 impl State {
+    pub fn tick(&mut self, tx: &mut Tx) -> bool {
+        self.miner && self.options.open && self.options.tick(tx)
+    }
+
     pub fn show_miner(&mut self) {
         self.miner = true;
     }
@@ -87,6 +98,7 @@ fn matches_session(m: &MineSession, query: &str) -> bool {
     let q = query.to_lowercase();
     q.split_whitespace().all(|w| {
         sum.title.to_lowercase().contains(w)
+            || sum.directory.to_string_lossy().to_lowercase().contains(w)
             || m.domain.to_lowercase().contains(w)
             || sum.tags.iter().any(|tag| tag.to_lowercase().contains(w))
     })
@@ -101,7 +113,7 @@ fn items(s: &App) -> Vec<Item> {
             .data
             .tasks
             .iter()
-            .filter(|t| t.suite == suite && matches(t, q))
+            .filter(|t| t.suite == suite && s.tasks.options.includes(t) && matches(t, q))
             .peekable();
         if tasks.peek().is_some() {
             out.push(Item::Suite(suite.to_owned()));
@@ -128,7 +140,7 @@ fn selected_task(s: &App) -> Option<&TaskInfo> {
         .task
         .as_deref()
         .and_then(|id| s.data.task(id))
-        .filter(|t| matches(t, q))
+        .filter(|t| s.tasks.options.includes(t) && matches(t, q))
         .or_else(|| visible_ids(s).first().and_then(|id| s.data.task(id)))
 }
 
@@ -139,9 +151,10 @@ fn ranked(s: &App) -> Vec<&MineSession> {
         .data
         .sessions
         .iter()
-        .filter(|m| matches_session(m, q))
+        .filter(|m| s.tasks.options.includes_session(m) && matches_session(m, q))
         .collect();
     out.sort_by(|a, b| b.summary.score.total_cmp(&a.summary.score));
+    out.truncate(s.tasks.options.limit());
     out
 }
 
@@ -150,12 +163,11 @@ fn session<'a>(s: &'a App, id: &str) -> Option<&'a MineSession> {
 }
 
 fn selected_session(s: &App) -> Option<&MineSession> {
-    s.tasks
-        .session
-        .as_deref()
-        .and_then(|id| session(s, id))
-        .filter(|m| matches_session(m, s.tasks.mine_search.query()))
-        .or_else(|| ranked(s).first().copied())
+    let rows = ranked(s);
+    rows.iter()
+        .copied()
+        .find(|m| s.tasks.session.as_ref() == Some(&m.summary.session_id))
+        .or_else(|| rows.first().copied())
 }
 
 fn task_path(t: &TaskInfo) -> String {
@@ -186,13 +198,21 @@ fn run_parts(s: &App, t: &TaskInfo) -> (String, String) {
             |r| r.model.clone(),
         );
     (
-        format!("tb run {}", task_path(t)),
-        format!("--harness opencode --model {model} -k 3"),
+        format!("tb run {}", shell(&task_path(t))),
+        format!("--harness opencode --model {} -k 3", shell(&model)),
     )
 }
 
-fn check_parts(t: &TaskInfo) -> (String, String) {
-    (format!("tb task check {}", task_path(t)), String::new())
+fn check_parts(s: &App, t: &TaskInfo) -> (String, String) {
+    let flag = s
+        .tasks
+        .options
+        .engine()
+        .map_or(String::new(), |e| format!(" --engine {e}"));
+    (
+        format!("tb task check {}{flag}", shell(&task_path(t))),
+        String::new(),
+    )
 }
 
 fn slug(title: &str) -> String {
@@ -228,10 +248,10 @@ fn copy_run_command(s: &mut App, tx: &mut Tx) {
     }
 }
 
-/// `o`: the oracle, the no-op and every mutant against the selected task.
+/// `o`: audit the selected task. tbd reports mutants together with the oracle.
 fn check_selected(s: &mut App, tx: &mut Tx) {
     let Some(id) = selected_task(s)
-        .filter(|t| !t.checking)
+        .filter(|_| !s.data.tasks.iter().any(|t| t.checking))
         .map(|t| t.id.clone())
     else {
         return;
@@ -245,23 +265,32 @@ fn check_selected(s: &mut App, tx: &mut Tx) {
     let Some(t) = s.data.tasks.iter_mut().find(|t| t.id == id) else {
         return;
     };
+    let (oracle, noop) = s.tasks.options.cases();
     if demo {
-        t.oracle = Some(1.0);
-        t.noop = Some(0.0);
-        t.mutants.0 = t.mutants.1;
+        let mut results = vec![];
+        if oracle {
+            t.oracle = Some(1.0);
+            t.mutants.0 = t.mutants.1;
+            results.push(format!(
+                "oracle 1.0 · mutants {}/{}",
+                t.mutants.0, t.mutants.1
+            ));
+        }
+        if noop {
+            t.noop = Some(0.0);
+            results.push("noop 0.0".to_owned());
+        }
         t.checked_unix = Some(now);
         t.checking = false;
-        let line = format!(
-            "oracle 1.0 · noop 0.0 · mutants {}/{}",
-            t.mutants.0, t.mutants.1
-        );
+        let line = results.join(" · ");
         s.toast(Toast::new(line).description(id), tx);
     } else {
         t.checking = true;
         s.send(Req::CheckTasks {
             tasks: vec![id],
-            oracle: true,
-            noop: true,
+            oracle,
+            noop,
+            engine: s.tasks.options.engine(),
         });
     }
 }
@@ -299,8 +328,19 @@ fn draft_selected(s: &mut App, tx: &mut Tx) {
         s.toast(Toast::new("Already drafted").description(path), tx);
         return;
     }
+    let request = match s.tasks.options.draft(&id) {
+        Ok(request) => request,
+        Err(message) => {
+            s.toast(Toast::danger(message), tx);
+            return;
+        }
+    };
     if s.is_demo() {
-        let path = format!("benchmarks/mined/{}", slug(&title));
+        let path = request
+            .output_dir
+            .join(request.name.unwrap_or_else(|| slug(&title)))
+            .display()
+            .to_string();
         if let Some(m) = s
             .data
             .sessions
@@ -311,11 +351,11 @@ fn draft_selected(s: &mut App, tx: &mut Tx) {
         }
         s.toast(
             Toast::new(format!("Drafted {path}"))
-                .description(format!("Next: tb task check {path}")),
+                .description(format!("Next: tb task check {}", shell(&path))),
             tx,
         );
     } else if matches!(s.conn, Conn::Online { .. }) {
-        s.send(Req::Draft { session_id: id });
+        s.send(Req::Draft(request));
         s.toast(Toast::new("Drafting").description(title), tx);
     } else {
         s.say_offline(tx);
@@ -393,6 +433,10 @@ pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
         Press::Esc if s.tasks.miner && s.tasks.mine_search.is_active() => {
             s.tasks.mine_search.clear_and_close(tx);
         }
+        Press::Esc if s.tasks.options.filtered(s.tasks.miner) => {
+            s.tasks.options.clear(s.tasks.miner)
+        }
+        Press::Esc if s.tasks.options.open => s.tasks.options.open = false,
         Press::Char('/') if s.tasks.miner => {
             s.tasks.mine_search.open_and_focus(MINE_SEARCH_INPUT, tx);
         }
@@ -444,6 +488,8 @@ pub fn hints(s: &App) -> Vec<Hint> {
 // ---- view ----
 
 pub fn view(s: &App, p: Paint) -> El {
+    let mut layer = vec![];
+    let controls = options::controls(s, p, &mut layer);
     let body = match (
         s.tasks.miner,
         s.data.tasks.is_empty(),
@@ -463,6 +509,7 @@ pub fn view(s: &App, p: Paint) -> El {
         .min_h(0.0)
         .instant_changes()
         .child(toolbar(s, p))
+        .children(controls)
         .child(ui::hrule(p))
         .child(
             el().key(if s.tasks.miner {
@@ -475,6 +522,7 @@ pub fn view(s: &App, p: Paint) -> El {
             .min_h(0.0)
             .child(body),
         )
+        .children(layer)
 }
 
 fn toolbar(s: &App, p: Paint) -> El {
@@ -503,17 +551,23 @@ fn toolbar(s: &App, p: Paint) -> El {
                 .build(p),
         );
     }
-    if s.tasks.miner && !s.data.sessions.is_empty() {
+    if s.tasks.miner {
         r = r.child(
             SearchBar::new(MINE_SEARCH, &s.tasks.mine_search, |s: &mut App| {
                 &mut s.tasks.mine_search
             })
-            .placeholder("Filter by title, domain or tag")
+            .placeholder("Title or directory")
             .width(240.0)
             .build(p),
         );
     }
-    ui::header_with(p, "tasks-header", "Tasks & Mine", r, vec![])
+    ui::header_with(
+        p,
+        "tasks-header",
+        "Tasks & Mine",
+        r,
+        vec![options::toggle(s, p)],
+    )
 }
 
 /// List and detail side by side, or one over the other when the pane is narrow.
@@ -601,16 +655,8 @@ fn no_tasks(p: Paint) -> El {
 fn no_sessions(p: Paint) -> El {
     col().w_full().h_full().center().child(
         EmptyState::new("no-sessions", &icons::SEARCH, "No candidate sessions")
-            .description("Nothing in opencode.db scored high enough. Lower the bar and scan again.")
-            .action(
-                ui::code(
-                    p,
-                    "mine-cmd",
-                    "tb mine scan --min-score 0.6",
-                    None,
-                    p.text(),
-                )
-                .w(260.0),
+            .description(
+                "Clear the search or lower the minimum score, then choose Scan in Options.",
             )
             .build(p),
     )
@@ -638,10 +684,14 @@ fn no_match(p: Paint, what: &str, query: &str) -> El {
         .py(18.0)
         .gap(4.0)
         .child(
-            text(format!("No {what} matches \u{201c}{query}\u{201d}"))
-                .font(p.row_title())
-                .color(p.muted())
-                .truncate(),
+            text(if query.is_empty() {
+                format!("No {what} matches these filters")
+            } else {
+                format!("No {what} matches \u{201c}{query}\u{201d}")
+            })
+            .font(p.row_title())
+            .color(p.muted())
+            .truncate(),
         )
         .child(
             row()
@@ -687,6 +737,12 @@ fn row_inks(p: Paint, on: bool) -> (Color, Color, Color) {
 
 fn task_list(s: &App, p: Paint) -> El {
     let list: Rc<Vec<Item>> = Rc::new(items(s));
+    // In short panes keep enough space under suite headings for the first task.
+    let (suite_h, task_h) = if s.pane_h() < 650. {
+        (31., 30.)
+    } else {
+        (SUITE_H, TASK_H)
+    };
     let mut head = row()
         .key("task-head")
         .w_full()
@@ -719,12 +775,12 @@ fn task_list(s: &App, p: Paint) -> El {
                     .growth(GrowthSpec::default())
                     .virtual_rows(
                         list.len(),
-                        TASK_H,
+                        task_h,
                         move |_: &App, i| keys.get(i).map(Item::key).unwrap_or_default().into(),
                         move |s: &App, i| match rows.get(i) {
-                            Some(Item::Suite(name)) => suite_row(p, name),
+                            Some(Item::Suite(name)) => suite_row(p, name, suite_h),
                             Some(Item::Task(id)) => match s.data.task(id) {
-                                Some(t) => task_row(s, p, t),
+                                Some(t) => task_row(s, p, t, task_h),
                                 None => el(),
                             },
                             None => el(),
@@ -732,12 +788,12 @@ fn task_list(s: &App, p: Paint) -> El {
                     )
                     .virtual_row_heights(move |_: &App, i| {
                         Some(match heights.get(i) {
-                            Some(Item::Suite(_)) => SUITE_H,
-                            _ => TASK_H,
+                            Some(Item::Suite(_)) => suite_h,
+                            _ => task_h,
                         })
                     }),
             );
-        ui::scroller(p, viewport.scroll_edge_fade(TASK_H))
+        ui::scroller(p, viewport.scroll_edge_fade(task_h * 0.5))
     };
     col()
         .key("task-list")
@@ -749,11 +805,11 @@ fn task_list(s: &App, p: Paint) -> El {
         .child(body)
 }
 
-fn suite_row(p: Paint, name: &str) -> El {
+fn suite_row(p: Paint, name: &str, height: f32) -> El {
     row()
         .key(format!("suite-{name}"))
         .w_full()
-        .h(SUITE_H)
+        .h(height)
         .px(PAD)
         .pb(5.0)
         .gap(10.0)
@@ -762,11 +818,11 @@ fn suite_row(p: Paint, name: &str) -> El {
         .child(row().grow(1.0).min_w(0.0).pb(6.5).child(ui::hrule(p)))
 }
 
-fn task_row(s: &App, p: Paint, t: &TaskInfo) -> El {
+fn task_row(s: &App, p: Paint, t: &TaskInfo, height: f32) -> El {
     let on = selected_task(s).is_some_and(|x| x.id == t.id);
     let (ink, muted, faint) = row_inks(p, on);
     let id = t.id.clone();
-    let r = list_row(p, format!("task-{}", t.id), on, TASK_H)
+    let r = list_row(p, format!("task-{}", t.id), on, height)
         .label(t.id.clone())
         .on_press(move |s: &mut App| s.tasks.task = Some(id.clone()))
         .child(flex(
@@ -811,8 +867,18 @@ fn soundness(p: Paint, t: &TaskInfo, ink: Color, faint: Color) -> Vec<El> {
             COL_MUTANTS,
             figure(
                 p,
-                format!("{killed}/{total}"),
-                if killed == total { ink } else { v.warn },
+                if t.oracle.is_none() {
+                    "–".to_owned()
+                } else {
+                    format!("{killed}/{total}")
+                },
+                if t.oracle.is_none() {
+                    faint
+                } else if killed == total {
+                    ink
+                } else {
+                    v.warn
+                },
             ),
         ),
     ]
@@ -1037,9 +1103,9 @@ fn task_detail(s: &App, p: Paint) -> El {
         .child(ui::section(
             p,
             "check-cmd",
-            "check",
+            "full check",
             Some(ui::keys(p, "check-cap", &["o"])),
-            command(p, "check-code", check_parts(t)),
+            command(p, "check-code", check_parts(s, t)),
         ));
     if !t.tags.is_empty() {
         body = body.child(ui::tags(p, &t.tags));
@@ -1109,6 +1175,12 @@ fn trouble(t: &TaskInfo, warn: Color, fail: Color, quiet: Color) -> Option<(Stri
                 ui::rate(r)
             ),
             fail,
+        ));
+    }
+    if t.oracle.is_none() || t.noop.is_none() {
+        return Some((
+            "Partial check. Run the full audit to verify all cases.".into(),
+            quiet,
         ));
     }
     (killed < total).then(|| {
@@ -1229,6 +1301,12 @@ fn session_list(s: &App, p: Paint) -> El {
             .child(no_match(p, "session", s.tasks.mine_search.query()));
     }
     let (keys, rows) = (Rc::clone(&ids), Rc::clone(&ids));
+    let selected = s
+        .tasks
+        .session
+        .as_ref()
+        .and_then(|id| ids.iter().position(|i| i == id))
+        .unwrap_or(0);
     col()
         .key("session-list")
         .w_full()
@@ -1261,7 +1339,7 @@ fn session_list(s: &App, p: Paint) -> El {
                                     .into()
                             },
                             move |s: &App, i| match rows.get(i).and_then(|id| session(s, id)) {
-                                Some(m) => session_row(s, p, m),
+                                Some(m) => session_row(p, m, selected == i),
                                 None => el(),
                             },
                         ),
@@ -1269,9 +1347,8 @@ fn session_list(s: &App, p: Paint) -> El {
         ))
 }
 
-fn session_row(s: &App, p: Paint, m: &MineSession) -> El {
+fn session_row(p: Paint, m: &MineSession, on: bool) -> El {
     let sum = &m.summary;
-    let on = selected_session(s).is_some_and(|x| x.summary.session_id == sum.session_id);
     let (ink, muted, _) = row_inks(p, on);
     let id = sum.session_id.clone();
     let mut r = list_row(p, format!("session-{id}"), on, SESSION_H)
@@ -1286,7 +1363,8 @@ fn session_row(s: &App, p: Paint, m: &MineSession) -> El {
             text(sum.title.clone())
                 .font(if on { p.strong() } else { p.row_title() })
                 .color(ink)
-                .truncate()
+                .wrap()
+                .max_lines(2)
                 .shrink()
                 .min_w(0.0),
         ));
@@ -1335,6 +1413,8 @@ fn session_detail(s: &App, p: Paint) -> El {
     let mut body = page_body().child(head);
     if m.drafted.is_some() {
         body = body.child(draft_action(s, p, m));
+    } else if s.tasks.options.open {
+        body = body.child(options::destination(s, p, &id));
     }
     body = body.child(facts);
     if m.draft.trim().is_empty() {

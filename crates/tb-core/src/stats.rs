@@ -145,6 +145,17 @@ pub fn paired_bootstrap_diff(
     n_resamples: usize,
     seed: u64,
 ) -> PairedBootstrap {
+    paired_bootstrap_diff_with_level(pairs, n_resamples, seed, 0.95)
+}
+
+/// Like [`paired_bootstrap_diff`], but computes a central confidence interval at
+/// `confidence` (e.g. `0.90`, `0.95`, `0.99`), stored in `ci95` for wire compatibility.
+pub fn paired_bootstrap_diff_with_level(
+    pairs: &[(f64, f64)],
+    n_resamples: usize,
+    seed: u64,
+    confidence: f64,
+) -> PairedBootstrap {
     let diffs: Vec<f64> = pairs
         .iter()
         .map(|(a, b)| b - a)
@@ -188,6 +199,12 @@ pub fn paired_bootstrap_diff(
 
     let mut distribution = if means.is_empty() { diffs } else { means };
     distribution.sort_unstable_by(f64::total_cmp);
+    let level = if confidence.is_finite() {
+        confidence.clamp(0.01, 0.9999)
+    } else {
+        0.95
+    };
+    let tail = (1.0 - level) * 0.5;
     let ci95 = if n_resamples == 0 {
         Interval {
             low: distribution[0],
@@ -195,8 +212,8 @@ pub fn paired_bootstrap_diff(
         }
     } else {
         Interval {
-            low: quantile(&distribution, 0.025),
-            high: quantile(&distribution, 0.975),
+            low: quantile(&distribution, tail),
+            high: quantile(&distribution, 1.0 - tail),
         }
     };
 

@@ -60,17 +60,39 @@ pub enum Req {
         tasks: Vec<String>,
         oracle: bool,
         noop: bool,
+        engine: Option<String>,
     },
+    Scan(Scan),
     LoadSession(String),
     /// Health and engine telemetry alone. Always answered, by `Engines` or `EnginesFailed`.
     LoadEngines,
-    Draft {
-        session_id: String,
-    },
+    Draft(MineDraftRequest),
     Search {
         q: String,
         run_id: Option<String>,
     },
+}
+
+#[derive(Clone, Debug)]
+pub struct Scan {
+    pub id: u64,
+    pub min_score: f64,
+    pub limit: usize,
+    pub query: String,
+}
+
+impl Scan {
+    fn path(&self) -> String {
+        // The native miner ranks on 100 points; the studio uses fractions.
+        let mut path = format!("/api/mine/sessions?limit={}", self.limit);
+        if self.min_score > 0.0 {
+            path.push_str(&format!("&min_score={}", self.min_score * 100.0));
+        }
+        if !self.query.is_empty() {
+            path.push_str(&format!("&q={}", enc(&self.query)));
+        }
+        path
+    }
 }
 
 /// What the daemon thread reports back.
@@ -104,7 +126,8 @@ pub enum Msg {
     Checked(Vec<TaskCheckResult>),
     /// A check never produced results, so nothing is being checked any more.
     CheckFailed(String),
-    Sessions(Vec<MineSessionSummary>),
+    Sessions(u64, Vec<MineSessionSummary>),
+    ScanFailed(u64, String),
     Session(Box<MineSessionDetail>),
     Drafted {
         session_id: String,
@@ -136,11 +159,18 @@ pub enum Msg {
 pub struct Bridge {
     rx: Receiver<Msg>,
     tx: UnboundedSender<Req>,
+    initial_interval: Option<Duration>,
 }
 
 impl Bridge {
     pub fn spawn(base: String, waker: Waker) -> Self {
         Self::spawn_with(base, waker, Backoff::default())
+    }
+
+    pub fn start_with_interval(base: String, waker: Waker, interval: Duration) -> Self {
+        let mut bridge = Self::spawn(base, waker);
+        bridge.initial_interval = Some(interval);
+        bridge
     }
 
     fn spawn_with(base: String, waker: Waker, backoff: Backoff) -> Self {
@@ -154,7 +184,11 @@ impl Bridge {
         if let Err(e) = spawned {
             failed.dead(&e);
         }
-        Self { rx, tx }
+        Self {
+            rx,
+            tx,
+            initial_interval: None,
+        }
     }
 
     /// A bridge to nothing, and what the window asked of it.
@@ -162,7 +196,14 @@ impl Bridge {
     pub fn tap() -> (Self, UnboundedReceiver<Req>) {
         let (tx, reqs) = unbounded_channel();
         let (_, rx) = channel();
-        (Self { rx, tx }, reqs)
+        (
+            Self {
+                rx,
+                tx,
+                initial_interval: None,
+            },
+            reqs,
+        )
     }
 
     pub fn send(&self, req: Req) {
@@ -249,9 +290,9 @@ fn jitter() -> f64 {
 
 /// Connects, serves the window until the connection drops, waits, and tries again. Returns once
 /// the window lets go of its `Bridge`.
-async fn serve(api: Api, mut reqs: UnboundedReceiver<Req>, backoff: Backoff) {
+async fn serve(mut api: Api, mut reqs: UnboundedReceiver<Req>, backoff: Backoff) {
     let mut attempt = 0;
-    while let Err(error) = session(&api, &mut reqs, &mut attempt).await {
+    while let Err(error) = session(&mut api, &mut reqs, &mut attempt).await {
         attempt += 1;
         let wait = backoff.delay(attempt, jitter());
         api.out.send(Msg::Offline {
@@ -259,14 +300,14 @@ async fn serve(api: Api, mut reqs: UnboundedReceiver<Req>, backoff: Backoff) {
             error,
             retry_secs: wait.as_secs_f64(),
         });
-        if !rest(&api, &mut reqs, wait).await {
+        if !rest(&mut api, &mut reqs, wait).await {
             return;
         }
     }
 }
 
 /// Sleeps out the backoff; `Refresh` cuts it short. False when the window is gone.
-async fn rest(api: &Api, reqs: &mut UnboundedReceiver<Req>, wait: Duration) -> bool {
+async fn rest(api: &mut Api, reqs: &mut UnboundedReceiver<Req>, wait: Duration) -> bool {
     let sleep = tokio::time::sleep(wait);
     tokio::pin!(sleep);
     loop {
@@ -275,6 +316,10 @@ async fn rest(api: &Api, reqs: &mut UnboundedReceiver<Req>, wait: Duration) -> b
             req = reqs.recv() => match req {
                 None => return false,
                 Some(Req::Refresh) => return true,
+                Some(Req::Scan(scan)) => {
+                    api.scan = Some(scan);
+                    return true;
+                },
                 Some(req) => api.reject(&req),
             },
         }
@@ -283,7 +328,7 @@ async fn rest(api: &Api, reqs: &mut UnboundedReceiver<Req>, wait: Duration) -> b
 
 /// One connection's lifetime. `Err` says why it ended; `Ok` means the window is gone.
 async fn session(
-    api: &Api,
+    api: &mut Api,
     reqs: &mut UnboundedReceiver<Req>,
     attempt: &mut u32,
 ) -> Result<(), String> {
@@ -300,7 +345,13 @@ async fn session(
         tokio::select! {
             req = reqs.recv() => match req {
                 None => return Ok(()),
-                Some(req) => spawn(api, |api| async move { api.handle(req).await }),
+                Some(req) => {
+                    // A refresh or reconnect must repeat the latest requested scan.
+                    if let Req::Scan(scan) = &req {
+                        api.scan = Some(scan.clone());
+                    }
+                    spawn(api, |api| async move { api.handle(req).await });
+                },
             },
             chunk = events.chunk() => match chunk {
                 Ok(Some(bytes)) => {
@@ -423,6 +474,7 @@ fn enc(s: &str) -> std::borrow::Cow<'_, str> {
 
 #[derive(Clone)]
 struct Api {
+    scan: Option<Scan>,
     http: Client,
     base: Arc<str>,
     out: Out,
@@ -443,6 +495,7 @@ impl Api {
             .tcp_keepalive(KEEPALIVE)
             .build()?;
         Ok(Self {
+            scan: None,
             http,
             base: base.into(),
             out,
@@ -545,11 +598,19 @@ impl Api {
             let got = self.json(self.get("/api/tasks")).await;
             self.deliver("tasks", got, Msg::Tasks);
         };
-        let sessions = async {
-            let got = self.json(self.get("/api/mine/sessions?limit=50")).await;
-            self.deliver("sessions", got, Msg::Sessions);
-        };
-        tokio::join!(runs, tasks, self.load_engines(), sessions);
+        tokio::join!(runs, tasks, self.load_engines(), self.sessions());
+    }
+
+    async fn sessions(&self) {
+        let (id, path) = self.scan.as_ref().map_or_else(
+            || (0, "/api/mine/sessions?limit=50".to_owned()),
+            |scan| (scan.id, scan.path()),
+        );
+        let got = self.json(self.get(&path)).await;
+        self.out.send(match got {
+            Ok(rows) => Msg::Sessions(id, rows),
+            Err(e) => Msg::ScanFailed(id, e.into_text()),
+        });
     }
 
     /// Polled, so a failure is a state of the workspace rather than a toast every time.
@@ -662,12 +723,13 @@ impl Api {
                 tasks,
                 oracle,
                 noop,
+                engine,
             } => {
                 let body = CheckTasksRequest {
                     tasks,
                     oracle,
                     noop,
-                    engine: None,
+                    engine,
                 };
                 // Oracles run for as long as they run, so there is no deadline.
                 let post = self.post("/api/tasks/check").json(&body);
@@ -690,12 +752,9 @@ impl Api {
                 };
                 tokio::join!(health, self.load_engines());
             }
-            Req::Draft { session_id } => {
-                let body = MineDraftRequest {
-                    session_id: session_id.clone(),
-                    output_dir: "benchmarks/mined".into(),
-                    name: None,
-                };
+            Req::Scan(_) => self.sessions().await,
+            Req::Draft(body) => {
+                let session_id = body.session_id.clone();
                 let post = self
                     .post("/api/mine/draft")
                     .timeout(DRAFT_TIMEOUT)
@@ -730,7 +789,8 @@ impl Api {
         self.out.send(match req {
             Req::Cancel(id) => Msg::Failed(format!("cancel {id}: {WHY}")),
             Req::Launch(_) => Msg::Failed(format!("launch: {WHY}")),
-            Req::Draft { session_id } => Msg::Failed(format!("draft {session_id}: {WHY}")),
+            Req::Draft(body) => Msg::Failed(format!("draft {}: {WHY}", body.session_id)),
+            Req::Scan(scan) => Msg::ScanFailed(scan.id, WHY.into()),
             Req::CheckTasks { .. } => Msg::CheckFailed(format!("check: {WHY}")),
             Req::Search { q, run_id } => Msg::SearchFailed {
                 q: q.clone(),
@@ -907,10 +967,29 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
         }
         Msg::Checked(results) => {
             let now = app.data.now_unix;
+            // The studio only dispatches one audit at a time. A renamed task may
+            // disappear between discovery and the audit and produce no row.
+            if let Some(pending) = app.data.tasks.iter_mut().find(|t| t.checking)
+                && !results.iter().any(|r| r.task_id == pending.id)
+            {
+                pending.checking = false;
+                app.toast(Toast::danger("No check result for the selected task"), tx);
+            }
             for r in results {
+                if let Some(issue) = r.validation.errors.first() {
+                    app.toast(
+                        Toast::danger(format!("{}: {}", r.task_id, issue.message)),
+                        tx,
+                    );
+                }
                 let Some(t) = app.data.tasks.iter_mut().find(|t| t.id == r.task_id) else {
                     continue;
                 };
+                if !r.validation.errors.is_empty() {
+                    // A partial/error report must never look like a successful audit.
+                    t.checking = false;
+                    continue;
+                }
                 // A check of one kind says nothing about the other.
                 t.oracle = r.oracle_reward.or(t.oracle);
                 t.noop = r.noop_reward.or(t.noop);
@@ -932,28 +1011,44 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
             }
             app.toast(Toast::danger(error), tx);
         }
-        Msg::Sessions(summaries) => {
+        Msg::ScanFailed(id, error) => {
+            if app.tasks.scan_id == id {
+                app.tasks.scanning = false;
+                app.toast(Toast::danger(format!("Scan failed: {error}")), tx);
+            }
+        }
+        Msg::Sessions(id, summaries) => {
+            if app.tasks.scan_id != id {
+                return;
+            }
+            app.tasks.scanning = false;
+            app.tasks.asked = None;
             let mut old = std::mem::take(&mut app.data.sessions);
-            for summary in summaries {
+            for mut summary in summaries {
+                summary.score /= 100.0;
                 let at = old
                     .iter()
                     .position(|s| s.summary.session_id == summary.session_id);
                 let mut s = at.map(|i| old.remove(i)).unwrap_or_default();
                 set_summary(&mut s, summary);
+                s.drafted = app.tasks.drafted.get(&s.summary.session_id).cloned();
                 app.data.sessions.push(s);
             }
-            app.data.sessions.append(&mut old);
         }
         Msg::Session(detail) => {
-            let s = session_mut(&mut app.data, &detail.session.session_id);
-            set_summary(s, detail.session);
+            let Some(s) = session_mut(&mut app.data, &detail.session.session_id) else {
+                return;
+            };
             s.errors = detail.errors;
             s.diffs = detail.diffs;
             s.draft = detail.draft_preview.unwrap_or_default();
         }
         Msg::Drafted { session_id, result } => {
             let dir = result.task_dir.display().to_string();
-            session_mut(&mut app.data, &session_id).drafted = Some(dir.clone());
+            if let Some(s) = session_mut(&mut app.data, &session_id) {
+                s.drafted = Some(dir.clone());
+            }
+            app.tasks.drafted.insert(session_id, dir.clone());
             let toast = match result.warnings.len() {
                 0 => Toast::success("Task drafted").description(dir),
                 1 => Toast::warning("Task drafted, 1 warning").description(dir),
@@ -997,6 +1092,9 @@ fn fold_health(data: &mut Dataset, health: &HealthResponse) {
 }
 
 fn online(app: &mut App, health: HealthResponse) {
+    if let Some(interval) = app.bridge.as_mut().and_then(|b| b.initial_interval.take()) {
+        app.engines.initial_interval(interval);
+    }
     fold_health(&mut app.data, &health);
     app.conn = Conn::Online {
         version: health.version,
@@ -1353,18 +1451,10 @@ fn set_summary(s: &mut MineSession, summary: MineSessionSummary) {
     s.summary = summary;
 }
 
-fn session_mut<'a>(data: &'a mut Dataset, id: &str) -> &'a mut MineSession {
-    let known = data
-        .sessions
-        .iter()
-        .position(|s| s.summary.session_id == id);
-    let i = known.unwrap_or_else(|| {
-        let mut s = MineSession::default();
-        id.clone_into(&mut s.summary.session_id);
-        data.sessions.push(s);
-        data.sessions.len() - 1
-    });
-    &mut data.sessions[i]
+fn session_mut<'a>(data: &'a mut Dataset, id: &str) -> Option<&'a mut MineSession> {
+    data.sessions
+        .iter_mut()
+        .find(|s| s.summary.session_id == id)
 }
 
 /// The frozen core of `/api/engines`, then whatever telemetry came with it. A body whose core
@@ -1816,6 +1906,7 @@ mod tests {
             "GET /api/tasks" => to(&TasksResponse::default()),
             "GET /api/engines" => to(&EngineStatusResponse::default()),
             "GET /api/mine/sessions?limit=50" => ok(json!([])),
+            "GET /api/mine/sessions?limit=200&min_score=62&q=a%20%26b" => ok(json!([])),
             "GET /api/trials/t%2F1/trajectory?offset=0&limit=1000" => to(&TrajectoryResponse {
                 steps: vec![step(1), step(2)],
                 next_offset: Some(2),
@@ -1901,7 +1992,7 @@ mod tests {
             has(m, |m| matches!(m, Msg::Run(..)))
                 && has(m, |m| matches!(m, Msg::Tasks(_)))
                 && has(m, |m| matches!(m, Msg::Engines(_)))
-                && has(m, |m| matches!(m, Msg::Sessions(_)))
+                && has(m, |m| matches!(m, Msg::Sessions(..)))
                 && m.iter().filter(|m| matches!(m, Msg::Event(_))).count() == 2
         });
         assert!(matches!(&got[0], Msg::Online(h) if h.version == "2.0.0"));
@@ -1973,19 +2064,38 @@ mod tests {
             tasks: vec!["a".into()],
             oracle: true,
             noop: false,
+            engine: Some("docker".into()),
         });
         assert!(matches!(
             until(&bridge, |m| m.len() == 1)[0],
             Msg::Checked(_)
         ));
 
-        bridge.send(Req::Draft {
+        let sent: Value =
+            serde_json::from_str(&fake.saw("POST /api/tasks/check").unwrap()).unwrap();
+        assert_eq!(sent["engine"], "docker");
+        assert_eq!(sent["noop"], false);
+        bridge.send(Req::Draft(MineDraftRequest {
             session_id: "s1".into(),
-        });
+            output_dir: "/tmp/suite".into(),
+            name: Some("tiny".into()),
+        }));
         let got = until(&bridge, |m| m.len() == 1);
         assert!(matches!(&got[0], Msg::Drafted { session_id, .. } if session_id == "s1"));
         let sent: Value = serde_json::from_str(&fake.saw("POST /api/mine/draft").unwrap()).unwrap();
-        assert_eq!(sent["output_dir"], "benchmarks/mined");
+        assert_eq!(sent["output_dir"], "/tmp/suite");
+        assert_eq!(sent["name"], "tiny");
+
+        bridge.send(Req::Scan(Scan {
+            id: 4,
+            min_score: 0.62,
+            limit: 200,
+            query: "a &b".into(),
+        }));
+        assert!(matches!(
+            until(&bridge, |m| !m.is_empty())[0],
+            Msg::Sessions(4, _)
+        ));
 
         bridge.send(Req::Search {
             q: "a &b".into(),
@@ -2071,6 +2181,7 @@ mod tests {
             tasks: vec![],
             oracle: true,
             noop: true,
+            engine: None,
         });
         let got = until(&bridge, |m| m.len() == 2);
         assert!(matches!(&got[0], Msg::Failed(e) if e == "cancel r: tbd is offline"));
@@ -2536,6 +2647,34 @@ mod tests {
     }
 
     #[test]
+    fn old_snapshots_and_details_do_not_expand_a_filtered_scan() {
+        let mut app = app();
+        app.tasks.scan_id = 2;
+        let session = |id: &str| MineSessionSummary {
+            session_id: id.into(),
+            score: 72.,
+            ..Default::default()
+        };
+        fold(
+            &mut app,
+            [
+                Msg::Sessions(2, vec![session("new")]),
+                Msg::Sessions(0, vec![session("old")]),
+                Msg::Session(Box::new(MineSessionDetail {
+                    session: session("old"),
+                    errors: vec![],
+                    diffs: vec![],
+                    draft_preview: None,
+                })),
+            ],
+        );
+        assert_eq!(app.data.sessions.len(), 1);
+        let summary = &app.data.sessions[0].summary;
+        assert_eq!(summary.session_id, "new");
+        assert_eq!(summary.score, 0.72);
+    }
+
+    #[test]
     fn folds_tasks_checks_sessions_and_engines() {
         let mut app = app();
         let tasks = || {
@@ -2585,7 +2724,7 @@ mod tests {
         fold(
             &mut app,
             [
-                Msg::Sessions(vec![session("s1"), session("s2")]),
+                Msg::Sessions(0, vec![session("s1"), session("s2")]),
                 Msg::Session(Box::new(MineSessionDetail {
                     session: session("s2"),
                     errors: vec!["boom".into()],
@@ -2599,14 +2738,14 @@ mod tests {
                         warnings: vec![],
                     },
                 },
-                Msg::Sessions(vec![session("s2"), session("s1")]),
+                Msg::Sessions(0, vec![session("s2"), session("s1")]),
             ],
         );
         assert_eq!(app.data.sessions.len(), 2);
         let s = &app.data.sessions[0];
         assert_eq!((s.domain.as_str(), s.draft.as_str()), ("ml-infra", "do it"));
         assert_eq!(s.drafted.as_deref(), Some("benchmarks/mined/x"));
-        assert_eq!(app.toasts.len(), 1);
+        assert_eq!(app.ws.toasts.len(), 1);
 
         let pool = |busy, idle, capacity| PoolStats {
             engine: "docker".into(),
@@ -2870,7 +3009,7 @@ mod tests {
         fold(&mut app, [Msg::EnginesFailed("500 oops".into())]);
         assert_eq!(app.data.engines.fault.as_deref(), Some("500 oops"));
         assert_eq!(app.data.engines.rows.len(), 6);
-        assert!(app.toasts.is_empty(), "a failed poll is not a toast");
+        assert!(app.ws.toasts.is_empty(), "a failed poll is not a toast");
     }
 
     #[test]
