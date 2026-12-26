@@ -14,7 +14,7 @@ use tb_core::{
 };
 
 use crate::data::{
-    Dataset, EngineRow, Engines, History, Layer, MineSession, Reading, Run, Slot, TaskInfo, Trial,
+    Dataset, EngineRow, Engines, Layer, MineSession, Reading, Run, Slot, TaskInfo, Trial,
 };
 
 /// 2026-12-25 09:41:00 UTC.
@@ -1695,25 +1695,9 @@ fn sessions() -> Vec<MineSession> {
 }
 
 fn engines() -> Engines {
-    let wave = |n: usize, base: f32, amp: f32, seed: u64| -> Vec<f32> {
-        (0..n)
-            .map(|i| {
-                base + amp
-                    * (vary("wave", seed, i as u64, -1.0, 1.0) as f32 * 0.6
-                        + ((i as f32) * 0.37).sin() * 0.4)
-            })
-            .collect()
-    };
     let mut pool = vec![Slot::Idle; 6];
     pool.push(Slot::Booting);
     pool.extend([Slot::Empty; 9]);
-    let hour = |mut samples: Vec<f32>, current| {
-        samples.push(current);
-        History {
-            samples,
-            from_daemon: true,
-        }
-    };
     let layer = |harness: &str, version: &str, size: f32, hits: u64, age_h: i64| Layer {
         harness: harness.into(),
         version: version.into(),
@@ -1726,6 +1710,7 @@ fn engines() -> Engines {
     };
     let row = |kind: &str, available: bool, note: &str, p50: f32| EngineRow {
         kind: kind.into(),
+        configured: available,
         available,
         note: note.into(),
         active: 0,
@@ -1759,19 +1744,19 @@ fn engines() -> Engines {
             row("local-ns", true, "", 31.0),
             row("docker", true, "", 212.0),
             row("modal", true, "", 6_400.0),
-            row("ssh", false, "exe.dev: no route to host", 0.0),
-            row("plugin", true, "", 12.0),
+            row("harbor", true, "", 96.0),
+            row("ssh", false, "invalid SSH host \"\"", 0.0),
+            row(
+                "plugin",
+                false,
+                "could not start plugin tb-engine-plugin: No such file or directory",
+                0.0,
+            ),
         ],
+        probes: Default::default(),
         pool,
         pool_hit_rate: 0.962.into(),
         pool_checkouts: (9_787, 10_174).into(),
-        pool_hits: hour(
-            wave(47, 0.955, 0.03, 1)
-                .into_iter()
-                .map(|v| v.min(1.0))
-                .collect(),
-            0.962,
-        ),
         oracle_p50_ms: 212.0.into(),
         ns_isolated: true.into(),
         ns_reflink: Some(true),
@@ -1779,7 +1764,6 @@ fn engines() -> Engines {
         ns_base: String::from("~/.cache/tetrabench/local-ns").into(),
         ns_snapshots: 0.into(),
         ns_spawn_p50_ms: 31.0.into(),
-        ns_spawns: hour(wave(47, 31.0, 5.0, 2), 31.0),
         ns_free_bytes: 443_025_876_582.into(),
         sandboxes: Some(Vec::new()),
         tigris_healthy: Some(true),
@@ -1787,13 +1771,6 @@ fn engines() -> Engines {
         tigris_bucket: String::from("tetrabench-artifacts").into(),
         pending_uploads: 14,
         synced_bytes: 8_820_621_312.into(),
-        queue: hour(
-            wave(47, 11.0, 9.0, 3)
-                .into_iter()
-                .map(|v| v.max(0.0).round())
-                .collect(),
-            14.0,
-        ),
         layers: Some(vec![
             layer("opencode", "2.6.7", 184.2, 9_114, 71),
             layer("claude", "2.1.358", 212.8, 6_032, 71),
@@ -1833,6 +1810,223 @@ fn fixture(runs: Vec<Run>, tasks: Vec<TaskInfo>) -> Dataset {
     };
     sync_workers(&mut data);
     data
+}
+
+/// What a well-stocked daemon answers `/api/catalog` with: five providers, the models they
+/// reach, the packs built from them, and the harnesses installed beside it.
+pub fn catalog() -> tb_core::CatalogResponse {
+    use tb_core::{
+        CatalogDefaults, CatalogHarness, CatalogMod, CatalogModel, CatalogPack, CatalogProvider,
+        CatalogResponse,
+    };
+    let provider = |id: &str, label: &str, ready: bool, detail: &str| CatalogProvider {
+        id: id.into(),
+        label: label.into(),
+        ready,
+        detail: detail.into(),
+    };
+    // (id, family, source, runs, pass rate, $/task)
+    type Row = (&'static str, &'static str, &'static str, u64, f64, f64);
+    const MODELS: &[Row] = &[
+        (
+            "anthropic/claude-opus-5",
+            "Anthropic",
+            "history",
+            6,
+            0.89,
+            1.60,
+        ),
+        ("openai/gpt-6.3-astra", "OpenAI", "history", 11, 0.76, 0.91),
+        (
+            "~deepseek/deepseek-flash-latest",
+            "DeepSeek",
+            "history",
+            9,
+            0.39,
+            0.087,
+        ),
+        (
+            "openrouter/z-ai/glm-5.3-flash",
+            "GLM",
+            "history",
+            4,
+            0.25,
+            0.046,
+        ),
+        ("google/gemini-3.5-pro", "Google", "opencode", 0, 0., 0.),
+        (
+            "openrouter/deepseek/deepseek-v4.1",
+            "DeepSeek",
+            "opencode",
+            0,
+            0.,
+            0.,
+        ),
+        (
+            "anthropic/claude-sonnet-5",
+            "Anthropic",
+            "opencode",
+            3,
+            0.81,
+            0.42,
+        ),
+        (
+            "anthropic/claude-haiku-5",
+            "Anthropic",
+            "opencode",
+            0,
+            0.,
+            0.,
+        ),
+        ("openai/gpt-6.3-mini", "OpenAI", "opencode", 2, 0.58, 0.11),
+        ("openai/gpt-6.3-neon", "OpenAI", "opencode", 0, 0., 0.),
+        (
+            "google/gemini-3.5-flash",
+            "Google",
+            "opencode",
+            5,
+            0.52,
+            0.061,
+        ),
+        (
+            "openrouter/qwen/qwen-4-coder",
+            "Qwen",
+            "opencode",
+            0,
+            0.,
+            0.,
+        ),
+        ("openrouter/x-ai/grok-5", "xAI", "opencode", 0, 0., 0.),
+        (
+            "openrouter/moonshot/kimi-k3",
+            "Other",
+            "opencode",
+            0,
+            0.,
+            0.,
+        ),
+        ("llama/qwen-4-coder-32b-q5", "Local", "llama", 2, 0.31, 0.0),
+        ("llama/gemma-4-27b-q6", "Local", "llama", 0, 0., 0.),
+        ("litellm/internal-router", "Other", "config", 0, 0., 0.),
+    ];
+    let models: Vec<CatalogModel> = MODELS
+        .iter()
+        .map(|&(id, family, source, runs, rate, cost)| {
+            let provider = match id.split('/').next().unwrap_or_default() {
+                p if p.starts_with('~') => "openrouter",
+                p => p,
+            };
+            CatalogModel {
+                id: id.into(),
+                label: ui_label(id),
+                provider: provider.into(),
+                family: family.into(),
+                ready: provider != "litellm",
+                source: source.into(),
+                runs,
+                pass_rate: (runs > 0).then_some(rate),
+                avg_cost_usd: (runs > 0).then_some(cost),
+            }
+        })
+        .collect();
+    let pack = |id: &str, name: &str, description: &str, ids: &[&str]| CatalogPack {
+        id: id.into(),
+        name: name.into(),
+        description: description.into(),
+        models: ids.iter().map(|m| (*m).to_owned()).collect(),
+    };
+    let harness = |id: &str, label: &str, version: Option<&str>, available: bool| CatalogHarness {
+        id: id.into(),
+        label: label.into(),
+        available,
+        version: version.map(str::to_owned),
+        takes_model: !matches!(id, "oracle" | "noop" | "custom"),
+    };
+    CatalogResponse {
+        providers: vec![
+            provider("openrouter", "OpenRouter", true, "Configured"),
+            provider("openai", "OpenAI", true, "Configured"),
+            provider("anthropic", "Anthropic", true, "Configured"),
+            provider("litellm", "LiteLLM", false, "Credentials unavailable"),
+            provider("llama", "llama.cpp", true, "2 local models"),
+        ],
+        packs: vec![
+            pack(
+                "frontier",
+                "Frontier 4",
+                "Anthropic, OpenAI, Google, DeepSeek",
+                &[
+                    "anthropic/claude-opus-5",
+                    "openai/gpt-6.3-astra",
+                    "google/gemini-3.5-pro",
+                    "openrouter/deepseek/deepseek-v4.1",
+                ],
+            ),
+            pack(
+                "fast",
+                "Fast & Cheap",
+                "One fast model a family",
+                &[
+                    "anthropic/claude-haiku-5",
+                    "openai/gpt-6.3-mini",
+                    "google/gemini-3.5-flash",
+                    "~deepseek/deepseek-flash-latest",
+                ],
+            ),
+            pack(
+                "local",
+                "Local (llama.cpp)",
+                "Loaded in the local llama.cpp router",
+                &["llama/qwen-4-coder-32b-q5", "llama/gemma-4-27b-q6"],
+            ),
+            pack(
+                "recent",
+                "Recent",
+                "The models your latest runs used",
+                &[
+                    "openai/gpt-6.3-astra",
+                    "~deepseek/deepseek-flash-latest",
+                    "anthropic/claude-opus-5",
+                    "google/gemini-3.5-flash",
+                    "openrouter/z-ai/glm-5.3-flash",
+                ],
+            ),
+        ],
+        models,
+        harnesses: vec![
+            harness("opencode", "OpenCode", Some("2.6.7"), true),
+            harness("claude-code", "Claude Code", Some("2.1.358"), true),
+            harness("codex", "Codex", Some("0.180.0"), true),
+            harness("pi", "Pi", None, false),
+            harness("oracle", "Oracle", None, true),
+            harness("noop", "No-op", None, true),
+            harness("custom", "Custom", None, true),
+        ],
+        mods: vec![
+            CatalogMod {
+                name: "none".into(),
+                path: None,
+                available: true,
+            },
+            CatalogMod {
+                name: "dotagents".into(),
+                path: Some(crate::picker::DOTAGENTS.into()),
+                available: true,
+            },
+        ],
+        defaults: CatalogDefaults {
+            engine: "docker".into(),
+            harness: "opencode".into(),
+            models: vec!["~deepseek/deepseek-flash-latest".into()],
+            attempts: 1,
+            concurrency: 4,
+        },
+    }
+}
+
+/// A model's last path segment, as the daemon labels it.
+fn ui_label(id: &str) -> String {
+    id.rsplit('/').next().unwrap_or(id).to_owned()
 }
 
 pub fn dataset() -> Dataset {

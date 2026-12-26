@@ -1,8 +1,10 @@
 import io
 import json
 import os
+import re
 import shutil
 import subprocess
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
@@ -39,11 +41,17 @@ class State(dict):
 
 
 @pytest.fixture(autouse=True)
-def offline(monkeypatch):
+def offline(monkeypatch, tmp_path):
     w.build_harness_layer.cache_clear()
     monkeypatch.setattr(w, "state", State())
+    monkeypatch.setattr(cli, "state", w.state)
     monkeypatch.setattr(w, "s3", Mock())
     monkeypatch.setattr(cli, "s3", w.s3)
+    monkeypatch.setattr(w, "volume", Mock())
+    monkeypatch.setattr(cli, "volume", w.volume)
+    monkeypatch.setattr(w, "VOLUME_ROOT", tmp_path / "vol")
+    monkeypatch.setattr(w, "STORAGE", "volume")
+    monkeypatch.setattr(cli, "STORAGE", "volume")
     monkeypatch.setenv("BUCKET_NAME", "bucket")
     monkeypatch.setattr(w, "base", Mock())
     monkeypatch.setattr(w.modal.App, "lookup", Mock())
@@ -100,6 +108,46 @@ def test_image_cache():
         w.build_harness_layer("codex", "latest")
 
 
+def test_pins_match_the_rust_registry():
+    source = Path(w.__file__).parent.parent / "crates/tb-harnesses/src/registry.rs"
+    entry = r'name: "([^"]+)",\s+version: "([^"]+)",\s+binary: "[^"]+",\s+package: Some\("([^"]+)"\)'
+    pins = {name: (package, version) for name, version, package in re.findall(entry, source.read_text())}
+    assert pins == {h: pin for h, pin in w.PACKAGES.items() if pin[0]}
+
+
+@pytest.mark.parametrize(
+    "env, expected",
+    [
+        ({}, "volume"),
+        ({"BUCKET_NAME": "b"}, "volume"),
+        ({"BUCKET_NAME": "b", "AWS_ACCESS_KEY_ID": "i", "AWS_SECRET_ACCESS_KEY": "k"}, "tigris"),
+        ({"TB_MODAL_STORAGE": "tigris"}, "tigris"),
+        (
+            {
+                "TB_MODAL_STORAGE": "volume",
+                "BUCKET_NAME": "b",
+                "AWS_ACCESS_KEY_ID": "i",
+                "AWS_SECRET_ACCESS_KEY": "k",
+            },
+            "volume",
+        ),
+    ],
+)
+def test_storage_mode(env, expected):
+    assert w.storage_mode(env) == expected
+
+
+def test_storage_mode_typo():
+    with pytest.raises(ValueError):
+        w.storage_mode({"TB_MODAL_STORAGE": "s3"})
+
+
+def saved():
+    """Everything in the fake volume, by key."""
+    root = w.VOLUME_ROOT
+    return {str(p.relative_to(root)): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
 def sandbox(*messages):
     sb = Mock()
     proc = sb.exec.return_value
@@ -112,7 +160,11 @@ def payload(sb):
     return json.loads(b"".join(c.args[0] for c in sb.exec.return_value.stdin.write.call_args_list))
 
 
-def test_trial(spec, capsys, monkeypatch):
+@pytest.mark.parametrize("storage", ["volume", "tigris"])
+def test_trial(spec, capsys, monkeypatch, storage):
+    monkeypatch.setattr(w, "STORAGE", storage)
+    commits = []
+    w.volume.commit.side_effect = lambda: commits.append(set(saved()))
     monkeypatch.setenv("OPENAI_API_KEY", "canary")
     agent = sandbox({"log": "hello\n"}, {"chunk": "YWJj"}, {"exit": 0})
     verifier = sandbox({"log": "ok"}, {"exit": 0, "reward": {"reward": 1}})
@@ -133,9 +185,16 @@ def test_trial(spec, capsys, monkeypatch):
     assert set(payload(verifier)) == {"workspace", "patch", "tests"}
     assert "env" not in verifier.exec.call_args.kwargs
     verifier.terminate.assert_called_once_with(wait=True)
-    writes = w.s3().put_object.call_args_list
-    files = {c.kwargs["Key"]: c.kwargs["Body"] for c in writes}
     prefix = "runs/r1/trials/t1/"
+    if storage == "tigris":
+        writes = w.s3().put_object.call_args_list
+        files = {c.kwargs["Key"]: c.kwargs["Body"] for c in writes}
+        assert writes[-1].kwargs["Key"] == prefix + "trial.json"
+        w.volume.commit.assert_not_called()
+    else:
+        files = saved()
+        assert commits == [set(files) - {prefix + "trial.json"}, set(files)]
+        w.s3.assert_not_called()
     assert set(files) == {
         prefix + n
         for n in (
@@ -149,7 +208,6 @@ def test_trial(spec, capsys, monkeypatch):
     }
     assert files[prefix + "diff.patch"] == b"abc"
     assert json.loads(files[prefix + "trial.json"]) == row
-    assert writes[-1].kwargs["Key"] == prefix + "trial.json"
     events = capsys.readouterr().out
     assert [json.loads(line)["event"] for line in events.splitlines()] == [
         "trial.started",
@@ -167,7 +225,7 @@ def test_failure_cleanup(spec):
     row = w.run_trial.local(spec["trials"][0], "r1", {"codex": "agent"})
     assert row["status"] == "errored"
     sb.terminate.assert_called_once()
-    assert "canary" not in str(w.s3().mock_calls)
+    assert saved() and "canary" not in str(saved())
 
 
 def test_cancel_during_create():
@@ -192,7 +250,7 @@ def test_queued_cancellation(spec):
     w.cancel_run.local("r1")
     assert w.run_trial.local(spec["trials"][0], "r1", {})["status"] == "cancelled"
     w.modal.Sandbox.create.assert_not_called()
-    w.s3.assert_not_called()
+    w.volume.commit.assert_not_called()
 
 
 def test_batch(spec, monkeypatch):
@@ -203,9 +261,13 @@ def test_batch(spec, monkeypatch):
     summary = w.run_batch.local(spec)
     assert summary["completed"] == 2 and summary["failed"] == 1
     assert fn.map.call_args.kwargs["order_outputs"] is False
-    assert "canary" not in str(w.s3().mock_calls)
-    w.s3.reset_mock()
+    assert summary["storage"] == "volume"
+    files = saved()
+    assert set(files) == {f"runs/r1/{n}" for n in ("run.json", "metrics.jsonl", "meta.json")}
+    assert "canary" not in str(files)
+    w.volume.reset_mock()
     assert w.status.local("r1") == summary
+    w.volume.commit.assert_not_called()
     w.s3.assert_not_called()
 
 
@@ -227,6 +289,8 @@ def test_cli(monkeypatch, capsys, spec, tmp_path):
     assert w.modal.Function.from_name.call_args_list == [
         call(w.APP, k) for k in ("run_batch", "status", "cancel_run")
     ]
+    # The run's own record wins over the local setting.
+    w.state["r1"] = {"storage": "tigris"}
     paginator = w.s3().get_paginator.return_value
     paginator.paginate.return_value = [{"Contents": [{"Key": "runs/r1/run.json"}]}]
     assert cli.main(["pull", "r1", str(tmp_path)]) == 0
@@ -236,6 +300,56 @@ def test_cli(monkeypatch, capsys, spec, tmp_path):
     assert cli.main(["submit"]) == 1
     assert json.loads(capsys.readouterr().out) == {"error": "ValueError"}
     fn.spawn.assert_called_once()
+
+
+def entry(path, kind="FILE"):
+    return SimpleNamespace(path=path, type=getattr(cli.modal.volume.FileEntryType, kind))
+
+
+def test_pull_from_volume(capsys, tmp_path):
+    w.volume.iterdir.return_value = [
+        entry("runs/r1/trials", "DIRECTORY"),
+        entry("runs/r1/run.json"),
+        entry("runs/r1/trials/t1/agent.log"),
+    ]
+    w.volume.read_file.side_effect = lambda key: iter([key.encode(), b"!"])
+    assert cli.main(["pull", "r1", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out) == {"run_id": "r1", "path": str(tmp_path / "r1"), "files": 2}
+    w.volume.iterdir.assert_called_once_with("runs/r1/", recursive=True)
+    assert (tmp_path / "r1/trials/t1/agent.log").read_bytes() == b"runs/r1/trials/t1/agent.log!"
+    w.s3.assert_not_called()
+
+    for bad in ("runs/r1/../../x", "runs/r2/run.json"):
+        w.volume.iterdir.return_value = [entry(bad)]
+        assert cli.main(["pull", "r1", str(tmp_path)]) == 1
+        assert json.loads(capsys.readouterr().out) == {"error": "ValueError"}
+
+    w.volume.iterdir.side_effect = cli.modal.exception.NotFoundError("no directory")
+    assert cli.main(["pull", "r1", str(tmp_path)]) == 0
+    assert json.loads(capsys.readouterr().out)["files"] == 0
+
+
+def test_health(capsys):
+    hydrate = w.modal.Function.from_name.return_value.hydrate
+    assert cli.main(["health"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"deployed": True, "app": w.APP}
+    w.modal.Function.from_name.assert_called_once_with(w.APP, "status")
+    for error, reason in [
+        (cli.modal.exception.NotFoundError("canary"), f"not deployed; run: {cli.DEPLOY}"),
+        (cli.modal.exception.AuthError("canary"), "AuthError"),
+    ]:
+        hydrate.side_effect = error
+        assert cli.main(["health"]) == 0
+        assert json.loads(capsys.readouterr().out) == {"deployed": False, "app": w.APP, "reason": reason}
+
+
+def test_deploy_without_the_tigris_secret(monkeypatch, capsys):
+    monkeypatch.setattr(w.app, "deploy", Mock(side_effect=cli.modal.exception.NotFoundError("canary")))
+    assert cli.main(["deploy"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "NotFoundError"}
+    monkeypatch.setattr(cli, "STORAGE", "tigris")
+    assert cli.main(["deploy"]) == 1
+    assert "TB_MODAL_STORAGE=volume" in json.loads(capsys.readouterr().out)["error"]
 
 
 @pytest.mark.skipif(not shutil.which("bwrap"), reason="requires Linux user namespaces")

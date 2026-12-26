@@ -138,12 +138,12 @@ fn tab_reaches_advanced_from_the_new_run_filter() {
     assert!(!rt.state.new_run.advanced && !shown(&rt, "add-variant"));
     for _ in 0..36 {
         press(&mut rt, Key::Tab);
-        if focused(&rt).as_deref() == Some("run-mode-0") {
+        if focused(&rt).as_deref() == Some("more-options") {
             break;
         }
     }
-    assert_eq!(focused(&rt).as_deref(), Some("run-mode-0"));
-    press(&mut rt, Key::Right);
+    assert_eq!(focused(&rt).as_deref(), Some("more-options"));
+    press(&mut rt, Key::Enter);
     assert!(rt.state.new_run.advanced && shown(&rt, "add-variant"));
     press(&mut rt, Key::Escape);
     assert_eq!(rt.state.dialog, None);
@@ -178,18 +178,18 @@ fn options_focus_and_escape_stay_local_to_the_workspace() {
 fn pareto_and_diff_options_edit_the_chosen_control_and_cancel_nested_pickers() {
     let mut rt = start(App::demo());
     type_keys(&mut rt, "3o");
-    assert!(shown(&rt, "pareto-controls"));
-    let axis = rt.state.pareto.x_axis;
-    press(&mut rt, Key::Right);
-    assert_ne!(rt.state.pareto.x_axis, axis);
-    press(&mut rt, Key::Tab);
-    type_keys(&mut rt, "j");
+    assert!(shown(&rt, "pareto-more-list"));
+    // The popover owns the arrows: the selection behind it stays where it was.
+    let chosen = rt.state.pareto.highlight.clone();
+    type_keys(&mut rt, "jj");
     press(&mut rt, Key::Enter);
-    assert!(shown(&rt, "suite-list"));
+    assert!(shown(&rt, "more-partial/select-bar"));
+    assert!(!shown(&rt, "roster-r-0419"));
+    type_keys(&mut rt, " ");
+    assert!(shown(&rt, "roster-r-0419"));
+    assert_eq!(rt.state.pareto.highlight, chosen);
     press(&mut rt, Key::Escape);
-    assert!(!shown(&rt, "suite-list") && shown(&rt, "pareto-controls"));
-    press(&mut rt, Key::Escape);
-    assert!(!shown(&rt, "pareto-controls"));
+    assert!(!shown(&rt, "pareto-more-list"));
     assert_eq!(rt.state.view, View::Pareto);
 
     type_keys(&mut rt, "4o");
@@ -405,17 +405,97 @@ fn tasks_and_mine_each_move_their_own_selection() {
 }
 
 #[test]
-fn engines_copy_the_selected_rows_smoke_test() {
+fn engines_select_probe_and_copy_from_the_keyboard() {
+    use crate::data::Probe;
     let mut rt = start(App::demo());
-    type_keys(&mut rt, "6j");
-    let engine = &rt.state.data.engines.rows[1].kind;
-    assert!(shown(&rt, &format!("engine-{engine}/select-bar")));
-    let flag = format!("--engine {engine}");
+    type_keys(&mut rt, "6");
+    let kinds: Vec<String> = (rt.state.data.engines.rows.iter())
+        .map(|r| r.kind.clone())
+        .collect();
+    let inspected = |rt: &Rt| {
+        let all = rt.elements();
+        let name = all.iter().find(|e| e.path.ends_with("/inspector-name"));
+        name.unwrap().text.clone().unwrap()
+    };
+    // j and k move the cursor, and the inspector follows at once.
+    assert_eq!(inspected(&rt), kinds[0]);
+    type_keys(&mut rt, "j");
+    assert!(shown(&rt, &format!("engine-{}/select-bar", kinds[1])));
+    assert_eq!(inspected(&rt), kinds[1]);
+    assert!(says(&rt, "Full container isolation"));
+    press(&mut rt, Key::Down);
+    assert_eq!(inspected(&rt), kinds[2]);
+    type_keys(&mut rt, "kk");
+    assert_eq!(inspected(&rt), kinds[0]);
+
+    // c copies the smoke test for the engine under the cursor.
+    type_keys(&mut rt, "c");
+    assert!(says(&rt, &format!("--oracle --engine {}", kinds[0])));
+
+    // Enter runs a live probe: it is said to be running, then what it measured.
+    assert!(says(&rt, "Not probed yet"));
     press(&mut rt, Key::Enter);
-    assert!(says(&rt, &flag));
-    press(&mut rt, Key::Up);
-    let first = &rt.state.data.engines.rows[0].kind;
-    assert!(shown(&rt, &format!("engine-{first}/select-bar")));
+    assert!(rt.state.data.engines.probes[&kinds[0]].running());
+    assert!(says(&rt, "Probing\u{2026}"));
+    for _ in 0..8 {
+        rt.frame(0.2);
+    }
+    let probe = &rt.state.data.engines.probes[&kinds[0]];
+    assert!(matches!(probe, Probe::Done(a) if a.ok && a.latency_ms == 38));
+    assert!(says(&rt, "Passed \u{b7} 38 ms"), "in the row");
+    assert!(says(&rt, "Probe passed \u{b7} 38 ms"), "in the inspector");
+    assert!(says(&rt, "stage, exec true, teardown ok"));
+    assert!(!says(&rt, "Not probed yet"));
+
+    // p probes every engine that could run a trial, and none that was never set up.
+    type_keys(&mut rt, "p");
+    let probes = &rt.state.data.engines.probes;
+    assert_eq!(probes.values().filter(|p| p.running()).count(), 4);
+    for _ in 0..20 {
+        rt.frame(0.2);
+    }
+    let probes = &rt.state.data.engines.probes;
+    assert_eq!(probes.len(), 4);
+    assert!(probes.values().all(|p| !p.running() && !p.failed()));
+    assert!(!probes.contains_key("ssh") && !probes.contains_key("plugin"));
+
+    // On an engine nobody configured, Enter probes nothing and says how to set it up.
+    press(&mut rt, Key::End);
+    assert_eq!(inspected(&rt), "plugin");
+    assert!(says(&rt, "TB_ENGINE_PLUGIN=/path/to/plugin"));
+    press(&mut rt, Key::Enter);
+    assert!(!rt.state.data.engines.probes.contains_key("plugin"));
+    assert!(says(&rt, "plugin is not configured"));
+    press(&mut rt, Key::Home);
+    assert_eq!(inspected(&rt), kinds[0]);
+}
+
+#[test]
+fn a_failed_probe_is_the_one_thing_drawn_as_a_fault() {
+    use crate::data::Probe;
+    let mut rt = start(App::demo());
+    type_keys(&mut rt, "6");
+    assert!(!says(&rt, "fault"));
+    rt.update(|s, _| {
+        s.data.engines.probes.insert(
+            "local-ns".into(),
+            Probe::Done(tb_core::EngineProbeResponse {
+                kind: "local-ns".into(),
+                ok: false,
+                latency_ms: 30_000,
+                detail: "stage, exec true, teardown".into(),
+                error: Some("probe timed out after 30s".into()),
+            }),
+        );
+    });
+    rt.frame(0.1);
+    assert!(says(&rt, "1 fault"));
+    assert!(says(&rt, "Failed \u{b7} probe timed out after 30s"));
+    assert!(says(&rt, "Probe failed \u{b7} 30.0 s"));
+    assert!(says(
+        &rt,
+        "stage, exec true, teardown: probe timed out after 30s"
+    ));
 }
 
 #[test]
@@ -603,5 +683,114 @@ fn switching_trials_after_a_workspace_switch_keeps_retained_paint_sound() {
             assert_eq!(rt.state.view, View::Trajectory);
             assert!(shown(&rt, "paint-guard"), "{keys}");
         }
+    }
+}
+
+#[test]
+fn pareto_is_walked_filtered_and_compared_from_the_keyboard_alone() {
+    let mut rt = start(App::demo());
+    type_keys(&mut rt, "3");
+    // j and k walk the roster, and the plot's crosshair goes with them.
+    assert!(shown(&rt, "roster-r-0411/select-bar"));
+    type_keys(&mut rt, "j");
+    assert!(shown(&rt, "roster-r-0418/select-bar") && shown(&rt, "readout-x"));
+    assert!(says(&rt, "Dominated by gpt-6.3-astra #0411"));
+    type_keys(&mut rt, "k");
+    assert!(shown(&rt, "roster-r-0411/select-bar"));
+    assert!(says(
+        &rt,
+        "+37 pts over deepseek-v4.1-flash at 10.5\u{d7} cost"
+    ));
+    // h and l walk the horizontal axis instead: cheaper to the left.
+    type_keys(&mut rt, "h");
+    assert!(shown(&rt, "roster-r-0417/select-bar"));
+    type_keys(&mut rt, "l");
+    assert!(shown(&rt, "roster-r-0411/select-bar"));
+
+    // Space takes the selected run off the chart, and the frontier is redrawn without it.
+    assert!(says(&rt, "3 on frontier") && shown(&rt, "dot-r-0411"));
+    type_keys(&mut rt, " ");
+    assert!(!shown(&rt, "dot-r-0411") && !shown(&rt, "readout-x"));
+    assert!(says(&rt, "1 hidden") && says(&rt, "Hidden from the chart"));
+    assert!(shown(&rt, "roster-r-0411/select-bar"));
+    type_keys(&mut rt, " ");
+    assert!(shown(&rt, "dot-r-0411") && !says(&rt, "1 hidden"));
+
+    // s goes round the suites and back; every figure follows.
+    type_keys(&mut rt, "ss");
+    assert!(says(&rt, "5 runs · 4 tasks") && says(&rt, "$0.89"));
+    type_keys(&mut rt, "SS");
+    assert!(says(&rt, "5 runs · 17 tasks") && says(&rt, "$0.91"));
+
+    // y, x and Shift+L change what the plot is of; l alone is still a step to the right.
+    type_keys(&mut rt, "y");
+    assert!(says(&rt, "pass@k \u{2191}"));
+    type_keys(&mut rt, "x");
+    assert!(says(&rt, "median wall time, log"));
+    type_keys(&mut rt, "L");
+    assert!(says(&rt, "median wall time, linear"));
+    let before = rt.state.pareto.highlight.clone();
+    type_keys(&mut rt, "l");
+    assert!(says(&rt, "median wall time, linear"));
+    assert_ne!(rt.state.pareto.highlight, before);
+    type_keys(&mut rt, "YXL");
+    assert!(says(&rt, "pass@1 \u{2191}") && says(&rt, "cost/task, log"));
+
+    // d compares the selection with its frontier neighbour; Esc comes back.
+    press(&mut rt, Key::Home);
+    type_keys(&mut rt, "d");
+    assert_eq!(rt.state.view, View::Diff);
+    let (a, b) = (rt.state.diff.a, rt.state.diff.b);
+    assert_eq!(rt.state.data.runs[a].id, "r-0417");
+    assert_eq!(rt.state.data.runs[b].id, "r-0411");
+    press(&mut rt, Key::Escape);
+    assert_eq!(rt.state.view, View::Pareto);
+    // x is the axis here, never a cancel.
+    type_keys(&mut rt, "x");
+    assert!(!rt.state.cancel.is_armed());
+}
+
+fn rect(rt: &Rt, suffix: &str) -> [f32; 4] {
+    let end = format!("/{suffix}");
+    rt.elements()
+        .into_iter()
+        .find(|e| !e.exiting && e.path.ends_with(&end))
+        .unwrap_or_else(|| panic!("{suffix} is not drawn"))
+        .rect
+}
+
+#[test]
+fn ctrl_b_draws_the_sidebar_in_to_a_rail_that_never_covers_the_pane() {
+    for view in View::ALL {
+        let mut app = App::demo();
+        app.view = view;
+        let mut rt = start(app);
+        let open = rect(&rt, "sidebar");
+        assert_eq!((open[0], open[2]), (0., app::SIDEBAR_W), "{view:?}");
+        send(&mut rt, ctrl('b'));
+        rt.settle_all();
+        rt.frame(1. / 60.);
+        assert_eq!(rt.state.nav_form(), app::NavForm::Rail);
+        // Still there, at its own width, with every workspace and both foot controls in it.
+        let rail = rect(&rt, "sidebar");
+        assert_eq!((rail[0], rail[2]), (0., app::RAIL_W), "{view:?}");
+        for key in View::ALL
+            .map(|v| format!("nav-{}", v.key()))
+            .into_iter()
+            .chain(["sidebar-toggle", "nav-settings", "theme-toggle"].map(String::from))
+        {
+            let r = rect(&rt, &key);
+            assert!(r[0] >= 0. && r[0] + r[2] <= app::RAIL_W, "{view:?} {key}");
+        }
+        // The pane starts past the rail and its rule: nothing of one is over the other.
+        let pane = format!("view-{}", view.key());
+        let body = rect(&rt, &pane);
+        assert_eq!(body[0], app::RAIL_W + 1., "{view:?}");
+        assert_eq!(body[0] + body[2], WINDOW.0, "{view:?}");
+        send(&mut rt, ctrl('b'));
+        rt.settle_all();
+        rt.frame(1. / 60.);
+        assert_eq!(rect(&rt, "sidebar")[2], app::SIDEBAR_W);
+        assert_eq!(rect(&rt, &pane)[0], app::SIDEBAR_W + 1.);
     }
 }

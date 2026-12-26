@@ -353,6 +353,7 @@ impl SandboxEngine for DockerEngine {
         let pool = self.pool_stats();
         Ok(EngineHealth {
             kind: self.kind().into(),
+            configured: true,
             available: version.is_ok(),
             error: version.err().map(|e| format!("{e:#}")),
             active: pool.busy,

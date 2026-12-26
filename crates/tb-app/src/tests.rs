@@ -528,6 +528,7 @@ fn sheet_key(caps: &[&str], ready: &dyn Fn(&mut App)) -> bool {
         "Esc" => key(Key::Escape),
         "Tab" => key(Key::Tab),
         "\u{2193}" => key(Key::Down),
+        "Space" => key(Key::Text(" ".into())),
         c => {
             let c = c.chars().next().unwrap();
             ch(if shift { c } else { c.to_ascii_lowercase() })
@@ -748,12 +749,21 @@ fn a_middling_window_keeps_the_runs_in_reach() {
         rt.frame(0.1);
         assert_eq!(rt.state.view, v);
     }
-    // Ctrl+B puts the rail away and brings it back.
-    rt.update(|s, tx| {
-        app::on_key(s, &ctrl('b'), tx);
-    });
-    rt.frame(0.2);
-    assert_eq!(rt.state.nav_form(), app::NavForm::Hidden);
+    // Ctrl+B opens the rail out to the sidebar and draws it in again; it is never put away.
+    for form in [app::NavForm::Sidebar, app::NavForm::Rail] {
+        rt.update(|s, tx| {
+            app::on_key(s, &ctrl('b'), tx);
+        });
+        rt.frame(0.2);
+        rt.settle_all();
+        rt.frame(0.2);
+        assert_eq!(rt.state.nav_form(), form);
+        for v in View::ALL {
+            rt.click(&format!("nav-{}", v.key()));
+            rt.frame(0.1);
+            assert_eq!(rt.state.view, v, "{form:?}");
+        }
+    }
 }
 
 /// How much of the element keyed `key` is on screen: its height, and the part of it shown.
@@ -898,15 +908,15 @@ fn the_new_run_sheet_writes_the_command_it_will_run() {
         "tb run @systems-hard --harness opencode --model ~deepseek/deepseek-flash-latest \
          --mod none --engine docker -k 1 -j 4 --name systems-hard"
     );
-    r.app.new_run.mods = 1;
+    r.app.new_run.set_mod("dotagents");
     assert!(
         r.app
             .new_run
             .command()
             .contains(" --mod ~/Programming/dotagents ")
     );
-    r.app.new_run.harness = 4;
-    r.app.new_run.engine = 1;
+    r.app.new_run.toggle_harness("oracle");
+    r.app.new_run.set_engine("local-ns");
     r.app.new_run.k.set(8.);
     assert_eq!(
         r.app.new_run.command(),
@@ -1097,82 +1107,133 @@ fn every_scene_named_in_the_brief_exists_and_draws() {
     }
 }
 
-/// Every string the engines workspace draws in `scene`.
-fn engines_copy(scene: &str, size: (f32, f32)) -> Vec<String> {
+/// Every string the engines workspace draws in `scene` with the cursor on `kind`, and
+/// those of the roster alone.
+fn engines_copy(scene: &str, kind: &str, size: (f32, f32)) -> (Vec<String>, Vec<String>) {
     let (_, apply) = spec().scenes.iter().find(|(n, _)| *n == scene).unwrap();
     let mut app = App::demo();
     apply(&mut app);
+    let rows = &app.data.engines.rows;
+    app.engines.row = rows.iter().position(|r| r.kind == kind).unwrap();
     let mut rt = runtime(app, size, true);
     rt.frame(0.0);
     let drawn = rt.elements();
-    drawn
-        .iter()
-        .filter_map(|e| e.text.as_deref().map(str::to_owned))
-        .collect()
+    let text = |roster: bool| {
+        drawn
+            .iter()
+            .filter(|e| !roster || e.path.contains("/engine-rows/"))
+            .filter_map(|e| e.text.as_deref().map(str::to_owned))
+            .collect()
+    };
+    (text(false), text(true))
 }
 
 #[test]
 fn engines_say_what_is_missing_instead_of_zero() {
     for size in [WINDOW, (960.0, 640.0), MIN] {
         let has = |copy: &[String], what: &str| copy.iter().any(|t| t.contains(what));
-        let sparse = engines_copy("engines-sparse", size);
-        let absent = sparse.iter().filter(|t| *t == "not reported").count();
-        assert!(absent >= 10, "{absent} of {sparse:?}");
-        for fake in ["0 ms", "0.0 ms", "0.0", "0 KiB", "0 of 0"] {
-            assert!(!sparse.iter().any(|t| t == fake), "{fake} in {sparse:?}");
+        // A daemon that only reports status says so once, and never as a wall of blanks.
+        for kind in ["local-ns", "docker", "modal"] {
+            let (sparse, _) = engines_copy("engines-sparse", kind, size);
+            for fake in ["0 ms", "0.0 ms", "0.0", "0 KiB", "0 of 0", "0.0%"] {
+                assert!(!sparse.iter().any(|t| t == fake), "{fake} in {sparse:?}");
+            }
+            assert!(has(&sparse, "reports status only"), "{kind}: {sparse:?}");
+            assert!(sparse.iter().filter(|t| *t == "not reported").count() <= 1);
         }
-        assert!(has(&sparse, "collecting"));
 
-        let down = engines_copy("engines-down", size);
+        let (down, _) = engines_copy("engines-down", "docker", size);
         for said in [
-            "docker is down",
-            "modal is down",
-            "degraded",
-            "no layers baked",
-            "not configured",
+            "3 faults",
+            "1 degraded",
+            "2 not configured",
+            "Give tbd access to the Docker socket.",
+            "connect /var/run/docker.sock: Permission denied",
+            "none baked",
         ] {
             assert!(has(&down, said), "{said} not in {down:?}");
         }
         assert!(!has(&down, "not reported"), "{down:?}");
-        // Off is a state of its own, not an empty queue being watched.
-        assert!(has(&down, "sync disabled") && !has(&down, "collecting"));
 
-        let online = engines_copy("engines-online", size);
-        assert!(!has(&online, "not reported"), "{online:?}");
-        assert!(has(&online, "41 of 47") && has(&online, "wal-mvcc-crash-recovery"));
+        let (docker, _) = engines_copy("engines-online", "docker", size);
+        assert!(!has(&docker, "not reported"), "{docker:?}");
+        assert!(has(&docker, "41 of 47") && has(&docker, "5 busy"));
+        let (modal, _) = engines_copy("engines-online", "modal", size);
+        assert!(has(&modal, "wal-mvcc-crash-recovery") && has(&modal, "tetrabench-worker"));
+        let (ns, _) = engines_copy("engines-online", "local-ns", size);
+        assert!(has(&ns, "namespaces") && has(&ns, "left over"));
+    }
+}
+
+#[test]
+fn an_unconfigured_engine_is_quiet_everywhere_it_is_said() {
+    use crate::data::EngineState;
+    for scene in [
+        "engines",
+        "engines-online",
+        "engines-sparse",
+        "engines-down",
+    ] {
+        for kind in ["ssh", "plugin"] {
+            let (all, roster) = engines_copy(scene, kind, WINDOW);
+            // Never the word a fault is said with: its own row says it was not set up.
+            let at = roster.iter().position(|t| t == kind).unwrap();
+            assert_eq!(roster[at + 1], "not configured", "{scene}: {roster:?}");
+            assert!(roster[at + 2].starts_with("set TB_"), "{scene}: {roster:?}");
+            assert_eq!(
+                roster.iter().filter(|t| *t == "not configured").count(),
+                2,
+                "{scene}: {roster:?}"
+            );
+            let guide = if kind == "ssh" {
+                "TB_SSH_HOST=user@host"
+            } else {
+                "TB_ENGINE_PLUGIN=/path/to/plugin"
+            };
+            assert!(all.iter().any(|t| t == guide), "{scene} {kind}: {all:?}");
+            assert!(all.iter().any(|t| t == "OPTIONAL \u{b7} NOT CONFIGURED"));
+            // The daemon's raw error for it is not shown as one.
+            assert!(!all.iter().any(|t| t.contains("invalid SSH host")));
+            assert!(!all.iter().any(|t| t.contains("could not start plugin")));
+        }
+        let (_, apply) = spec().scenes.iter().find(|(n, _)| *n == scene).unwrap();
+        let mut app = App::demo();
+        apply(&mut app);
+        let e = &app.data.engines;
+        assert_eq!(e.in_state(EngineState::Unconfigured), 2, "{scene}");
+        // What nobody set up never counts as a fault.
+        let faults = e.in_state(EngineState::Down);
+        let (all, _) = engines_copy(scene, "local-ns", WINDOW);
+        let said = all
+            .iter()
+            .any(|t| t.ends_with(" fault") || t.ends_with(" faults"));
+        assert_eq!(said, faults > 0, "{scene}: {all:?}");
     }
 }
 
 #[test]
 fn engine_counts_agree_with_the_rows() {
     for (scene, expected) in [
-        ("engines", [3, 1, 0, 1, 0]),
-        ("engines-online", [3, 1, 2, 0, 0]),
-        ("engines-sparse", [2, 1, 2, 1, 0]),
-        ("engines-down", [0, 0, 2, 3, 1]),
+        ("engines", [4, 0, 0, 2]),
+        ("engines-online", [4, 0, 0, 2]),
+        ("engines-sparse", [3, 1, 0, 2]),
+        ("engines-down", [0, 3, 1, 2]),
     ] {
-        let copy = engines_copy(scene, WINDOW);
-        let cells = |what: &str| copy.iter().filter(|t| *t == what).count();
-        let counts = ["ready", "launcher only", "not set", "down", "degraded"].map(cells);
-        assert_eq!(counts, expected, "{scene}: {copy:?}");
+        let (all, roster) = engines_copy(scene, "local-ns", WINDOW);
+        let cells = |what: &str| roster.iter().filter(|t| *t == what).count();
+        let counts = ["ready", "down", "degraded", "not configured"].map(cells);
+        assert_eq!(counts, expected, "{scene}: {roster:?}");
         for (n, label) in [
-            (counts[2], "not configured"),
-            (
-                counts[3],
-                if counts[3] == 1 {
-                    "engine down"
-                } else {
-                    "engines down"
-                },
-            ),
-            (counts[4], "degraded"),
+            (counts[0], "ready"),
+            (counts[1], if counts[1] == 1 { "fault" } else { "faults" }),
+            (counts[2], "degraded"),
+            (counts[3], "not configured"),
         ] {
-            if n > 0 {
-                assert!(
-                    copy.iter().any(|t| t.contains(&format!("{n} {label}"))),
-                    "{scene}: {copy:?}"
-                );
-            }
+            assert_eq!(
+                all.iter().any(|t| *t == format!("{n} {label}")),
+                n > 0,
+                "{scene} {label}: {all:?}"
+            );
         }
     }
 }

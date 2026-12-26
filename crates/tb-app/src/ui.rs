@@ -309,19 +309,8 @@ pub fn dotted(p: Paint, tags: &[String], ink: Color) -> El {
     r
 }
 
-/// A pane's first row: its title, a line of context, and whatever acts on it.
-pub fn header(p: Paint, key: &str, heading: &str, context: &str, trailing: Vec<El>) -> El {
-    let context = text(context.to_owned())
-        .font(fig(p, 11.5))
-        .color(p.muted())
-        .truncate()
-        .grow(1.0)
-        .shrink()
-        .min_w(0.0);
-    header_with(p, key, heading, context, trailing)
-}
-
-/// [`header`] with a context line of the caller's own, which takes the room left over.
+/// A pane's first row: its title, a context line of the caller's own, which takes the room
+/// left over, and whatever acts on it.
 pub fn header_with(p: Paint, key: &str, heading: &str, context: El, trailing: Vec<El>) -> El {
     let mut r = row()
         .key(key.to_owned())

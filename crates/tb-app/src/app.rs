@@ -4,10 +4,10 @@ use std::cell::Cell;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use rune::{El, Key, KeyEvent, Tx, Waker, col, el, icon, row, text};
+use rune::{El, Key, KeyEvent, Tx, Waker, col, el, row, text};
 use rune_ui::{
     Button, ButtonSize, ChordState, ConfirmState, DirectionTheme, EmptyState, Paint, SidebarState,
-    Tickable, Toast, WorkspaceState, icons, interact, nav_group,
+    Tickable, Toast, WorkspaceState, icons,
 };
 use tb_core::{RunStatus, TrialStatus};
 
@@ -21,10 +21,11 @@ use crate::{demo, overlays, preferences, settings, ui};
 pub const WINDOW: (f32, f32) = (1440.0, 900.0);
 pub const MIN: (f32, f32) = (720.0, 480.0);
 pub const DEFAULT_DAEMON: &str = "http://127.0.0.1:4740";
-const SIDEBAR_W: f32 = 212.0;
-/// Under this window width the sidebar draws in to a rail of icons.
+/// The sidebar with its labels, and drawn in to its icons.
+pub(crate) const SIDEBAR_W: f32 = 204.0;
+pub(crate) const RAIL_W: f32 = 56.0;
+/// Under this window width the sidebar rests as the rail, and Ctrl+B opens it out instead.
 const RAIL_AT: f32 = 1100.0;
-const RAIL_W: f32 = 52.0;
 /// The air rune-ui's desktop shell keeps over a full-bleed pane.
 pub(crate) const SHELL_TOP: f32 = 8.0;
 const BANNER_H: f32 = 34.0;
@@ -45,6 +46,8 @@ pub struct Launch {
     pub dark: Option<bool>,
     pub daemon: Option<String>,
     pub direction: Option<DirectionTheme>,
+    /// Start with the sidebar toggled from where it rests at this width.
+    pub collapsed: bool,
 }
 
 pub static LAUNCH: OnceLock<Launch> = OnceLock::new();
@@ -159,11 +162,9 @@ pub enum Conn {
 pub enum NavForm {
     /// A strip along the top, under 800 points.
     Top,
-    /// Icons alone, down the side.
+    /// Icons alone, down the side: the sidebar collapsed with Ctrl+B, never gone.
     Rail,
     Sidebar,
-    /// Put away with Ctrl+B.
-    Hidden,
 }
 
 /// A key with no command modifier held, with the vi keys folded onto the arrows.
@@ -286,6 +287,7 @@ impl App {
             launch.dark.unwrap_or(saved.dark),
         );
         ws.sidebar = SidebarState::new(SIDEBAR_W);
+        ws.sidebar.open = !launch.collapsed;
         ws.density = saved.density();
         let daemon = launch
             .daemon
@@ -329,6 +331,9 @@ impl App {
         }
         app.apply_display();
         app.new_run.apply_defaults(&app.settings.defaults);
+        if app.fixture {
+            app.new_run.adopt(demo::catalog(), &app.settings.defaults);
+        }
         app
     }
 
@@ -471,24 +476,32 @@ impl App {
         let (w, _) = self.win.get();
         if w < rune_ui::ShellLayout::COMPACT_NAV_WIDTH {
             NavForm::Top
-        } else if !self.ws.sidebar.open {
-            NavForm::Hidden
-        } else if w < RAIL_AT {
-            NavForm::Rail
-        } else {
+        } else if self.ws.sidebar.open == (w >= RAIL_AT) {
             NavForm::Sidebar
+        } else {
+            NavForm::Rail
+        }
+    }
+
+    /// Width in points the navigation settles at.
+    pub fn nav_w(&self) -> f32 {
+        match self.nav_form() {
+            NavForm::Top => 0.0,
+            NavForm::Rail => RAIL_W,
+            NavForm::Sidebar => SIDEBAR_W,
         }
     }
 
     /// Width in points of the pane a workspace draws in: the window less the navigation.
     pub fn pane_w(&self) -> f32 {
         let (w, _) = self.win.get();
-        let nav = match self.nav_form() {
-            NavForm::Top | NavForm::Hidden => 0.0,
-            NavForm::Rail => RAIL_W,
-            NavForm::Sidebar => self.ws.sidebar.width,
+        // The hairline between the navigation and the pane is the pane's to give up.
+        let rule = if self.nav_form() == NavForm::Top {
+            0.0
+        } else {
+            1.0
         };
-        (w - nav).max(0.0)
+        (w - self.nav_w() - rule).max(0.0)
     }
 
     /// Height in points of that pane: the window less the hint bar, the shell's own air or top
@@ -714,6 +727,12 @@ impl App {
             return false;
         }
         self.new_run.seed(&self.data);
+        // What tbd can run may have changed since it last said: ask again, and compose
+        // against the last answer meanwhile.
+        if matches!(self.conn, Conn::Online { .. }) && !self.new_run.catalog.loading {
+            self.new_run.catalog.loading = true;
+            self.send(Req::LoadCatalog { refresh: true });
+        }
         tx.focus_when_shown(overlays::FILTER_INPUT, false);
         true
     }
@@ -860,6 +879,9 @@ impl App {
             && now - since < GHOST_DELAY + 0.05
         {
             tx.wake_after(Duration::from_millis(250));
+        }
+        if self.is_demo() && self.engines.demo_due().is_some() {
+            changed |= engines::demo_tick(self, tx);
         }
         if self.is_demo() && self.data.runs.iter().any(|r| r.live()) {
             if now >= self.next_demo_step {
@@ -1072,6 +1094,10 @@ pub fn on_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if matches!(s.view, View::Trajectory | View::Diff) && matches!(press, Press::Char('[' | ']')) {
         views::on_key(s, press, tx);
         return true;
+    }
+    // Pareto reads `d` and `x` as its own: diff against the neighbour, and the horizontal axis.
+    if s.view == View::Pareto && !s.vacant() && matches!(press, Press::Char('d' | 'x')) {
+        return views::on_key(s, press, tx);
     }
     match press {
         Press::Char(c @ '1'..='6') => {
@@ -1310,7 +1336,7 @@ pub(crate) fn banner(s: &App, p: Paint) -> Option<El> {
     )
 }
 
-fn mark(p: Paint) -> El {
+pub(crate) fn mark(p: Paint) -> El {
     el().key("mark")
         .size(20.0, 20.0)
         .border(1.5, p.muted())
@@ -1321,7 +1347,7 @@ fn mark(p: Paint) -> El {
 }
 
 /// What the window is reading, as a dot and a word. Teal is a daemon that is answering.
-fn conn_mark(s: &App, p: Paint) -> (El, String) {
+pub(crate) fn conn_mark(s: &App, p: Paint) -> (El, String) {
     let v = verdict(p);
     match &s.conn {
         Conn::Demo => (ui::dot(p.muted(), 5.0), "demo fixture".to_owned()),
@@ -1331,114 +1357,7 @@ fn conn_mark(s: &App, p: Paint) -> (El, String) {
     }
 }
 
-/// The wordmark, and under it the one fact that is always true: what this window is reading.
-pub(crate) fn brand(s: &App, p: Paint) -> El {
-    let (dot, line) = conn_mark(s, p);
-    row()
-        .key("brand")
-        .w_full()
-        .h(44.0)
-        .px(p.m.sidebar_px)
-        .mb(10.0)
-        .gap(10.0)
-        .center_y()
-        .child(mark(p))
-        .child(
-            col()
-                .grow(1.0)
-                .min_w(0.0)
-                .child(
-                    text("tetrabench")
-                        .font(ui::title(p, 14.0))
-                        .color(p.text())
-                        .truncate(),
-                )
-                .child(
-                    row().key("conn").gap(6.0).center_y().child(dot).child(
-                        text(line)
-                            .font(ui::fig(p, 10.5))
-                            .color(p.muted())
-                            .truncate(),
-                    ),
-                ),
-        )
-}
-
-/// The sidebar drawn in to its icons: the same keys, the same presses, names on hover.
-pub(crate) fn rail(s: &App, p: Paint) -> El {
-    let item = |key: String, glyph: &'static rune::Icon, name: String, on: bool| {
-        let base = row().key(key).size(36.0, 32.0).center();
-        let base = interact::hover_row(base, p, 0.0).press(p.k.c.pressed);
-        base.role("button").label(name.clone()).help(name).child(
-            icon(glyph, 16.0)
-                .color(if on { p.accent() } else { p.muted() })
-                .a11y_hidden(),
-        )
-    };
-    let (dot, line) = conn_mark(s, p);
-    let mut list = col()
-        .key("rail-nav")
-        .role("navigation")
-        // Up into the air the shell keeps over a pane, as the sidebar it stands in for would be.
-        .mt(-SHELL_TOP)
-        .h(s.win.get().1)
-        .w(RAIL_W)
-        .pt(18.0)
-        .pb(16.0)
-        .gap(4.0)
-        .items_center()
-        .fill(p.spec.bg_sidebar)
-        .child(
-            col()
-                .key("brand")
-                .label(format!("tetrabench, {line}"))
-                .help(line)
-                .h(46.0)
-                .gap(7.0)
-                .items_center()
-                .child(mark(p))
-                .child(dot),
-        );
-    for v in View::ALL {
-        list = list.child(
-            item(
-                format!("nav-{}", v.key()),
-                v.icon(),
-                format!("{}  {}", v.title(), v.digit()),
-                s.view == v,
-            )
-            .on_press(move |s: &mut App| s.go(v)),
-        );
-    }
-    for (i, r) in s.data.runs.iter().enumerate().filter(|(_, r)| r.live()) {
-        let st = r.stats();
-        let said = format!("{}  {}/{}", runs::summary::title(r), st.scored, st.trials);
-        list = list.child(
-            ui::tactile(row(), p)
-                .key(format!("live-{}", r.id))
-                .role("button")
-                .label(format!("Open {}", r.name))
-                .help(said)
-                .size(36.0, 24.0)
-                .center()
-                .on_press(move |s: &mut App| {
-                    s.reveal_run(i);
-                })
-                .child(ui::run_dot(p, s.offline(), 6.0)),
-        );
-    }
-    list.child(el().grow(1.0)).child(
-        item(
-            "theme-toggle".to_owned(),
-            theme_icon(s),
-            format!("{}  T", theme_action(s)),
-            false,
-        )
-        .on_press(toggle_dark),
-    )
-}
-
-fn theme_icon(s: &App) -> &'static rune::Icon {
+pub(crate) fn theme_icon(s: &App) -> &'static rune::Icon {
     if s.ws.is_dark() {
         &icons::MOON
     } else {
@@ -1446,7 +1365,7 @@ fn theme_icon(s: &App) -> &'static rune::Icon {
     }
 }
 
-fn theme_action(s: &App) -> &'static str {
+pub(crate) fn theme_action(s: &App) -> &'static str {
     if s.ws.is_dark() {
         "Switch to light"
     } else {
@@ -1454,158 +1373,9 @@ fn theme_action(s: &App) -> &'static str {
     }
 }
 
-fn toggle_dark(s: &mut App, tx: &mut Tx) {
+pub(crate) fn toggle_dark(s: &mut App, tx: &mut Tx) {
     let next = !s.ws.is_dark();
     s.set_dark(next, tx);
-}
-
-pub(crate) fn nav(s: &App, p: Paint) -> Vec<El> {
-    // The active workspace stays marked even while the keyboard is in a different pane.
-    // Reserve the selection wash and leading bar for that pane's cursor.
-    let mut items: Vec<El> = View::ALL
-        .into_iter()
-        .map(|v| {
-            let active = s.view == v;
-            let base = row()
-                .key(format!("nav-{}", v.key()))
-                .w_full()
-                .h(32.)
-                .px(p.m.sidebar_px + 4.)
-                .gap(9.)
-                .center_y()
-                .role("button")
-                .label(v.title())
-                .focusable(true)
-                .focus_selected(active);
-            interact::focus_ring(ui::tactile(base, p), p, 0.)
-                .child(
-                    icon(v.icon(), 13.)
-                        .color(if active { p.accent() } else { p.muted() })
-                        .a11y_hidden(),
-                )
-                .child(
-                    text(v.title())
-                        .grow(1.)
-                        .min_w(0.)
-                        .truncate()
-                        .font(if active { p.strong() } else { p.row_title() })
-                        .color(if active { p.text() } else { p.muted() }),
-                )
-                .child(
-                    text(v.digit().to_string())
-                        .font(ui::fig(p, 11.0))
-                        .color(p.faint())
-                        .nowrap(),
-                )
-                .on_press(move |s: &mut App, tx: &mut Tx| {
-                    tx.blur();
-                    s.go(v);
-                })
-        })
-        .collect();
-    let live: Vec<(usize, &crate::data::Run)> = s
-        .data
-        .runs
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| r.live())
-        .collect();
-    if !live.is_empty() {
-        let stale = s.offline();
-        if stale {
-            items.push(nav_group(p, "group-live", "Was running"));
-        } else if s.nav_form() != NavForm::Top {
-            items.push(nav_group(p, "group-live", "Running"));
-        }
-        for (i, r) in live {
-            let st = r.stats();
-            items.push(
-                ui::tactile(row(), p)
-                    .key(format!("live-{}", r.id))
-                    .role("button")
-                    .label(format!("Open {}", r.name))
-                    .w_full()
-                    .h(28.0)
-                    .px(p.m.sidebar_px + 4.0)
-                    .gap(9.0)
-                    .center_y()
-                    .on_press(move |s: &mut App| {
-                        s.reveal_run(i);
-                    })
-                    .child(ui::run_dot(p, stale, 6.0))
-                    .child(
-                        text(
-                            if r.model.is_empty() {
-                                &r.name
-                            } else {
-                                ui::short_model(&r.model)
-                            }
-                            .to_owned(),
-                        )
-                        .font(p.row_title())
-                        .color(p.muted())
-                        .truncate()
-                        .grow(1.0)
-                        .shrink()
-                        .min_w(0.0),
-                    )
-                    .child(
-                        text(format!("{}/{}", st.scored, st.trials))
-                            .font(ui::fig(p, 11.0))
-                            .color(p.muted())
-                            .nowrap(),
-                    ),
-            );
-        }
-    }
-    items
-}
-
-pub(crate) fn foot(s: &App, p: Paint) -> El {
-    let settings = interact::hover_row(row().key("nav-settings"), p, 0.0)
-        .press(p.k.c.pressed)
-        .role("button")
-        .label("Settings")
-        .on_press(|s: &mut App| {
-            s.open_dialog(Dialog::Settings);
-        })
-        .w_full()
-        .h(28.0)
-        .px(p.m.sidebar_px + 4.0)
-        .gap(8.0)
-        .center_y()
-        .child(icon(&icons::SLIDERS, 12.0).color(p.muted()).a11y_hidden())
-        .child(
-            text("Settings")
-                .font(p.row_title())
-                .color(p.muted())
-                .grow(1.0),
-        )
-        .child(text(",").font(ui::fig(p, 11.0)).color(p.muted()));
-    let mode = interact::hover_row(row().key("theme-toggle"), p, 0.0)
-        .press(p.k.c.pressed)
-        .role("button")
-        .label(theme_action(s))
-        .help(s.ws.theme.label())
-        .on_press(toggle_dark)
-        .w_full()
-        .h(28.0)
-        .px(p.m.sidebar_px + 4.0)
-        .gap(8.0)
-        .center_y()
-        .child(icon(theme_icon(s), 12.0).color(p.muted()).a11y_hidden())
-        .child(
-            text(theme_action(s))
-                .font(p.row_title())
-                .color(p.muted())
-                .grow(1.0),
-        )
-        .child(text("t").font(ui::fig(p, 11.0)).color(p.muted()));
-    col()
-        .key("appearance-footer")
-        .w_full()
-        .child(settings)
-        .child(mode)
 }
 
 /// The keys that matter where you are, along the bottom edge.

@@ -265,7 +265,7 @@ impl Telemetry {
         let (telemetry, state) = (self.clone(), state.clone());
         // Its own task, so a client that hangs up cannot interrupt the teardown.
         let probe = tokio::spawn(async move {
-            match spawn_once(&state).await {
+            match spawn_once(&state, "local-ns").await {
                 Ok(took) => push(&mut telemetry.samples().spawns_ms, millis(took), HISTORY),
                 Err(error) => tracing::debug!("local-ns probe failed: {error:#}"),
             }
@@ -311,22 +311,81 @@ async fn sample(state: Weak<Daemon>, telemetry: Arc<Telemetry>, window: Duration
     }
 }
 
-async fn spawn_once(state: &Daemon) -> Result<Duration> {
-    let engine = state.engines.get("local-ns")?;
-    let request = SandboxRequest {
+async fn spawn_once(state: &Daemon, kind: &str) -> Result<Duration> {
+    let engine = state.engines.get(kind)?;
+    let mut request = SandboxRequest {
         run_id: "telemetry".into(),
-        trial_id: "telemetry".into(),
+        trial_id: format!("probe-{}", uuid::Uuid::new_v4()),
         network: NetworkPolicy::None,
         ..Default::default()
     };
+    request.resources.timeout_secs = Some(5);
+    if kind == "docker" {
+        request.task.config.environment.docker_image = Some("python:3.12-slim".into());
+    }
     let started = Instant::now();
     let sandbox = engine.prepare(request).await?;
     let output = sandbox.exec(ExecRequest::new(["true"])).await;
     sandbox.destroy().await?;
     let took = started.elapsed();
     let output = output?;
-    ensure!(output.exit_code == 0, "exit code {}", output.exit_code);
+    ensure!(
+        !output.timed_out && output.exit_code == 0,
+        "exit code {}",
+        output.exit_code
+    );
     Ok(took)
+}
+
+pub async fn probe(
+    State(state): State<AppState>,
+    axum::extract::Path(kind): axum::extract::Path<String>,
+) -> ApiResult<Json<tb_core::EngineProbeResponse>> {
+    let engine = state
+        .engines
+        .get(&kind)
+        .map_err(|_| super::http::ApiError::not_found("unknown engine"))?;
+    let kind = engine.kind();
+    let detail = match kind {
+        "local-ns" => "stage, exec true, teardown",
+        "docker" => "container exec true, teardown",
+        "modal" => "Modal worker deployment",
+        "ssh" => "SSH remote true",
+        "harbor" => "Harbor bridge health",
+        _ => "plugin health",
+    };
+    let started = Instant::now();
+    // Keep ownership through teardown even if the HTTP client goes away.
+    let task = tokio::spawn(async move {
+        match kind {
+            "local-ns" | "docker" => spawn_once(&state, kind).await.map(|_| ()),
+            "modal" => state.engines.modal().probe().await,
+            _ => {
+                let health = engine.health().await?;
+                ensure!(
+                    health.available,
+                    "{}",
+                    health.error.as_deref().unwrap_or("unavailable")
+                );
+                Ok(())
+            }
+        }
+    });
+    let error = match tokio::time::timeout(Duration::from_secs(30), task).await {
+        Ok(result) => result?.err().map(|e| {
+            crate::trial::redact::Redactor::with_providers([])
+                .text(&format!("{e:#}"))
+                .into_owned()
+        }),
+        Err(_) => Some("probe timed out after 30s".into()),
+    };
+    Ok(Json(tb_core::EngineProbeResponse {
+        kind: kind.into(),
+        ok: error.is_none(),
+        latency_ms: started.elapsed().as_millis() as u64,
+        detail: detail.into(),
+        error,
+    }))
 }
 
 /// Where `LocalNsEngine::default` stages sandboxes.

@@ -16,16 +16,17 @@ use serde::Deserialize as _;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 use tb_core::{
-    AtifStep, CheckTasksRequest, CreateRunResponse, DaemonEvent, EngineStatusResponse,
-    HealthResponse, LogStream, MineDraftRequest, MineDraftResponse, MineSessionDetail,
-    MineSessionSummary, PoolStats, RunDetail, RunSpec, RunStatus, RunSummary, SearchHit,
-    TaskCheckResult, TaskSpec, TasksResponse, TrajectoryResponse, TrialRecord, TrialStatus,
+    AtifStep, CatalogResponse, CheckTasksRequest, CreateRunResponse, DaemonEvent,
+    EngineProbeResponse, EngineStatusResponse, HealthResponse, LogStream, MineDraftRequest,
+    MineDraftResponse, MineSessionDetail, MineSessionSummary, PoolStats, RunDetail, RunSpec,
+    RunStatus, RunSummary, SearchHit, TaskCheckResult, TaskSpec, TasksResponse, TrajectoryResponse,
+    TrialRecord, TrialStatus,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::app::{App, Conn};
 use crate::data::{
-    Dataset, EngineRow, Engines, Layer, MineLoad, MineSession, Reading, Run, Sandbox, Slot,
+    Dataset, EngineRow, Engines, Layer, MineLoad, MineSession, Probe, Reading, Run, Sandbox, Slot,
     TaskInfo, Trial,
 };
 use crate::views::trajectory::{self, find::Ask};
@@ -35,6 +36,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(4);
 const FETCH_TIMEOUT: Duration = Duration::from_secs(30);
 const DRAFT_TIMEOUT: Duration = Duration::from_secs(120);
+/// The daemon gives a probe thirty seconds before it calls it timed out.
+const PROBE_TIMEOUT: Duration = Duration::from_secs(40);
 /// Notices a peer that vanished without closing the event stream.
 const KEEPALIVE: Duration = Duration::from_secs(15);
 /// Runs whose trials are fetched up front, so the matrix opens populated.
@@ -68,6 +71,12 @@ pub enum Req {
     LoadSession(String),
     /// Health and engine telemetry alone. Always answered, by `Engines` or `EnginesFailed`.
     LoadEngines,
+    /// A real smoke test of one engine. Always answered, by `Probed` or `ProbeFailed`.
+    Probe(String),
+    /// What can be launched. `refresh` asks the daemon to discover it again.
+    LoadCatalog {
+        refresh: bool,
+    },
     Draft(MineDraftRequest),
     Search {
         q: String,
@@ -142,6 +151,13 @@ pub enum Msg {
     /// Kept as JSON: only the core of it is frozen in `tb-core`.
     Engines(Value),
     EnginesFailed(String),
+    Probed(EngineProbeResponse),
+    ProbeFailed {
+        kind: String,
+        error: String,
+    },
+    Catalog(Box<CatalogResponse>),
+    CatalogFailed(String),
     Launched(String),
     SearchHits {
         q: String,
@@ -606,7 +622,27 @@ impl Api {
             let got = self.json(self.get("/api/tasks")).await;
             self.deliver("tasks", got, Msg::Tasks);
         };
-        tokio::join!(runs, tasks, self.load_engines(), self.sessions());
+        tokio::join!(
+            runs,
+            tasks,
+            self.load_engines(),
+            self.sessions(),
+            self.load_catalog(false)
+        );
+    }
+
+    /// Discovery can shell out to every harness, so it gets the long deadline.
+    async fn load_catalog(&self, refresh: bool) {
+        let path = if refresh {
+            "/api/catalog?refresh=1"
+        } else {
+            "/api/catalog"
+        };
+        let got = self.json(self.get(path).timeout(FETCH_TIMEOUT)).await;
+        self.out.send(match got {
+            Ok(body) => Msg::Catalog(Box::new(body)),
+            Err(e) => Msg::CatalogFailed(e.into_text()),
+        });
     }
 
     async fn sessions(&self) {
@@ -771,6 +807,24 @@ impl Api {
                 };
                 tokio::join!(health, self.load_engines());
             }
+            Req::Probe(kind) => {
+                let post = self
+                    .post(&format!("/api/engines/{}/probe", enc(&kind)))
+                    .timeout(PROBE_TIMEOUT);
+                let got = self.json::<EngineProbeResponse>(post).await;
+                self.out.send(match got {
+                    Ok(mut answer) => {
+                        // The daemon may name the engine it resolved an alias to.
+                        answer.kind = kind;
+                        Msg::Probed(answer)
+                    }
+                    Err(e) => Msg::ProbeFailed {
+                        kind,
+                        error: e.into_text(),
+                    },
+                });
+            }
+            Req::LoadCatalog { refresh } => self.load_catalog(refresh).await,
             Req::Scan(_) => self.sessions().await,
             Req::Draft(body) => {
                 let session_id = body.session_id.clone();
@@ -818,6 +872,11 @@ impl Api {
                 error: WHY.into(),
             },
             Req::LoadEngines => Msg::EnginesFailed(WHY.into()),
+            Req::Probe(kind) => Msg::ProbeFailed {
+                kind: kind.clone(),
+                error: WHY.into(),
+            },
+            Req::LoadCatalog { .. } => Msg::CatalogFailed(WHY.into()),
             Req::LoadSession(id) => Msg::SessionFailed(id.clone(), WHY.into()),
             Req::Refresh | Req::LoadRun(_) | Req::LoadTrial(_) => return,
         });
@@ -1130,6 +1189,24 @@ pub fn apply(app: &mut App, msg: Msg, tx: &mut Tx) {
         Msg::EnginesFailed(error) => {
             app.data.engines.fault = Some(error);
             app.engines.answered(app.now);
+        }
+        Msg::Probed(answer) => {
+            let probes = &mut app.data.engines.probes;
+            probes.insert(answer.kind.clone(), Probe::Done(answer));
+        }
+        Msg::ProbeFailed { kind, error } => {
+            let probes = &mut app.data.engines.probes;
+            probes.insert(kind, Probe::Unreached(error));
+        }
+        Msg::Catalog(body) => {
+            app.new_run.adopt(*body, &app.settings.defaults);
+        }
+        Msg::CatalogFailed(error) => {
+            // An older daemon has none: the sheet keeps offering what run history implies.
+            tracing::debug!(error, "no catalogue from tbd");
+            app.new_run.catalog.loading = false;
+            app.new_run.catalog.fault = Some(error);
+            app.new_run.backfill(&app.data);
         }
         Msg::Launched(id) => {
             if !id.is_empty() {
@@ -1585,6 +1662,8 @@ fn fold_core(data: &mut Dataset, core: EngineStatusResponse) {
             set_pool(data, &pool);
         }
         data.engines.rows.push(EngineRow {
+            configured: e.configured
+                && !legacy_unconfigured(&e.kind, e.available, e.error.as_deref()),
             kind: e.kind,
             available: e.available,
             note: e.error.unwrap_or_default(),
@@ -1593,8 +1672,28 @@ fn fold_core(data: &mut Dataset, core: EngineStatusResponse) {
             p99_ms: Reading::Absent,
         });
     }
+    // What can be used leads; what was never set up follows, each in the daemon's order.
+    data.engines
+        .rows
+        .sort_by_key(|r| !r.configured && !r.available);
     data.engines.tigris_healthy = core.tigris_healthy;
     data.engines.pending_uploads = core.pending_uploads;
+}
+
+/// A daemon from before `configured` reports an optional backend nobody set up as an error.
+/// Only the missing defaults mean that: an unreachable host or a broken plugin is a fault.
+fn legacy_unconfigured(kind: &str, available: bool, error: Option<&str>) -> bool {
+    let error = error.unwrap_or_default().trim();
+    let error = error.rfind(" (os error ").map_or(error, |at| &error[..at]);
+    !available
+        && matches!(
+            (kind, error),
+            ("ssh", "invalid SSH host \"\"")
+                | (
+                    "plugin",
+                    "could not start plugin tb-engine-plugin: No such file or directory"
+                )
+        )
 }
 
 /// Everything under `telemetry`: additive, so a field that is missing or of the wrong type is
@@ -1622,10 +1721,6 @@ fn fold_telemetry(e: &mut Engines, body: &Value) {
         (Some(hits), Some(misses)) => (hits, hits.saturating_add(misses)).into(),
         _ => Reading::Absent,
     };
-    e.pool_hits.record(
-        series(at("/docker/hit_rates")),
-        e.pool_hit_rate.taken().copied(),
-    );
     // Room in the pool until this says a container is on its way.
     let booting = count("/docker/booting").unwrap_or(0);
     let room = e.pool.iter_mut().filter(|s| **s == Slot::Empty);
@@ -1640,17 +1735,11 @@ fn fold_telemetry(e: &mut Engines, body: &Value) {
     e.ns_snapshots = reading(at("/local_ns/snapshots"), Value::as_u64);
     e.ns_free_bytes = reading(at("/local_ns/free_bytes"), Value::as_u64);
     e.ns_spawn_p50_ms = reading(at("/local_ns/spawn_p50_ms"), figure);
-    e.ns_spawns.record(
-        series(at("/local_ns/spawns_ms")),
-        e.ns_spawn_p50_ms.taken().copied(),
-    );
 
     e.sandboxes = list(at("/modal/in_flight"), sandbox);
     e.tigris_configured = at("/storage/configured").and_then(Value::as_bool);
     e.tigris_bucket = reading(at("/storage/bucket"), words);
     e.synced_bytes = reading(at("/storage/synced_bytes"), Value::as_u64);
-    e.queue
-        .record(series(at("/storage/queue")), Some(e.pending_uploads as f32));
     e.layers = list(at("/layers"), layer);
 }
 
@@ -1672,12 +1761,6 @@ fn words(v: &Value) -> Option<String> {
     v.as_str().filter(|s| !s.is_empty()).map(str::to_owned)
 }
 
-/// A sample that is `null` or unreadable stays in its place as a gap.
-fn series(v: Option<&Value>) -> Option<Vec<f32>> {
-    let samples = v?.as_array()?.iter();
-    Some(samples.map(|v| figure(v).unwrap_or(f32::NAN)).collect())
-}
-
 /// Entries that do not read are dropped; something that is no list at all is absent.
 fn list<T>(v: Option<&Value>, read: impl Fn(&Value) -> Option<T>) -> Option<Vec<T>> {
     Some(v?.as_array()?.iter().filter_map(read).collect())
@@ -1688,11 +1771,7 @@ fn sandbox(v: &Value) -> Option<Sandbox> {
     Some(Sandbox {
         id: word("trial_id")?,
         task: word("task_id").unwrap_or_default(),
-        run: word("run_id"),
-        state: word("state"),
         age_secs: v.get("age_secs").and_then(Value::as_u64),
-        cpu: v.get("cpu").and_then(figure),
-        region: word("region"),
     })
 }
 
@@ -1745,7 +1824,6 @@ mod tests {
 
     use super::*;
     use crate::app::Launch;
-    use crate::data::History;
 
     const T0: &str = "2026-07-01T10:00:00Z";
     const T1: &str = "2026-07-01T11:00:00Z";
@@ -2978,6 +3056,7 @@ mod tests {
                         error: Some("no socket".into()),
                         active: 2,
                         pool: Some(pool(2, 1, 4)),
+                        ..EngineStatus::default()
                     }],
                     tigris_healthy: Some(true),
                     pending_uploads: 3,
@@ -3123,9 +3202,6 @@ mod tests {
         assert_eq!(e.tigris_bucket, Reading::Absent);
         assert!(e.sandboxes.is_none() && e.layers.is_none());
         assert_eq!(e.tigris_configured, None);
-        // The queue is in the core, so its history starts here.
-        assert_eq!(e.queue.samples, [0.0]);
-        assert!(e.pool_hits.samples.is_empty() && e.ns_spawns.samples.is_empty());
     }
 
     #[test]
@@ -3145,12 +3221,6 @@ mod tests {
         assert_eq!(slots, [5, 4, 2, 10]);
         assert_eq!(e.pool_checkouts, Reading::Taken((41, 47)));
         assert_eq!(e.oracle_p50_ms, Reading::Taken(231.0));
-        // Windows with no checkouts keep their place as gaps.
-        assert_eq!(
-            (e.pool_hits.samples.len(), e.pool_hits.measured()),
-            (14, 10)
-        );
-        assert!(e.pool_hits.from_daemon && e.queue.from_daemon && e.ns_spawns.from_daemon);
         assert_eq!(e.ns_filesystem.taken().unwrap(), "btrfs");
         assert_eq!(e.ns_snapshots, Reading::Taken(3));
         assert!(e.ns_free_bytes.taken().is_some() && e.ns_spawn_p50_ms.taken().is_some());
@@ -3228,25 +3298,106 @@ mod tests {
     }
 
     #[test]
-    fn histories_append_a_sample_per_poll_and_stay_bounded() {
+    fn unconfigured_engines_follow_the_usable_ones_and_are_never_a_fault() {
+        use crate::data::EngineState;
+        let status = |kind: &str, configured, available, error: Option<&str>| EngineStatus {
+            kind: kind.into(),
+            configured,
+            available,
+            error: error.map(str::to_owned),
+            ..Default::default()
+        };
         let mut app = app();
-        for i in 0..History::CAP as u64 + 20 {
-            let mut body = fixture("core");
-            body["pending_uploads"] = json!(i);
-            body["telemetry"] = json!({ "docker": { "hit_rate": 0.5 } });
-            fold(&mut app, [Msg::Engines(body)]);
-        }
+        fold(
+            &mut app,
+            [engines(EngineStatusResponse {
+                engines: vec![
+                    status("ssh", false, false, Some("invalid SSH host \"\"")),
+                    status("local-ns", true, true, None),
+                    status("plugin", false, false, None),
+                    status(
+                        "docker",
+                        true,
+                        false,
+                        Some("docker.sock: Permission denied"),
+                    ),
+                    // A daemon from before `configured` says it this way.
+                    status(
+                        "legacy",
+                        true,
+                        false,
+                        Some("could not start plugin tb-engine-plugin: No such file or directory"),
+                    ),
+                ],
+                tigris_healthy: None,
+                pending_uploads: 0,
+            })],
+        );
         let e = &app.data.engines;
-        assert_eq!(e.queue.samples.len(), History::CAP);
-        assert_eq!(e.queue.samples.first(), Some(&20.0));
-        assert_eq!(e.queue.samples.last(), Some(&67.0));
-        assert_eq!(e.pool_hits.samples, vec![0.5; History::CAP]);
-        assert!(!e.queue.from_daemon);
-        // The daemon's own series replaces ours, and ours starts over if it goes away.
+        let kinds: Vec<&str> = e.rows.iter().map(|r| r.kind.as_str()).collect();
+        assert_eq!(kinds, ["local-ns", "docker", "legacy", "ssh", "plugin"]);
+        let state = |kind: &str| e.row(kind).unwrap().state();
+        assert_eq!(state("ssh"), EngineState::Unconfigured);
+        assert_eq!(state("plugin"), EngineState::Unconfigured);
+        assert_eq!(state("docker"), EngineState::Down, "configured and broken");
+        assert_eq!(state("legacy"), EngineState::Down);
+        assert_eq!(state("local-ns"), EngineState::Ready);
+        assert_eq!(e.in_state(EngineState::Down), 2);
+    }
+
+    #[test]
+    fn probes_and_the_catalogue_fold_in() {
+        let mut app = app();
         fold(&mut app, [Msg::Engines(fixture("telemetry"))]);
-        assert!(app.data.engines.queue.from_daemon);
-        fold(&mut app, [Msg::Engines(fixture("core"))]);
-        assert_eq!(app.data.engines.queue.samples, [0.0]);
+        fold(
+            &mut app,
+            [
+                Msg::Probed(EngineProbeResponse {
+                    kind: "local-ns".into(),
+                    ok: true,
+                    latency_ms: 38,
+                    detail: "stage, exec true, teardown".into(),
+                    error: None,
+                }),
+                Msg::ProbeFailed {
+                    kind: "docker".into(),
+                    error: "tbd is offline".into(),
+                },
+            ],
+        );
+        let probes = &app.data.engines.probes;
+        assert!(matches!(&probes["local-ns"], Probe::Done(a) if a.ok && a.latency_ms == 38));
+        assert!(probes["docker"].failed());
+        // A poll replaces the rows and leaves what was measured by hand.
+        fold(&mut app, [Msg::Engines(fixture("telemetry"))]);
+        assert_eq!(app.data.engines.probes.len(), 2);
+
+        assert!(!app.new_run.catalog.loaded);
+        fold(&mut app, [Msg::CatalogFailed("404 Not Found".into())]);
+        assert!(!app.new_run.catalog.loaded && app.new_run.catalog.fault.is_some());
+        let mut body = crate::demo::catalog();
+        body.defaults.engine = "local-ns".into();
+        body.defaults.models = vec![
+            "anthropic/claude-opus-5".into(),
+            "openai/gpt-6.3-astra".into(),
+        ];
+        body.defaults.attempts = 3;
+        fold(&mut app, [Msg::Catalog(Box::new(body))]);
+        let n = &app.new_run;
+        assert!(n.catalog.loaded && n.catalog.fault.is_none());
+        assert_eq!(
+            n.catalog.body.models.len(),
+            crate::demo::catalog().models.len()
+        );
+        // The daemon's defaults fill what this window never chose.
+        assert_eq!(n.engine, "local-ns");
+        assert_eq!(n.models.len(), 2);
+        assert_eq!(n.spec().k, 3);
+        // Once composed by hand, a later answer changes the lists and nothing chosen.
+        app.new_run.toggle_model("openai/gpt-6.3-astra");
+        fold(&mut app, [Msg::Catalog(Box::new(crate::demo::catalog()))]);
+        assert_eq!(app.new_run.models, ["anthropic/claude-opus-5"]);
+        assert_eq!(app.new_run.engine, "local-ns");
     }
 
     #[test]

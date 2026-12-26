@@ -86,53 +86,76 @@ impl NewRun {
         (n, pending)
     }
 
-    pub fn trials(&self, data: &Dataset) -> String {
+    /// Trials the run will start, when the catalogue can say how many tasks it covers.
+    pub fn trial_total(&self, data: &Dataset) -> Option<usize> {
         let (tasks, pending) = self.count(data);
         let s = self.spec();
         let per_task =
             s.k as usize * s.models.len().max(1) * s.harnesses.len() * s.mods.len().max(1);
-        if pending {
-            return format!("{per_task} per task · discovery pending");
-        }
-        let n = tasks * per_task;
-        if s.models.len() > 1 || s.harnesses.len() > 1 || s.mods.len() > 1 {
-            let axis = |size: usize, label: &str| {
-                format!(
-                    "{size} {label}{}",
-                    if size == 1 {
-                        ""
-                    } else if label == "harness" {
-                        "es"
-                    } else {
-                        "s"
-                    }
-                )
+        (!pending).then_some(tasks * per_task)
+    }
+
+    /// The run as a product: `4 models × 4 tasks × k=1 = 16 trials · docker`.
+    pub fn trials(&self, data: &Dataset) -> String {
+        let (tasks, pending) = self.count(data);
+        let s = self.spec();
+        let axis = |size: usize, label: &str| {
+            let plural = match (size, label) {
+                (1, _) => "",
+                (_, "harness") => "es",
+                _ => "s",
             };
-            let mut axes = vec![axis(tasks, "task")];
-            if !s.models.is_empty() {
-                axes.push(axis(s.models.len(), "model"));
-            }
-            axes.push(axis(s.harnesses.len(), "harness"));
-            if !s.mods.is_empty() {
-                axes.push(axis(s.mods.len(), "mod"));
-            }
-            axes.push(format!("k={}", s.k));
-            return format!("{} = {n} trials", axes.join(" × "));
+            format!("{size} {label}{plural}")
+        };
+        let mut axes = vec![];
+        if !s.models.is_empty() {
+            axes.push(axis(s.models.len(), "model"));
         }
-        format!(
-            "{tasks} × {per_task} = {n} trial{}",
-            if n == 1 { "" } else { "s" }
-        )
+        axes.push(if pending {
+            "tasks".to_owned()
+        } else {
+            axis(tasks, "task")
+        });
+        if s.harnesses.len() > 1 {
+            axes.push(axis(s.harnesses.len(), "harness"));
+        }
+        if s.mods.len() > 1 {
+            axes.push(axis(s.mods.len(), "mod"));
+        }
+        axes.push(format!("k={}", s.k));
+        match self.trial_total(data) {
+            Some(n) => format!(
+                "{} = {n} trial{} \u{b7} {}",
+                axes.join(" \u{d7} "),
+                if n == 1 { "" } else { "s" },
+                s.engine
+            ),
+            None => format!(
+                "{} \u{b7} {} \u{b7} task discovery pending",
+                axes.join(" \u{d7} "),
+                s.engine
+            ),
+        }
+    }
+
+    /// The path a discovered mod stands for.
+    fn mod_path_of(&self, name: &str) -> Option<&str> {
+        let known = self.catalog.body.mods.iter().find(|m| m.name == name);
+        match known.and_then(|m| m.path.as_deref()) {
+            Some(path) => Some(path),
+            None if name == "dotagents" => Some(DOTAGENTS),
+            None => None,
+        }
     }
 
     fn stacks(&self) -> Vec<&str> {
         if !self.takes_model() {
             return vec![];
         }
-        let base = match MODS[self.mods] {
-            "dotagents" => DOTAGENTS,
-            "custom" => self.mod_path.text.trim(),
-            none => none,
+        let base = match self.mods.as_str() {
+            "none" => "none",
+            CUSTOM_MOD => self.mod_path.text.trim(),
+            name => self.mod_path_of(name).unwrap_or(name),
         };
         std::iter::once(base)
             .chain(self.alternatives.iter().map(|a| a.text.trim()))
@@ -241,9 +264,9 @@ impl NewRun {
         RunSpec {
             name,
             tasks: targets.into_iter().filter(|t| t != "@all").collect(),
-            harnesses: self.harnesses().map(|i| HARNESSES[i].to_owned()).collect(),
+            harnesses: self.harnesses().map(str::to_owned).collect(),
             models: if self.takes_model() {
-                self.models()
+                self.models.clone()
             } else {
                 vec![]
             },
@@ -252,7 +275,7 @@ impl NewRun {
                 .into_iter()
                 .map(|s| wire_stack(s, &params))
                 .collect(),
-            engine: ENGINES[self.engine].to_owned(),
+            engine: self.engine.clone(),
             k: self.k.value().round() as u32,
             concurrency: (!self.auto).then(|| self.concurrency.value().round() as u32),
             timeout_secs: (!self.task_default).then(|| self.timeout.value().round() as u64),
@@ -319,7 +342,6 @@ impl NewRun {
     pub fn has_advanced_options(&self, defaults: &crate::settings::Defaults) -> bool {
         let spec = self.spec();
         spec.harnesses.len() > 1
-            || spec.models.len() > 1
             || spec.mods.len() > 1
             || !self.params().is_empty()
             || spec.profile.is_some()
@@ -335,7 +357,7 @@ impl NewRun {
             return crate::overlays::FILTER_INPUT.into();
         }
         if self.error.is_some() {
-            return "new-run-model-input".into();
+            return crate::overlays::MODEL_INPUT.into();
         }
         self.stack_error()
             .map_or_else(|| crate::overlays::MOD_INPUT.to_owned(), |(input, _)| input)
@@ -344,8 +366,8 @@ impl NewRun {
     pub fn check(&mut self) -> bool {
         self.error = if self.targets().is_empty() {
             Some(NO_TARGET)
-        } else if self.takes_model() && self.models().is_empty() {
-            Some("Choose or enter a model.")
+        } else if self.takes_model() && self.models.is_empty() {
+            Some(NO_MODEL)
         } else {
             None
         };
@@ -369,6 +391,7 @@ mod tests {
         let data = demo::dataset();
         let mut n = NewRun::default();
         n.only_task(&data.tasks[0].id);
+        n.adopt(demo::catalog(), &crate::settings::Defaults::default());
         n.demo_matrix();
         n.k.set(10.);
         n.alternatives[0] = TextEdit::new("./base?disable=skill:a+./top?enable=mcp:b");
@@ -382,7 +405,7 @@ mod tests {
         assert_eq!(s.expand("preview").unwrap().len(), 80);
         assert_eq!(
             n.trials(&data),
-            "1 task × 2 models × 2 harnesses × 2 mods × k=10 = 80 trials"
+            "2 models × 1 task × 2 harnesses × 2 mods × k=10 = 80 trials · docker"
         );
         assert_eq!(s.profile.as_deref(), Some("personal"));
         assert_eq!(
@@ -419,8 +442,8 @@ mod tests {
             assert_eq!(n.error_input(), "stack-0-input");
         }
         n.alternatives.clear();
-        n.toggle_harness(HARNESSES.iter().position(|&h| h == "custom").unwrap());
-        n.toggle_harness(0);
+        n.toggle_harness("custom");
+        n.toggle_harness("opencode");
         assert!(n.check());
         assert_eq!(n.spec().harnesses, ["custom"]);
         assert!(n.spec().models.is_empty());

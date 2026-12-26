@@ -6,6 +6,8 @@
 //! tb-app --workspace trajectory  open a live workspace without loading a fixture
 //! tb-app --scene pareto --light --width 1440 --height 900 --out DIR
 //!                             render headlessly to DIR/frame_*.png; no window opens
+//! tb-app --scene runs --collapsed --snap OUT.png
+//!                             the sidebar drawn in to its icon rail
 //! tb-app --messy --scene diff --out DIR
 //!                             inspect a workspace with noisy sweep history
 //! ```
@@ -47,6 +49,7 @@ fn parse(args: Vec<String>) -> (Launch, Vec<String>) {
                 launch.demo = true;
                 launch.messy = true;
             }
+            "--collapsed" => launch.collapsed = true,
             "--dark" => launch.dark = Some(true),
             "--light" => launch.dark = Some(false),
             "--theme" => {
@@ -176,6 +179,18 @@ fn spec() -> AppSpec<App> {
                 views::on_key(s, app::Press::Char('i'), &mut Tx::default());
             }),
             ("pareto", |s| scene_view(s, View::Pareto)),
+            ("pareto-suite", |s| {
+                scene_view(s, View::Pareto);
+                views::pareto::scene(s, "suite");
+            }),
+            ("pareto-hidden", |s| {
+                scene_view(s, View::Pareto);
+                views::pareto::scene(s, "hidden");
+            }),
+            ("pareto-more", |s| {
+                scene_view(s, View::Pareto);
+                views::pareto::scene(s, "more");
+            }),
             ("diff", |s| scene_view(s, View::Diff)),
             ("tasks", |s| scene_view(s, View::Tasks)),
             ("mine", |s| {
@@ -183,6 +198,28 @@ fn spec() -> AppSpec<App> {
                 s.tasks.show_miner();
             }),
             ("engines", |s| scene_view(s, View::Engines)),
+            ("engines-probed", |s| {
+                scene_view(s, View::Engines);
+                let mut tx = Tx::default();
+                views::on_key(s, app::Press::Enter, &mut tx);
+            }),
+            ("engines-probe-all", |s| {
+                scene_view(s, View::Engines);
+                let mut tx = Tx::default();
+                views::on_key(s, app::Press::Char('p'), &mut tx);
+            }),
+            ("engines-docker", |s| {
+                scene_view(s, View::Engines);
+                s.engines.row = 1;
+            }),
+            ("engines-modal", |s| {
+                scene_view(s, View::Engines);
+                s.engines.row = 2;
+            }),
+            ("engines-ssh", |s| {
+                scene_view(s, View::Engines);
+                s.engines.row = 4;
+            }),
             ("engines-online", |s| {
                 scene_engines(s, include_str!("../fixtures/engines-telemetry.json"));
             }),
@@ -208,6 +245,17 @@ fn spec() -> AppSpec<App> {
                 s.new_run.seed(&s.data);
                 s.open_dialog(Dialog::NewRun);
             }),
+            ("new-run-frontier", |s| {
+                s.new_run.seed(&s.data);
+                s.new_run.toggle_pack("frontier");
+                s.open_dialog(Dialog::NewRun);
+            }),
+            ("new-run-oracle", |s| {
+                s.new_run.seed(&s.data);
+                s.new_run.toggle_harness("oracle");
+                s.new_run.set_engine("local-ns");
+                s.open_dialog(Dialog::NewRun);
+            }),
             ("new-run-task", |s| {
                 scene_view(s, View::Tasks);
                 let id = s
@@ -218,7 +266,7 @@ fn spec() -> AppSpec<App> {
                     .unwrap_or_default();
                 s.new_run.seed(&s.data);
                 s.new_run.only_task(&id);
-                s.new_run.mods = 2;
+                s.new_run.set_mod(picker::CUSTOM_MOD);
                 s.new_run.mod_path =
                     rune::TextEdit::new("~/Programming/dotagents?disable=skill:critique");
                 s.open_dialog(Dialog::NewRun);
@@ -226,7 +274,7 @@ fn spec() -> AppSpec<App> {
             ("new-run-filter", |s| {
                 s.new_run.seed(&s.data);
                 s.new_run.filter = rune::TextEdit::new("cache");
-                s.new_run.mods = 1;
+                s.new_run.set_mod("dotagents");
                 s.open_dialog(Dialog::NewRun);
             }),
             ("search", |s| {

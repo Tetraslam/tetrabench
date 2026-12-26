@@ -55,7 +55,7 @@ impl Saved {
         d.timeout = d.timeout.map(|v| v.clamp(10, 14400));
         d.poll_secs = d.poll_secs.clamp(1, 3600);
         d.preview_lines = d.preview_lines.clamp(40, 200);
-        d.x_axis = d.x_axis.min(3);
+        d.x_axis = d.x_axis.min(2);
         if !app::ENGINES.contains(&d.engine.as_str()) {
             d.engine = Defaults::default().engine;
         }

@@ -1,17 +1,18 @@
-//! Pareto & Analytics: accuracy against cost, then reliability, suites and latency as small
-//! multiples. Every label sits on its data; teal is the highlighted run and nothing else.
+//! Pareto: what accuracy costs. A frontier plot on the left, and on the right every run in
+//! scope as a ranked roster over a plain-language reading of the selected one. Teal is the
+//! selection and the frontier's own, cinnabar a failed attempt, and everything else is ink.
 
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rune::{Color, El, LineCap, ScrollSpec, Shape, Tx, canvas, col, el, row, text};
-use rune_ui::{EmptyState, Paint, Segmented, icons};
+use rune::{Color, El, LineCap, ScrollSpec, Shape, Tx, canvas, col, el, icon, row, text};
+use rune_ui::{Button, ButtonSize, EmptyState, Paint, Segmented, Toast, icons};
 use tb_core::{ParetoPoint, RunStatus, TrialStatus, pareto_frontier, wilson_ci_95};
 
 use super::Hint;
 use crate::app::{App, Press, View};
-use crate::data::{Dataset, Run, RunStats, Trial, reliability as task_reliability};
-
+use crate::data::{Dataset, Run, RunStats, Trial};
+use crate::theme::verdict;
 use crate::ui;
 
 /// Advance of one CommitMono cell, in ems.
@@ -19,30 +20,49 @@ const CELL: f32 = 0.6;
 const FIG: f32 = 11.0;
 const NOTE: f32 = 11.5;
 const LINE: f32 = 15.0;
-const COL_GAP: f32 = 36.0;
-/// Section header and gap in `ui::section`.
-const HEAD: f32 = 34.0;
-/// Below this column width the small multiples stack.
-const COL_MIN: f32 = 300.0;
-/// Most runs a small multiple lists at once; the rest are counted in its caption.
-const ROWS_MAX: usize = 6;
+/// The suite strip under the header.
+const STRIP_H: f32 = 36.0;
+/// Under this pane width the roster and the inspector go below the plot.
+const STACK_AT: f32 = 1000.0;
+const ROSTER_ROW: f32 = 30.0;
+const ROSTER_HEAD: f32 = 34.0;
+const SUITE_ROW: f32 = 24.0;
+/// Inset of the right column's content.
+const SIDE_PAD: f32 = 20.0;
+/// An axis tick this close to the crosshair's own figure gives way to it.
+const TICK_CLEAR: f32 = 18.0;
+const MORE_W: f32 = 284.0;
 
-const X: [&str; 4] = ["Cost/task", "Total cost", "Median wall", "Tokens/task"];
-const Y: [&str; 3] = ["pass@1", "pass@k", "pass^k"];
+const X: [&str; 3] = ["Cost/task", "Wall time", "Tokens"];
+const Y: [&str; 3] = ["Pass@1", "Pass@k", "Pass^k"];
+const SCALE: [&str; 2] = ["Log", "Linear"];
+/// The rare toggles behind `More`: key and label.
+const MORE: [(&str, &str); 4] = [
+    ("more-wilson", "Wilson 95% CI whiskers"),
+    ("more-oracle", "Oracle reference line"),
+    ("more-partial", "Include partial and running runs"),
+    ("more-singles", "Include 1-task runs"),
+];
+
 pub struct State {
+    /// The selected run's id; the best completed run in scope until one is chosen.
     pub highlight: Option<String>,
     pub x_axis: usize,
     pub log: bool,
     y_axis: usize,
     wilson: bool,
     oracle: bool,
-    running: bool,
+    partial: bool,
     singles: bool,
     suite: Option<String>,
-    picker: Option<usize>,
-    option: Option<usize>,
-    figure: usize,
+    /// Runs taken off the chart, by id. They stay in the roster.
+    hidden: BTreeSet<String>,
+    /// The run under the pointer, on the plot or in the roster.
+    peek: Option<String>,
+    /// The cursor in the `More` popover while it is open.
+    more: Option<usize>,
 }
+
 impl Default for State {
     fn default() -> Self {
         Self {
@@ -51,193 +71,83 @@ impl Default for State {
             log: true,
             y_axis: 0,
             wilson: true,
-            oracle: false,
-            running: true,
+            oracle: true,
+            partial: true,
             singles: false,
             suite: None,
-            picker: None,
-            option: None,
-            figure: 0,
+            hidden: BTreeSet::new(),
+            peek: None,
+            more: None,
         }
     }
 }
+
 impl State {
-    fn x_label(&self) -> &'static str {
-        X.get(self.x_axis).copied().unwrap_or(X[0])
+    fn x(&self) -> usize {
+        self.x_axis.min(X.len() - 1)
+    }
+    /// The axis as its title: what one point's horizontal place is.
+    fn x_title(&self) -> &'static str {
+        ["cost/task", "median wall time", "tokens/task"][self.x()]
+    }
+    /// The axis as a column head.
+    fn x_head(&self) -> &'static str {
+        ["cost/task", "wall", "tokens"][self.x()]
+    }
+    /// The axis as what one pays in.
+    fn x_noun(&self) -> &'static str {
+        ["cost", "wall time", "tokens"][self.x()]
+    }
+    fn y_head(&self) -> &'static str {
+        ["pass@1", "pass@k", "pass^k"][self.y_axis.min(2)]
     }
     fn format_x(&self, v: f64) -> String {
-        match self.x_axis {
-            2 => ui::dur(v.round() as u64),
-            3 => format!("{v:.0}"),
+        match self.x() {
+            1 => ui::dur(v.round() as u64),
+            2 => tokens(v),
             _ => ui::usd(v),
         }
     }
-}
-
-fn suite_options(data: &Dataset) -> Vec<&str> {
-    std::iter::once("")
-        .chain(
-            data.runs
-                .iter()
-                .flat_map(|r| &r.trials)
-                .map(|t| data.suite_of(&t.rec.task_id))
-                .collect::<BTreeSet<_>>(),
-        )
-        .collect()
-}
-
-fn suite_picker(s: &App, p: Paint, at: usize) -> El {
-    let options = suite_options(&s.data);
-    let mut list = col()
-        .key("suite-list")
-        .w_full()
-        .max_h(112.)
-        .px(ui::PAD)
-        .scroll(ScrollSpec::default());
-    for (i, name) in options.into_iter().enumerate() {
-        let label = if name.is_empty() { "All suites" } else { name };
-        let suite = (!name.is_empty()).then(|| name.to_owned());
-        list = list.child(
-            ui::tactile(row(), p)
-                .key(format!("pareto-suite-option-{i}"))
-                .role("option")
-                .label(label.to_owned())
-                .a11y_selected(i == at)
-                .h(28.)
-                .w_full()
-                .center_y()
-                .on_press(move |s: &mut App| {
-                    s.pareto.suite = suite.clone();
-                    s.pareto.picker = None;
-                })
-                .child(ui::word(
-                    p,
-                    label,
-                    if i == at { p.accent() } else { p.text() },
-                )),
-        );
+    fn option(&mut self, i: usize) -> &mut bool {
+        match i {
+            0 => &mut self.wilson,
+            1 => &mut self.oracle,
+            2 => &mut self.partial,
+            _ => &mut self.singles,
+        }
     }
-    ui::scroller(p, list)
+    fn option_on(&self, i: usize) -> bool {
+        [self.wilson, self.oracle, self.partial, self.singles][i.min(3)]
+    }
 }
 
-fn option_focus(p: Paint, st: &State, i: usize, control: El) -> El {
-    let ink = if st.option == Some(i) {
-        p.accent()
+/// `812`, `41.2k`, `1.25M`.
+fn tokens(v: f64) -> String {
+    if v < 1_000.0 {
+        format!("{v:.0}")
+    } else if v < 1_000_000.0 {
+        format!("{:.1}k", v / 1_000.0)
     } else {
-        p.spec.border.alpha(0.)
-    };
-    row()
-        .pb(3.)
-        .border_sides([0., 0., 2., 0.], ink)
-        .child(control)
+        format!("{:.2}M", v / 1_000_000.0)
+    }
 }
 
-fn controls(s: &App, p: Paint) -> El {
-    let st = &s.pareto;
-    let axes = row()
-        .center_y()
-        .gap(12.)
-        .child(option_focus(
-            p,
-            st,
-            0,
-            Segmented::new("pareto-x", &X, Some(st.x_axis))
-                .compact(true)
-                .label("Horizontal axis")
-                .on_pick(|s: &mut App, i, _| {
-                    s.pareto.option = Some(0);
-                    s.pareto.picker = None;
-                    s.pareto.x_axis = i;
-                })
-                .build(p),
-        ))
-        .child(option_focus(
-            p,
-            st,
-            1,
-            Segmented::new("pareto-y", &Y, Some(st.y_axis))
-                .compact(true)
-                .label("Vertical axis")
-                .on_pick(|s: &mut App, i, _| {
-                    s.pareto.option = Some(1);
-                    s.pareto.picker = None;
-                    s.pareto.y_axis = i;
-                })
-                .build(p),
-        ));
-    let suite = ui::tactile(row(), p)
-        .key("pareto-suite-trigger")
-        .role("button")
-        .label("Suite")
-        .expanded(st.picker.is_some())
-        .w(146.)
-        .h(28.)
-        .px(6.)
-        .gap(8.)
-        .center_y()
-        .on_press(|s: &mut App, tx: &mut Tx| {
-            s.pareto.option = Some(2);
-            let key = if s.pareto.picker.is_some() {
-                Press::Esc
-            } else {
-                Press::Enter
-            };
-            on_key(s, key, tx);
-        })
-        .child(
-            ui::word(p, st.suite.as_deref().unwrap_or("All suites"), p.text())
-                .truncate()
-                .grow(1.)
-                .min_w(0.),
-        )
-        .child(ui::word(p, "⌄", p.muted()));
-    let toggle = |i, name: &'static str, enabled: bool, field: fn(&mut State) -> &mut bool| {
-        option_focus(
-            p,
-            st,
-            i,
-            ui::tactile(row(), p)
-                .key(name)
-                .role("button")
-                .label(format!("{name}: {}", if enabled { "on" } else { "off" }))
-                .a11y_selected(enabled)
-                .h(28.)
-                .px(5.)
-                .center_y()
-                .gap(5.)
-                .on_press(move |s: &mut App| {
-                    s.pareto.option = Some(i);
-                    s.pareto.picker = None;
-                    let v = field(&mut s.pareto);
-                    *v = !*v;
-                })
-                .child(ui::dot(if enabled { p.accent() } else { p.faint() }, 5.))
-                .child(ui::word(
-                    p,
-                    name,
-                    if enabled { p.text() } else { p.muted() },
-                )),
-        )
-    };
-    let filters = row()
-        .gap(4.)
-        .center_y()
-        .child(option_focus(p, st, 2, suite))
-        .child(toggle(3, "Wilson", st.wilson, |s| &mut s.wilson))
-        .child(toggle(4, "Oracle", st.oracle, |s| &mut s.oracle))
-        .child(toggle(5, "Running", st.running, |s| &mut s.running))
-        .child(toggle(6, "Single-task", st.singles, |s| &mut s.singles));
-    let bar = if s.pane_w() < 1160. {
-        col().gap(5.)
-    } else {
-        row().center_y().gap(16.)
-    };
-    bar.key("pareto-controls")
-        .w_full()
-        .px(ui::PAD)
-        .py(6.)
-        .child(axes)
-        .child(filters)
+/// Every suite a run attempted, in catalogue order, with the tasks attempted in each.
+fn suite_counts(d: &Dataset) -> Vec<(&str, usize)> {
+    let mut per: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for t in d.runs.iter().flat_map(|r| &r.trials) {
+        per.entry(d.suite_of(&t.rec.task_id))
+            .or_default()
+            .insert(&t.rec.task_id);
+    }
+    let mut names = d.suites();
+    if per.contains_key("other") && !names.contains(&"other") {
+        names.push("other");
+    }
+    names
+        .into_iter()
+        .filter_map(|n| per.get(n).map(|tasks| (n, tasks.len())))
+        .collect()
 }
 
 /// One run as the figures need it.
@@ -259,8 +169,9 @@ impl Item<'_> {
             && self.stats.scored == self.stats.trials
             && self.measured_tasks == self.total_tasks as u64
     }
+    /// `14/17`: tasks measured of tasks attempted.
     fn coverage(&self) -> String {
-        format!("{}/{} tasks", self.measured_tasks, self.total_tasks)
+        format!("{}/{}", self.measured_tasks, self.total_tasks)
     }
     fn attempts(&self) -> String {
         let cancelled = self
@@ -275,6 +186,14 @@ impl Item<'_> {
         }
         copy
     }
+    /// Why a run that is not complete is not: `running`, `cancelled`, `partial`.
+    fn state(&self, offline: bool) -> &'static str {
+        match self.run.status {
+            RunStatus::Running if offline => "was running",
+            RunStatus::Completed => "partial",
+            status => status.as_str(),
+        }
+    }
 }
 
 fn is_oracle(r: &Run) -> bool {
@@ -286,11 +205,20 @@ struct Counts {
     unscored: usize,
     ineligible: usize,
     singles: usize,
+    partial: usize,
 }
 
-fn run_label(run: &Run) -> String {
+fn model_name(run: &Run) -> &str {
     let model = ui::short_model(&run.model);
-    let model = if model.is_empty() { &run.name } else { model };
+    if model.is_empty() { &run.name } else { model }
+}
+
+/// The model's short name, and the run's `#id` only where two runs in sight share it.
+fn run_label(run: &Run, shared: bool) -> String {
+    let model = model_name(run);
+    if !shared {
+        return model.to_owned();
+    }
     let id = ui::short_id(&run.id);
     let suffix = id.get(id.len().saturating_sub(4)..).unwrap_or(id);
     format!("{model} #{suffix}")
@@ -332,490 +260,980 @@ fn project<'a>(d: &'a Dataset, r: &'a Run, suite: Option<&str>) -> Cow<'a, Run> 
     })
 }
 
-fn items<'a>(d: &'a Dataset, st: &State) -> (Vec<Item<'a>>, Vec<Item<'a>>, Counts) {
-    let mut counts = Counts::default();
-    let all = d
-        .runs
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| st.running || !r.live())
-        .filter_map(|(index, r)| {
-            let run = project(d, r, st.suite.as_deref());
-            if st.suite.is_some() && run.trials.is_empty() {
-                return None;
-            }
-            let stats = run.stats();
-            if stats.scored == 0 {
-                counts.unscored += 1;
-                return None;
-            }
-            let label = run_label(r);
-            let x = match st.x_axis {
-                1 => stats.cost_usd,
-                2 => stats.median_wall_ms as f64,
-                3 => {
-                    run.trials
-                        .iter()
-                        .map(|t| t.rec.tokens_in as f64 + t.rec.tokens_out as f64)
-                        .sum::<f64>()
-                        / stats.tasks.max(1) as f64
-                }
-                _ => stats.cost_per_task,
-            };
-            let Some(y) = (match st.y_axis {
-                1 => stats.pass_at_k,
-                2 => stats.pass_pow_k,
-                _ => Some(stats.pass_at_1),
-            }) else {
-                counts.ineligible += 1;
-                return None;
-            };
-            let measured_tasks = if st.y_axis == 0 {
-                stats.tasks
-            } else {
-                stats.eligible_tasks
-            };
-            let total_tasks = run
-                .trials
-                .iter()
-                .map(|t| &t.rec.task_id)
-                .collect::<BTreeSet<_>>()
-                .len();
-            let ci = if !st.wilson {
-                None
-            } else if st.y_axis == 0 {
-                Some(stats.wilson)
-            } else {
-                // A task is one any/all observation. With more than k trials
-                // the combinatorial estimator isn't a binary observation.
-                let k = u64::from(run.k.max(1));
-                let mut counts = tally(&run);
-                counts.retain(|_, (n, _)| *n >= k);
-                counts.values().all(|&(n, _)| n == k).then(|| {
-                    let successes = counts
-                        .values()
-                        .filter(|&&(n, c)| if st.y_axis == 1 { c > 0 } else { c == n })
-                        .count();
-                    let interval = wilson_ci_95(successes as u64, measured_tasks);
-                    [interval.low, interval.high]
-                })
-            };
-            Some(Item {
-                index,
-                run,
-                stats,
-                label,
-                x,
-                y,
-                ci,
-                total_tasks,
-                measured_tasks,
-            })
-        });
-    let (oracle, mut rest): (Vec<_>, Vec<_>) = all.partition(|i| !st.oracle && is_oracle(&i.run));
-    // Never hide the whole dataset, or discard a one-task suite projection.
-    if st.suite.is_none() && rest.iter().any(|i| i.stats.tasks > 1) {
-        counts.singles = rest.iter().filter(|i| i.stats.tasks == 1).count();
-        if !st.singles {
-            rest.retain(|i| i.stats.tasks > 1);
-        }
-    }
-    rest.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.index.cmp(&b.index)));
-    (rest, oracle, counts)
+/// Everything the page draws from: the runs in scope, best first, and the oracle beside them.
+struct Scope<'a> {
+    roster: Vec<Item<'a>>,
+    oracle: Vec<Item<'a>>,
+    counts: Counts,
+    /// Distinct tasks the roster's runs scored between them.
+    tasks: usize,
 }
 
-/// Where the highlight is in `rest`.
-fn highlighted(s: &State, rest: &[Item]) -> Option<usize> {
-    s.highlight
+impl Scope<'_> {
+    /// A finished run that met only some of the tasks the others did: `4 tasks`. Its score is
+    /// real, but it is not a score on the same bench.
+    fn narrow(&self, i: &Item) -> Option<String> {
+        (i.complete() && i.total_tasks < self.tasks).then(|| plural(i.total_tasks, "task"))
+    }
+}
+
+fn tokens_per_task(run: &Run, stats: &RunStats) -> f64 {
+    run.trials
+        .iter()
+        .map(|t| t.rec.tokens_in as f64 + t.rec.tokens_out as f64)
+        .sum::<f64>()
+        / stats.tasks.max(1) as f64
+}
+
+fn scope<'a>(d: &'a Dataset, st: &State) -> Scope<'a> {
+    let mut counts = Counts::default();
+    let all = d.runs.iter().enumerate().filter_map(|(index, r)| {
+        let run = project(d, r, st.suite.as_deref());
+        if st.suite.is_some() && run.trials.is_empty() {
+            return None;
+        }
+        let stats = run.stats();
+        if stats.scored == 0 {
+            counts.unscored += usize::from(!is_oracle(r));
+            return None;
+        }
+        let x = match st.x() {
+            1 => stats.median_wall_ms as f64,
+            2 => tokens_per_task(&run, &stats),
+            _ => stats.cost_per_task,
+        };
+        let Some(y) = (match st.y_axis {
+            1 => stats.pass_at_k,
+            2 => stats.pass_pow_k,
+            _ => Some(stats.pass_at_1),
+        }) else {
+            counts.ineligible += usize::from(!is_oracle(r));
+            return None;
+        };
+        let measured_tasks = if st.y_axis == 0 {
+            stats.tasks
+        } else {
+            stats.eligible_tasks
+        };
+        let total_tasks = run
+            .trials
+            .iter()
+            .map(|t| &t.rec.task_id)
+            .collect::<BTreeSet<_>>()
+            .len();
+        let ci = if st.y_axis == 0 {
+            Some(stats.wilson)
+        } else {
+            // A task is one any/all observation. With more than k trials
+            // the combinatorial estimator isn't a binary observation.
+            let k = u64::from(run.k.max(1));
+            let mut counts = tally(&run);
+            counts.retain(|_, (n, _)| *n >= k);
+            counts.values().all(|&(n, _)| n == k).then(|| {
+                let successes = counts
+                    .values()
+                    .filter(|&&(n, c)| if st.y_axis == 1 { c > 0 } else { c == n })
+                    .count();
+                let interval = wilson_ci_95(successes as u64, measured_tasks);
+                [interval.low, interval.high]
+            })
+        };
+        Some(Item {
+            index,
+            run,
+            stats,
+            label: String::new(),
+            x,
+            y,
+            ci,
+            total_tasks,
+            measured_tasks,
+        })
+    });
+    let (oracle, mut roster): (Vec<_>, Vec<_>) = all.partition(|i| is_oracle(&i.run));
+    // A one-task run says little beside a sweep, but it is never all there is to hide.
+    if st.suite.is_none() && roster.iter().any(|i| i.stats.tasks > 1) {
+        counts.singles = roster.iter().filter(|i| i.stats.tasks == 1).count();
+        if !st.singles {
+            roster.retain(|i| i.stats.tasks > 1);
+        }
+    }
+    counts.partial = roster.iter().filter(|i| !i.complete()).count();
+    if !st.partial {
+        roster.retain(Item::complete);
+    }
+    // Ranked: what finished before what did not, then the better score, then the cheaper.
+    roster.sort_by(|a, b| {
+        b.complete()
+            .cmp(&a.complete())
+            .then(b.y.total_cmp(&a.y))
+            .then(a.x.total_cmp(&b.x))
+            .then(a.index.cmp(&b.index))
+    });
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for i in &roster {
+        *seen
+            .entry(model_name(&d.runs[i.index]).to_owned())
+            .or_default() += 1;
+    }
+    for i in &mut roster {
+        let run = &d.runs[i.index];
+        i.label = run_label(run, seen[model_name(run)] > 1);
+    }
+    let tasks = roster
+        .iter()
+        .flat_map(|i| &i.run.trials)
+        .filter(|t| t.scored())
+        .map(|t| t.rec.task_id.as_str())
+        .collect::<BTreeSet<_>>()
+        .len();
+    Scope {
+        roster,
+        oracle,
+        counts,
+        tasks,
+    }
+}
+
+/// What is on the chart: places in the roster, left to right, and the frontier among them.
+struct Standing {
+    shown: Vec<usize>,
+    frontier: Vec<usize>,
+}
+
+fn standing(roster: &[Item], st: &State) -> Standing {
+    let mut shown: Vec<usize> = (0..roster.len())
+        .filter(|&n| !st.hidden.contains(&roster[n].run.id))
+        .collect();
+    shown.sort_by(|&a, &b| roster[a].x.total_cmp(&roster[b].x).then(a.cmp(&b)));
+    let points: Vec<ParetoPoint> = shown
+        .iter()
+        .filter(|&&n| roster[n].complete())
+        .map(|&n| ParetoPoint {
+            id: n.to_string(),
+            accuracy: roster[n].y,
+            cost_usd: Some(roster[n].x),
+            wall_ms: None,
+        })
+        .collect();
+    let frontier = pareto_frontier(&points)
+        .iter()
+        .filter_map(|f| f.id.parse().ok())
+        .collect();
+    Standing { shown, frontier }
+}
+
+/// Where the selection is in the roster: the chosen run, else the best one on the chart.
+fn selected(st: &State, roster: &[Item]) -> Option<usize> {
+    st.highlight
         .as_ref()
-        .and_then(|id| rest.iter().position(|i| &i.run.id == id))
+        .and_then(|id| roster.iter().position(|i| &i.run.id == id))
         .or_else(|| {
-            rest.iter()
-                .enumerate()
-                .filter(|(_, i)| i.complete())
-                .max_by(|a, b| a.1.y.total_cmp(&b.1.y).then(b.1.x.total_cmp(&a.1.x)))
-                .map(|(at, _)| at)
-                .or_else(|| (!rest.is_empty()).then_some(0))
+            roster
+                .iter()
+                .position(|i| !st.hidden.contains(&i.run.id))
+                .or_else(|| (!roster.is_empty()).then_some(0))
         })
 }
 
-/// The slice of `n` rows that fits in `max` and holds `at`.
-fn window(n: usize, at: Option<usize>, max: usize) -> std::ops::Range<usize> {
-    let start = at
-        .unwrap_or(0)
-        .saturating_sub(max / 2)
-        .min(n.saturating_sub(max));
-    start..(start + max).min(n)
+/// How a run stands against the frontier, in a sentence, a second line where there is a step
+/// up to name, and the run it is best compared with.
+struct Tradeoff {
+    line: String,
+    next: Option<String>,
+    neighbor: Option<usize>,
+}
+
+/// `10.5×`, `240×`.
+fn times(ratio: f64) -> String {
+    if ratio < 100.0 {
+        format!("{ratio:.1}\u{d7}")
+    } else {
+        format!("{ratio:.0}\u{d7}")
+    }
+}
+
+/// `+37 pts`, `−3 pts`, `same score`: the gap between two scores as each is printed, so the
+/// sentence agrees with the figures beside it.
+fn points(to: f64, from: f64) -> String {
+    let pts = (to * 100.0).round() as i64 - (from * 100.0).round() as i64;
+    match pts {
+        0 => "same score".to_owned(),
+        1.. => format!("+{pts} pts"),
+        _ => format!("\u{2212}{} pts", -pts),
+    }
+}
+
+fn tradeoff(st: &State, roster: &[Item], stand: &Standing, at: usize) -> Tradeoff {
+    let me = &roster[at];
+    let noun = st.x_noun();
+    // Failing a neighbour on the frontier: the best other finished run on the chart.
+    let best = stand
+        .frontier
+        .iter()
+        .rev()
+        .copied()
+        .find(|&n| n != at)
+        .or_else(|| {
+            (0..roster.len()).find(|&n| n != at && roster[n].complete() && stand.shown.contains(&n))
+        });
+    if st.hidden.contains(&me.run.id) {
+        return Tradeoff {
+            line: "Hidden from the chart · Space shows it again".to_owned(),
+            next: None,
+            neighbor: best,
+        };
+    }
+    if !me.complete() {
+        let lead = if me.run.live() {
+            "In progress"
+        } else {
+            "Partial"
+        };
+        return Tradeoff {
+            line: format!(
+                "{lead} · {} tasks scored (not yet on completed frontier)",
+                me.coverage()
+            ),
+            next: None,
+            neighbor: best,
+        };
+    }
+    // A step up the frontier: what it gains, and what that costs.
+    let step = |from: &Item, to: &Item| {
+        let price = if from.x > 0.0 {
+            format!(
+                "at {} {noun} ({} \u{2192} {})",
+                times(to.x / from.x),
+                st.format_x(from.x),
+                st.format_x(to.x)
+            )
+        } else {
+            format!("for {} more {noun}", st.format_x(to.x - from.x))
+        };
+        (points(to.y, from.y), price)
+    };
+    if let Some(place) = stand.frontier.iter().position(|&n| n == at) {
+        let below = place.checked_sub(1).map(|i| stand.frontier[i]);
+        let above = stand.frontier.get(place + 1).copied();
+        let next = above.map(|n| {
+            let up = &roster[n];
+            let (gain, price) = step(me, up);
+            format!("Next up: {} · {gain} {price}", up.label)
+        });
+        let line = match below {
+            Some(n) => {
+                let cheaper = &roster[n];
+                let (gain, price) = step(cheaper, me);
+                format!("{gain} over {} {price}", cheaper.label)
+            }
+            None => {
+                let lead = match (st.x(), above.is_some()) {
+                    (_, false) if stand.frontier.len() == 1 && stand.shown.len() > 1 => {
+                        "Dominates every other run on the chart"
+                    }
+                    (_, false) => "Only completed run on the chart",
+                    (1, _) => "Fastest model on the frontier",
+                    (2, _) => "Leanest model on the frontier",
+                    _ => "Cheapest model on the frontier",
+                };
+                let unit = ["/task", " median", " tokens/task"][st.x()];
+                format!("{lead} · {}{unit}", st.format_x(me.x))
+            }
+        };
+        return Tradeoff {
+            line,
+            next,
+            neighbor: below.or(above).or(best),
+        };
+    }
+    // Dominated: by the best frontier run that costs no more.
+    let by = stand
+        .frontier
+        .iter()
+        .copied()
+        .filter(|&n| roster[n].x <= me.x && roster[n].y >= me.y)
+        .max_by(|&a, &b| roster[a].y.total_cmp(&roster[b].y));
+    let Some(by) = by else {
+        return Tradeoff {
+            line: "Off the frontier".to_owned(),
+            next: None,
+            neighbor: best,
+        };
+    };
+    let over = &roster[by];
+    let extra = if over.x <= 0.0 || (me.x / over.x - 1.0).abs() < 0.005 {
+        format!("same {noun}")
+    } else if me.x / over.x >= 2.0 {
+        format!("{} {noun}", times(me.x / over.x))
+    } else {
+        format!("+{:.0}% {noun}", (me.x / over.x - 1.0) * 100.0)
+    };
+    Tradeoff {
+        line: format!(
+            "Dominated by {} ({}, {extra})",
+            over.label,
+            points(me.y, over.y)
+        ),
+        next: None,
+        neighbor: Some(by),
+    }
+}
+
+fn cycle(at: usize, n: usize, back: bool) -> usize {
+    if back { (at + n - 1) % n } else { (at + 1) % n }
+}
+
+/// Filters the whole page to `suite`, or back to every suite.
+fn set_suite(s: &mut App, suite: Option<String>, tx: &mut Tx) {
+    s.pareto.suite = suite;
+    let key = match &s.pareto.suite {
+        Some(name) => format!("pareto-suite-{name}"),
+        None => "pareto-suite-all".to_owned(),
+    };
+    tx.scroll_into_view_in("pareto-suites", key);
+    tx.instant();
+}
+
+fn step_suite(s: &mut App, back: bool, tx: &mut Tx) {
+    let names: Vec<String> = suite_counts(&s.data)
+        .into_iter()
+        .map(|(n, _)| n.to_owned())
+        .collect();
+    // `All suites` is the first stop.
+    let at = s
+        .pareto
+        .suite
+        .as_ref()
+        .and_then(|now| names.iter().position(|n| n == now))
+        .map_or(0, |i| i + 1);
+    let to = cycle(at, names.len() + 1, back);
+    set_suite(s, to.checked_sub(1).map(|i| names[i].clone()), tx);
+}
+
+fn select(s: &mut App, id: String, tx: &mut Tx) {
+    tx.scroll_into_view_in("roster-rows", format!("roster-{id}"));
+    s.pareto.highlight = Some(id);
+    tx.instant();
+}
+
+fn toggle_hidden(s: &mut App, id: &str, tx: &mut Tx) {
+    if !s.pareto.hidden.remove(id) {
+        s.pareto.hidden.insert(id.to_owned());
+    }
+    tx.instant();
+}
+
+fn open(s: &mut App, run: usize, tx: &mut Tx) {
+    s.reveal_run(run);
+    tx.instant();
+}
+
+/// `d`: the selected run as candidate against its frontier neighbour, in Diff Lab.
+fn diff_neighbor(s: &mut App, tx: &mut Tx) {
+    let pair = {
+        let sc = scope(&s.data, &s.pareto);
+        let stand = standing(&sc.roster, &s.pareto);
+        selected(&s.pareto, &sc.roster).and_then(|at| {
+            let near = tradeoff(&s.pareto, &sc.roster, &stand, at).neighbor?;
+            Some((sc.roster[near].index, sc.roster[at].index))
+        })
+    };
+    match pair {
+        Some((a, b)) => {
+            s.diff.set(a, b);
+            s.go(View::Diff);
+            tx.instant();
+        }
+        None => s.toast(
+            Toast::new("No other completed run on the chart to compare"),
+            tx,
+        ),
+    }
 }
 
 pub fn on_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
-    let stacked = stacked(s.pane_w());
-    let st = &mut s.pareto;
-    if let Some(at) = st.picker {
-        let options = suite_options(&s.data);
-        let last = options.len() - 1;
-        let to = match press {
-            Press::Down | Press::Right | Press::Tab => (at + 1) % options.len(),
-            Press::Up | Press::Left => {
-                if at == 0 {
-                    last
-                } else {
-                    (at - 1).min(last)
-                }
-            }
-            Press::Home => 0,
-            Press::End => last,
-            Press::Esc | Press::Enter | Press::Char('o') => {
-                if press == Press::Enter
-                    && let Some(&o) = options.get(at)
-                {
-                    st.suite = (!o.is_empty()).then(|| o.to_owned());
-                }
-                if press == Press::Char('o') {
-                    st.option = None;
-                }
-                st.picker = None;
-                tx.blur();
-                return true;
-            }
-            _ => return false,
-        };
-        st.picker = Some(to);
-        tx.scroll_into_view_in("suite-list", format!("pareto-suite-option-{to}"));
-        return true;
-    }
-    if press == Press::Char('o') || (press == Press::Esc && st.option.is_some()) {
-        st.option = st.option.is_none().then_some(0);
-        tx.blur();
-        return true;
-    }
-    if let Some(i) = st.option {
-        let cycle = |at: usize, n| {
-            if press == Press::Left {
-                (at + n - 1) % n
-            } else {
-                (at + 1) % n
-            }
-        };
+    if let Some(at) = s.pareto.more {
+        let last = MORE.len() - 1;
         match press {
-            Press::Tab | Press::Down => st.option = Some((i + 1) % 7),
-            Press::Up => st.option = Some((i + 6) % 7),
-            Press::Left | Press::Right | Press::Enter => match i {
-                0 => st.x_axis = cycle(st.x_axis, X.len()),
-                1 => st.y_axis = cycle(st.y_axis, Y.len()),
-                2 => {
-                    let at = suite_options(&s.data)
-                        .iter()
-                        .position(|&name| Some(name) == st.suite.as_deref())
-                        .unwrap_or(0);
-                    st.picker = Some(at);
-                    tx.scroll_into_view_in("suite-list", format!("pareto-suite-option-{at}"));
-                }
-                3 => st.wilson = !st.wilson,
-                4 => st.oracle = !st.oracle,
-                5 => st.running = !st.running,
-                _ => st.singles = !st.singles,
-            },
+            Press::Down | Press::Tab => s.pareto.more = Some(cycle(at, MORE.len(), false)),
+            Press::Up => s.pareto.more = Some(cycle(at, MORE.len(), true)),
+            Press::Home => s.pareto.more = Some(0),
+            Press::End => s.pareto.more = Some(last),
+            Press::Enter | Press::Char(' ') => {
+                let on = s.pareto.option(at);
+                *on = !*on;
+            }
+            Press::Esc | Press::Char('o') => {
+                s.pareto.more = None;
+                tx.blur();
+            }
             _ => return false,
         }
         tx.instant();
         return true;
     }
-    if press == Press::Tab {
-        let figures = ["hero", "reliability", "suites", "latency"];
-        st.figure = (st.figure + 1) % if stacked { figures.len() } else { 2 };
-        tx.scroll_into_view_in("pareto-scroll", figures[st.figure]);
-        return true;
-    }
-    if press == Press::Esc && st.figure != 0 {
-        st.figure = 0;
-        tx.blur();
-        tx.scroll_into_view_in("pareto-scroll", "hero");
-        return true;
-    }
-    if press == Press::Char('s') {
-        s.pareto.log = !s.pareto.log;
-        tx.instant();
-        return true;
-    }
-    let (rest, _, _) = items(&s.data, &s.pareto);
-    let Some(at) = highlighted(&s.pareto, &rest) else {
-        return false;
-    };
-    let last = rest.len() - 1;
-    let to = match press {
-        Press::Left | Press::Up => at.saturating_sub(1),
-        Press::Right | Press::Down => (at + 1).min(last),
-        Press::Home => 0,
-        Press::End => last,
-        Press::Enter => {
-            let run = rest.get(at).map(|i| i.index);
-            if let Some(run) = run {
-                open(s, run, tx);
-            }
+    let st = &mut s.pareto;
+    match press {
+        Press::Char('o') => st.more = Some(0),
+        Press::Char(c @ ('y' | 'Y')) => st.y_axis = cycle(st.y_axis.min(2), Y.len(), c == 'Y'),
+        Press::Char(c @ ('x' | 'X')) => st.x_axis = cycle(st.x(), X.len(), c == 'X'),
+        Press::Char('L') => st.log = !st.log,
+        Press::Char(c @ ('s' | 'S')) => {
+            step_suite(s, c == 'S', tx);
             return true;
         }
-        _ => return false,
-    };
-    let id = rest.get(to).map(|i| i.run.id.clone());
-    s.pareto.highlight = id;
+        Press::Char('d') => {
+            diff_neighbor(s, tx);
+            return true;
+        }
+        _ => return on_selection_key(s, press, tx),
+    }
     tx.instant();
     true
 }
 
-fn open(s: &mut App, run: usize, tx: &mut Tx) {
-    s.runs.run = run;
-    s.go(View::Runs);
-    tx.instant();
+/// The keys that move or act on the selected run.
+fn on_selection_key(s: &mut App, press: Press, tx: &mut Tx) -> bool {
+    let (to, run) = {
+        let sc = scope(&s.data, &s.pareto);
+        let Some(at) = selected(&s.pareto, &sc.roster) else {
+            return false;
+        };
+        let stand = standing(&sc.roster, &s.pareto);
+        let last = sc.roster.len() - 1;
+        // Along the horizontal axis, among what is on the chart; a hidden run steps back on.
+        let along = |by: isize| {
+            let place = stand.shown.iter().position(|&n| n == at);
+            match place {
+                Some(i) => {
+                    let to = (i as isize + by).clamp(0, stand.shown.len() as isize - 1);
+                    stand.shown.get(to as usize).copied()
+                }
+                None => stand.shown.first().copied(),
+            }
+            .unwrap_or(at)
+        };
+        let to = match press {
+            Press::Up => at.saturating_sub(1),
+            Press::Down => (at + 1).min(last),
+            Press::Left => along(-1),
+            Press::Right => along(1),
+            Press::Home => 0,
+            Press::End => last,
+            Press::Enter | Press::Char(' ') => at,
+            _ => return false,
+        };
+        (sc.roster[to].run.id.clone(), sc.roster[to].index)
+    };
+    match press {
+        Press::Enter => open(s, run, tx),
+        Press::Char(' ') => {
+            s.pareto.highlight = Some(to.clone());
+            toggle_hidden(s, &to, tx);
+        }
+        _ => select(s, to, tx),
+    }
+    true
+}
+
+/// States of the page for headless frames: a suite, a run taken off the chart, `More` open.
+pub fn scene(s: &mut App, name: &str) {
+    match name {
+        "suite" => s.pareto.suite = Some("perf-extreme".to_owned()),
+        "hidden" => {
+            let top = scope(&s.data, &s.pareto)
+                .roster
+                .first()
+                .map(|i| i.run.id.clone());
+            s.pareto.hidden.extend(top);
+        }
+        "more" => s.pareto.more = Some(0),
+        _ => {}
+    }
 }
 
 pub fn hints(s: &App) -> Vec<Hint> {
-    if s.pareto.picker.is_some() {
+    if s.pareto.more.is_some() {
         return vec![
-            (&["j", "k"], "suite"),
-            (&["Enter"], "choose"),
-            (&["Esc"], "cancel"),
-        ];
-    }
-    if s.pareto.option.is_some() {
-        return vec![
-            (&["Tab"], "next option"),
-            (&["h", "l"], "adjust"),
+            (&["j", "k"], "option"),
+            (&["\u{21b5}"], "toggle"),
             (&["Esc"], "close"),
         ];
     }
     vec![
-        (&["←", "→"], "run by x"),
-        (&["o"], "options"),
-        (&["Tab"], "figures"),
+        (&["j", "k"], "model"),
+        (&["Space"], "show or hide"),
+        (&["s"], "suite"),
+        (&["y"], "y axis"),
+        (&["x"], "x axis"),
+        (&["\u{21e7}", "L"], "scale"),
+        (&["o"], "more"),
+        (&["d"], "diff"),
         (&["\u{21b5}"], "open run"),
-        (
-            &["S"],
-            if !s.pareto.log {
-                "log scale"
-            } else {
-                "linear scale"
-            },
-        ),
     ]
 }
 
-fn stacked(width: f32) -> bool {
-    width - 2. * ui::PAD - 2. * COL_GAP < 3. * COL_MIN
+fn plural(n: usize, one: &str) -> String {
+    format!("{n} {one}{}", if n == 1 { "" } else { "s" })
+}
+
+/// A key cap and the control it cycles.
+fn control(p: Paint, cap: &str, control: El) -> El {
+    row()
+        .gap(7.0)
+        .center_y()
+        .child(ui::keys(p, &format!("cap-{cap}"), &[cap]))
+        .child(control)
+}
+
+fn controls(s: &App, p: Paint) -> Vec<El> {
+    let st = &s.pareto;
+    let open = st.more.is_some();
+    vec![
+        control(
+            p,
+            "Y",
+            Segmented::new("pareto-y", &Y, Some(st.y_axis.min(2)))
+                .compact(true)
+                .label("Vertical axis")
+                .on_pick(|s: &mut App, i, tx| {
+                    s.pareto.y_axis = i;
+                    tx.instant();
+                })
+                .build(p),
+        ),
+        control(
+            p,
+            "X",
+            Segmented::new("pareto-x", &X, Some(st.x()))
+                .compact(true)
+                .label("Horizontal axis")
+                .on_pick(|s: &mut App, i, tx| {
+                    s.pareto.x_axis = i;
+                    tx.instant();
+                })
+                .build(p),
+        ),
+        control(
+            p,
+            "\u{21e7}L",
+            Segmented::new("pareto-scale", &SCALE, Some(usize::from(!st.log)))
+                .compact(true)
+                .label("Horizontal scale")
+                .on_pick(|s: &mut App, i, tx| {
+                    s.pareto.log = i == 0;
+                    tx.instant();
+                })
+                .build(p),
+        ),
+        ui::tactile(row(), p)
+            .key("pareto-more")
+            .role("button")
+            .label("More plot options")
+            .expanded(open)
+            .h(26.0)
+            .pl(8.0)
+            .pr(4.0)
+            .radius(p.round(4.0))
+            .center_y()
+            .gap(7.0)
+            .on_press(|s: &mut App, tx: &mut Tx| {
+                on_key(s, Press::Char('o'), tx);
+            })
+            .child(
+                text("More")
+                    .font(ui::sans(p, 12.5, 500.0))
+                    .color(if open { p.accent() } else { p.text() })
+                    .nowrap(),
+            )
+            .child(ui::keys(p, "cap-more", &["O"])),
+    ]
+}
+
+/// The benchmark suites as a strip of tabs: one press filters the whole page.
+fn suite_strip(s: &App, p: Paint) -> El {
+    let counts = suite_counts(&s.data);
+    let total: usize = counts.iter().map(|(_, n)| n).sum();
+    let tab = |key: String, name: &str, n: usize, suite: Option<String>| {
+        let on = s.pareto.suite == suite;
+        ui::tactile(row(), p)
+            .key(key)
+            .role("tab")
+            .label(format!("{name}, {}", plural(n, "task")))
+            .a11y_selected(on)
+            .h(STRIP_H)
+            .px(9.0)
+            .gap(5.0)
+            .center_y()
+            .border_sides(
+                [0.0, 0.0, 2.0, 0.0],
+                if on {
+                    p.accent()
+                } else {
+                    p.accent().alpha(0.0)
+                },
+            )
+            .on_press(move |s: &mut App, tx: &mut Tx| set_suite(s, suite.clone(), tx))
+            .child(
+                text(name.to_owned())
+                    .font(ui::fig(p, NOTE))
+                    .color(if on { p.text() } else { p.muted() })
+                    .nowrap(),
+            )
+            .child(
+                text(format!("({n})"))
+                    .font(ui::fig(p, NOTE))
+                    .color(if on { p.muted() } else { p.faint() })
+                    .nowrap(),
+            )
+    };
+    let mut tabs = row()
+        .key("pareto-suites")
+        .role("tablist")
+        .label("Benchmark suite")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .h(STRIP_H)
+        .gap(2.0)
+        .scroll_x()
+        .child(tab(
+            "pareto-suite-all".to_owned(),
+            "All suites",
+            total,
+            None,
+        ));
+    for (name, n) in counts {
+        tabs = tabs.child(tab(
+            format!("pareto-suite-{name}"),
+            name,
+            n,
+            Some(name.to_owned()),
+        ));
+    }
+    row()
+        .key("pareto-strip")
+        .w_full()
+        .h(STRIP_H)
+        .px(ui::PAD)
+        .gap(8.0)
+        .center_y()
+        .child(ui::keys(p, "cap-suite", &["S"]))
+        .child(tabs)
+}
+
+/// A square that is ticked or is not.
+fn check(p: Paint, on: bool) -> El {
+    row()
+        .size(14.0, 14.0)
+        .radius(p.round(2.0))
+        .border(1.0, if on { p.muted() } else { p.spec.border_strong })
+        .center()
+        .children(on.then(|| icon(&icons::CHECK, 10.0).color(p.text()).a11y_hidden()))
+}
+
+/// The rare toggles, under the `More` button.
+fn more(s: &App, p: Paint, at: usize) -> El {
+    let mut list = col()
+        .key("pareto-more-list")
+        .role("menu")
+        .label("More plot options")
+        .w(MORE_W)
+        .py(6.0);
+    for (i, (key, name)) in MORE.into_iter().enumerate() {
+        let on = s.pareto.option_on(i);
+        list = list.child(
+            ui::tactile(row(), p)
+                .key(key)
+                .role("menuitemcheckbox")
+                .label(format!("{name}: {}", if on { "on" } else { "off" }))
+                .a11y_selected(on)
+                .w_full()
+                .h(30.0)
+                .px(12.0)
+                .gap(10.0)
+                .center_y()
+                .fill(if i == at {
+                    p.k.c.hover
+                } else {
+                    p.accent().alpha(0.0)
+                })
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    s.pareto.more = Some(i);
+                    let on = s.pareto.option(i);
+                    *on = !*on;
+                    tx.instant();
+                })
+                .children((i == at).then(|| {
+                    el().key("select-bar")
+                        .absolute(0.0, 7.0)
+                        .size(2.0, 16.0)
+                        .fill(p.accent())
+                        .inert()
+                        .a11y_hidden()
+                }))
+                .child(check(p, on))
+                .child(
+                    text(name)
+                        .font(ui::sans(p, 12.5, 450.0))
+                        .color(if on { p.text() } else { p.muted() })
+                        .nowrap(),
+                ),
+        );
+    }
+    ui::well(p, list).fill(p.spec.bg_control)
 }
 
 pub fn view(s: &App, p: Paint) -> El {
     let (pane_w, pane_h) = (s.pane_w(), s.pane_h());
-    let (rest, oracle, counts) = items(&s.data, &s.pareto);
-    let at = highlighted(&s.pareto, &rest);
-    let tasks = rest
-        .iter()
-        .flat_map(|i| &i.run.trials)
-        .filter(|t| t.scored())
-        .map(|t| &t.rec.task_id)
-        .collect::<BTreeSet<_>>()
-        .len();
-    let runs = rest.len();
+    let st = &s.pareto;
+    let sc = scope(&s.data, st);
+    let stand = standing(&sc.roster, st);
+    let at = selected(st, &sc.roster);
+    let stacked = pane_w < STACK_AT;
+    let hair = p.hair.max(0.5);
 
-    let mut context = format!(
-        "{runs} {} · {tasks} {}",
-        if runs == 1 { "run" } else { "runs" },
-        if tasks == 1 { "task" } else { "tasks" },
+    let tasks = sc.tasks;
+    let mut rest = format!(
+        " · {} · {}",
+        plural(sc.roster.len(), "run"),
+        plural(tasks, "task")
     );
-    if counts.unscored > 0 {
-        context.push_str(&format!(" · {} unscored hidden", counts.unscored));
+    let off = sc.roster.len() - stand.shown.len();
+    if off > 0 {
+        rest.push_str(&format!(" · {off} hidden"));
     }
-    if counts.ineligible > 0 {
-        context.push_str(&format!(" · {} below k hidden", counts.ineligible));
+    if sc.counts.singles > 0 && !st.singles {
+        rest.push_str(&format!(
+            " · {} left out",
+            plural(sc.counts.singles, "one-task run")
+        ));
     }
-    if counts.singles > 0 && !s.pareto.singles {
-        context.push_str(&format!(" · {} single-task hidden", counts.singles));
+    if sc.counts.partial > 0 && !st.partial {
+        rest.push_str(&format!(" · {} partial left out", sc.counts.partial));
     }
-    if let Some(suite) = &s.pareto.suite {
-        context.push_str(&format!(" · {suite}"));
+    if sc.counts.ineligible > 0 {
+        rest.push_str(&format!(" · {} below k", sc.counts.ineligible));
     }
-    let expanded = s.pareto.option.is_some();
-    let actions = vec![
-        ui::tactile(row(), p)
-            .key("pareto-options")
-            .role("button")
-            .label("Plot options")
-            .expanded(expanded)
-            .h(28.)
-            .pl(8.)
-            .center_y()
-            .gap(8.)
-            .on_press(|s: &mut App, tx: &mut Tx| {
-                on_key(s, Press::Char('o'), tx);
-            })
-            .child(ui::word(
+    let headline = row()
+        .key("pareto-headline")
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .center_y()
+        .child(ui::word(
+            p,
+            &format!("{} on frontier", stand.frontier.len()),
+            if stand.frontier.is_empty() {
+                p.muted()
+            } else {
+                p.text()
+            },
+        ))
+        .child(
+            text(rest)
+                .font(ui::fig(p, NOTE))
+                .color(p.muted())
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    let mut page = col().key("pareto-page").w_full().h_full().min_h(0.0);
+    let mut used = ui::BAR_H + STRIP_H + 2.0 * hair;
+    if stacked {
+        // No room beside the title: the controls take a row of their own.
+        page = page
+            .child(ui::header_with(
                 p,
-                "Options",
-                if expanded { p.accent() } else { p.text() },
+                "pareto-head",
+                View::Pareto.title(),
+                headline,
+                Vec::new(),
             ))
-            .child(ui::keys(p, "options-key", &["o"])),
-    ];
-    let root = col()
+            .child(
+                row()
+                    .key("pareto-axes")
+                    .w_full()
+                    .h(STRIP_H)
+                    .px(ui::PAD)
+                    .gap(14.0)
+                    .center_y()
+                    .children(controls(s, p)),
+            );
+        used += STRIP_H;
+    } else {
+        let trailing = controls(s, p).into_iter().map(|c| c.ml(4.0)).collect();
+        page = page.child(ui::header_with(
+            p,
+            "pareto-head",
+            View::Pareto.title(),
+            headline,
+            trailing,
+        ));
+    }
+    page = page
+        .child(ui::hrule(p))
+        .child(suite_strip(s, p))
+        .child(ui::hrule(p));
+    let avail = (pane_h - used).max(0.0);
+
+    let body = match at {
+        None => vacant(s, p, &sc),
+        Some(at) if stacked => {
+            let w = (pane_w - 2.0 * ui::PAD).max(320.0);
+            let plot_h = (avail * 0.66).clamp(300.0, 440.0);
+            ui::scroller(
+                p,
+                col()
+                    .key("pareto-scroll")
+                    .w_full()
+                    .grow(1.0)
+                    .min_h(0.0)
+                    .scroll(ScrollSpec::default())
+                    .instant_changes()
+                    .child(el().key("hero").px(ui::PAD).pt(14.0).pb(6.0).child(plot(
+                        s,
+                        p,
+                        &sc,
+                        &stand,
+                        Some(at),
+                        [w, plot_h],
+                    )))
+                    .child(ui::hrule(p))
+                    .child(roster(s, p, &sc, &stand, at, pane_w, None))
+                    .child(ui::hrule(p))
+                    .child(inspector(s, p, &sc, &stand, at, pane_w, 5)),
+            )
+        }
+        Some(at) => {
+            let side_w = (pane_w * 0.38).clamp(420.0, 540.0).round();
+            let w = pane_w - side_w - 1.0 - 2.0 * ui::PAD;
+            let rows = ROSTER_HEAD + ROSTER_ROW * sc.roster.len() as f32 + 8.0;
+            // The roster keeps its rows in sight until the inspector would lose its own.
+            let roster_h = rows.min((avail * 0.42).max(ROSTER_HEAD + 3.0 * ROSTER_ROW));
+            // What the inspector always says, and so how many failing tasks fit under it.
+            let suites = suite_counts(&s.data).len().max(1) as f32;
+            let fixed = 330.0 + SUITE_ROW * suites;
+            let weak_rows = ((avail - roster_h - fixed) / SUITE_ROW)
+                .floor()
+                .clamp(0.0, 8.0);
+            row()
+                .key("pareto-columns")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .items_stretch()
+                .instant_changes()
+                .child(el().key("hero").px(ui::PAD).pt(16.0).child(plot(
+                    s,
+                    p,
+                    &sc,
+                    &stand,
+                    Some(at),
+                    [w, avail - 26.0],
+                )))
+                .child(ui::vrule(p))
+                .child(
+                    col()
+                        .key("pareto-side")
+                        .w(side_w)
+                        .h(avail)
+                        .child(roster(s, p, &sc, &stand, at, side_w, Some(roster_h)))
+                        .child(ui::hrule(p))
+                        .child(ui::scroller(
+                            p,
+                            col()
+                                .key("inspector-scroll")
+                                .w_full()
+                                .grow(1.0)
+                                .min_h(0.0)
+                                .scroll(ScrollSpec::default())
+                                .child(inspector(
+                                    s,
+                                    p,
+                                    &sc,
+                                    &stand,
+                                    at,
+                                    side_w,
+                                    weak_rows as usize,
+                                )),
+                        )),
+                )
+        }
+    };
+    let mut root = el()
         .key("pareto")
         .w_full()
         .h_full()
         .min_h(0.0)
-        .child(ui::header(
-            p,
-            "pareto-head",
-            View::Pareto.title(),
-            &context,
-            actions,
-        ))
-        .children(expanded.then(|| controls(s, p)))
-        .children(s.pareto.picker.map(|at| suite_picker(s, p, at)))
-        .child(ui::hrule(p));
+        .child(page.child(body));
+    if let Some(cursor) = st.more {
+        let top = if stacked {
+            ui::BAR_H + STRIP_H - 3.0
+        } else {
+            ui::BAR_H - 5.0
+        };
+        root = root
+            .child(
+                el().key("more-scrim")
+                    .absolute(0.0, 0.0)
+                    .size(pane_w, pane_h)
+                    .label("Close plot options")
+                    .on_press(|s: &mut App| s.pareto.more = None),
+            )
+            .child(more(s, p, cursor).absolute((pane_w - ui::PAD - MORE_W).max(ui::PAD), top));
+    }
+    root
+}
 
-    if rest.is_empty() {
-        let running = s.data.runs.iter().any(Run::live);
-        return root.child(
-            col().w_full().grow(1.0).center().child(
-                EmptyState::new(
-                    "pareto-empty",
-                    &icons::CHART,
-                    if counts.ineligible > 0 {
-                        "Not enough attempts for k"
-                    } else {
-                        "Nothing scored yet"
-                    },
-                )
-                .description(if counts.ineligible > 0 {
-                    "Select pass@1 or wait for k scored attempts on one task."
-                } else if s
-                    .data
-                    .runs
-                    .iter()
-                    .any(|r| r.trials.iter().any(Trial::scored))
-                {
-                    "Try another suite or include oracle and running runs."
-                } else if running {
-                    "The first graded attempt draws the first point."
-                } else {
-                    "Figures need at least one graded attempt. Start a run to draw them."
-                })
+/// Nothing in scope to draw: say which filter emptied it.
+fn vacant(s: &App, p: Paint, sc: &Scope) -> El {
+    let st = &s.pareto;
+    let running = s.data.runs.iter().any(Run::live);
+    let (title, why) = if sc.counts.ineligible > 0 {
+        (
+            "Not enough attempts for k",
+            "Switch the Y axis to Pass@1, or wait for k scored attempts on one task.",
+        )
+    } else if sc.counts.partial > 0 && !st.partial {
+        (
+            "No completed runs",
+            "Turn on Include partial and running runs in More [o] to see what has been scored so far.",
+        )
+    } else if st.suite.is_some() {
+        (
+            "Nothing scored in this suite",
+            "Press s for the next suite, or pick All suites.",
+        )
+    } else if !sc.oracle.is_empty() {
+        (
+            "Only the oracle has run",
+            "The oracle is the reference line. Run a model to put a point under it.",
+        )
+    } else if running {
+        (
+            "Nothing scored yet",
+            "The first graded attempt draws the first point.",
+        )
+    } else {
+        (
+            "Nothing scored yet",
+            "The plot needs at least one graded attempt. Start a run to draw it.",
+        )
+    };
+    col()
+        .key("pareto-vacant")
+        .w_full()
+        .grow(1.0)
+        .center()
+        .child(
+            EmptyState::new("pareto-empty", &icons::CHART, title)
+                .description(why)
                 .hint(&["N"])
                 .build(p),
-            ),
-        );
-    }
-
-    let w = (pane_w - 2.0 * ui::PAD).max(320.0);
-    let avail = pane_h
-        - ui::BAR_H
-        - if !expanded {
-            0.
-        } else if pane_w < 1160. {
-            85.
-        } else {
-            48.
-        };
-    let stacked = stacked(pane_w);
-    let inset = ui::PAD;
-    let gap = 28.0;
-    let shown = &rest[window(rest.len(), at, ROWS_MAX)];
-    // Reserve each run's two readings and the common axis before sizing the frontier.
-    let min_small = HEAD + 18. + 38. * shown.len().max(5) as f32;
-    let room = avail - gap - 2. * inset - p.hair.max(0.5);
-    let hero_h = if stacked {
-        (avail * 0.64).max(366.)
-    } else {
-        (avail * 0.64).min(room - min_small).max(366.)
-    };
-    let small_h = (room - hero_h).max(min_small);
-    let small_w = if stacked {
-        w
-    } else {
-        (w - 2.0 * COL_GAP) / 3.0
-    };
-
-    let plot = [small_w, small_h - HEAD];
-    let hi = at.and_then(|a| rest.get(a)).map(|i| i.index);
-    let reliability_key = if shown.len() < rest.len() {
-        format!("{} of {} runs · @ any · ^ all", shown.len(), rest.len())
-    } else {
-        "pass@k any · pass^k all".to_owned()
-    };
-    let suite_key = (shown.len() > 1).then(|| {
-        let live = p.accent();
-        row()
-            .center_y()
-            .gap(6.0)
-            .child(ui::dot(live, 6.0))
-            .child(ui::word(p, "selected", live))
-            .child(ui::dot(p.muted(), 4.0))
-            .child(ui::word(p, "other runs", p.muted()))
-    });
-    // Off the axis, so the runs' rows stand level with the same runs' in Reliability.
-    let reference = oracle
-        .iter()
-        .filter(|o| o.complete())
-        .max_by_key(|o| o.run.started_unix)
-        .map(|o| {
-            ui::word(
-                p,
-                &format!("oracle median {}", ui::dur(o.stats.median_wall_ms)),
-                p.muted(),
-            )
-        });
-    let multiples = [
-        ui::section(
-            p,
-            "reliability",
-            "Reliability",
-            Some(ui::word(p, &reliability_key, p.muted())),
-            reliability(p, shown, hi, plot),
-        ),
-        ui::section(
-            p,
-            "suites",
-            "By suite",
-            suite_key,
-            suites(&s.data, p, shown, hi, plot),
-        ),
-        ui::section(
-            p,
-            "latency",
-            "Wall time",
-            reference,
-            latency(p, shown, hi, plot),
-        ),
-    ];
-    let mut small = if stacked {
-        col().gap(gap)
-    } else {
-        row().gap(COL_GAP).items_start()
-    };
-    for m in multiples {
-        small = small.child(m.w(small_w));
-    }
-
-    root.child(ui::scroller(
-        p,
-        col()
-            .key("pareto-scroll")
-            .w_full()
-            .grow(1.0)
-            .min_h(0.0)
-            .scroll(ScrollSpec::default())
-            .scroll_edge_fade(16.0)
-            .instant_changes()
-            .child(
-                col()
-                    .key("figures")
-                    .w_full()
-                    .px(ui::PAD)
-                    .pt(inset)
-                    .pb(inset)
-                    .gap(gap)
-                    .child(hero(s, p, &rest, &oracle, at, [w, hero_h]))
-                    .child(small.key("multiples").w_full()),
-            ),
-    ))
+        )
 }
 
 fn mono_w(copy: &str, size: f32) -> f32 {
@@ -955,8 +1373,83 @@ fn tick_usd(v: f64) -> String {
     format!("${s}")
 }
 
+/// A circle's outline as a closed stroke.
+fn ring(shape: Shape, [x, y]: [f32; 2], r: f32, width: f32, ink: Color) -> Shape {
+    let points: Vec<[f32; 2]> = (0..=28)
+        .map(|i| {
+            let a = i as f32 / 28.0 * std::f32::consts::TAU;
+            [x + r * a.cos(), y + r * a.sin()]
+        })
+        .collect();
+    shape.stroke(points, width, ink)
+}
+
+/// A circle's outline in eight dashes: a run that is not finished.
+fn dashed_ring(mut shape: Shape, [x, y]: [f32; 2], r: f32, ink: Color) -> Shape {
+    for dash in 0..8 {
+        let from = dash as f32 / 8.0 * std::f32::consts::TAU;
+        let points: Vec<[f32; 2]> = (0..=3)
+            .map(|i| {
+                let a = from + i as f32 / 3.0 * std::f32::consts::TAU / 16.0;
+                [x + r * a.cos(), y + r * a.sin()]
+            })
+            .collect();
+        shape = shape.stroke(points, 1.25, ink);
+    }
+    shape
+}
+
+/// Round times inside a wall-clock axis, and how each reads: `30 s`, `2 min`, `1 h`.
+fn time_ticks(a: &Axis) -> Vec<f64> {
+    const LADDER: [f64; 18] = [
+        1e3, 2e3, 5e3, 1e4, 2e4, 3e4, 6e4, 1.2e5, 1.8e5, 3e5, 6e5, 1.2e6, 1.8e6, 3.6e6, 7.2e6,
+        1.08e7, 2.16e7, 4.32e7,
+    ];
+    if a.log {
+        return LADDER
+            .into_iter()
+            .filter(|v| (a.lo..=a.hi).contains(v))
+            .collect();
+    }
+    let raw = (a.hi - a.lo) / 6.0;
+    let step = LADDER.into_iter().find(|s| *s >= raw).unwrap_or(raw);
+    (0..=12)
+        .map(|i| f64::from(i) * step)
+        .take_while(|v| *v <= a.hi)
+        .collect()
+}
+
+fn time_tick(ms: f64) -> String {
+    let secs = (ms / 1000.0).round() as u64;
+    match secs {
+        0..=59 => format!("{secs} s"),
+        60..=3599 if secs.is_multiple_of(60) => format!("{} min", secs / 60),
+        60..=3599 => format!("{}m {:02}s", secs / 60, secs % 60),
+        _ if secs.is_multiple_of(3600) => format!("{} h", secs / 3600),
+        _ => format!("{}h {:02}m", secs / 3600, secs % 3600 / 60),
+    }
+}
+
+/// The horizontal axis's ticks, and each as it reads.
+fn x_ticks(st: &State, a: &Axis) -> Vec<(f64, String)> {
+    match st.x() {
+        1 => time_ticks(a)
+            .into_iter()
+            .map(|v| (v, time_tick(v)))
+            .collect(),
+        2 => cost_ticks(a)
+            .into_iter()
+            .map(|v| (v, if v == 0.0 { "0".to_owned() } else { tokens(v) }))
+            .collect(),
+        _ => cost_ticks(a)
+            .into_iter()
+            .map(|v| (v, tick_usd(v)))
+            .collect(),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
-// Accuracy against cost
+// The frontier plot
 
 type Rect = [f32; 4];
 
@@ -1053,25 +1546,6 @@ fn place(
         .collect()
 }
 
-/// Non-dominated runs on accuracy and cost alone, cheapest first, as positions in `rest`.
-fn frontier(rest: &[Item]) -> Vec<usize> {
-    let points: Vec<ParetoPoint> = rest
-        .iter()
-        .enumerate()
-        .filter(|(_, i)| i.complete())
-        .map(|(at, i)| ParetoPoint {
-            id: at.to_string(),
-            accuracy: i.y,
-            cost_usd: Some(i.x),
-            wall_ms: None,
-        })
-        .collect();
-    pareto_frontier(&points)
-        .iter()
-        .filter_map(|f| f.id.parse().ok())
-        .collect()
-}
-
 /// The best accuracy money buys so far: flat until the next frontier run, then up to it.
 fn steps(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
     let mut out: Vec<[f32; 2]> = Vec::new();
@@ -1086,59 +1560,110 @@ fn steps(points: &[[f32; 2]]) -> Vec<[f32; 2]> {
     out
 }
 
-fn hero(
+/// What is written beside a point: its name, and for a run that is not finished how far it got.
+fn point_lines(s: &App, sc: &Scope, i: &Item) -> Vec<String> {
+    let mut lines = vec![i.label.clone()];
+    if !i.complete() {
+        lines.push(format!("{} · {}", i.state(s.offline()), i.coverage()));
+    } else if let Some(narrow) = sc.narrow(i) {
+        lines.push(format!("{narrow} of {}", sc.tasks));
+    }
+    lines
+}
+
+/// The one line under the plot: the frontier by name, or why there is none to draw.
+fn frontier_note(s: &App, sc: &Scope, stand: &Standing, room: f32) -> String {
+    let st = &s.pareto;
+    let complete = stand
+        .shown
+        .iter()
+        .filter(|&&n| sc.roster[n].complete())
+        .count();
+    match complete {
+        0 if stand.shown.is_empty() => {
+            "Every run is hidden · Space shows the selected one again".to_owned()
+        }
+        0 => "No completed run on the chart · unfinished runs are drawn hollow and never ranked"
+            .to_owned(),
+        1 if st.suite.is_none() && sc.counts.singles > 0 && !st.singles => {
+            "1 completed multi-task run · run another model, or turn on Include 1-task runs in More [o], to draw a frontier".to_owned()
+        }
+        1 => "1 completed run · run another model to draw a frontier".to_owned(),
+        _ => {
+            let names: Vec<&str> = stand
+                .frontier
+                .iter()
+                .map(|&n| sc.roster[n].label.as_str())
+                .collect();
+            let lead = ["cheapest", "fastest", "leanest"][st.x()];
+            let all = format!("Frontier, {lead} first: {}", names.join(" \u{2192} "));
+            let plain = format!("Frontier: {}", names.join(" \u{2192} "));
+            if let Some(fits) = [all, plain].into_iter().find(|c| mono_w(c, FIG) <= room) {
+                return fits;
+            }
+            // No room for every name: the two ends, and how many stand between them.
+            format!(
+                "Frontier: {} \u{2192} {} more \u{2192} {}",
+                names[0],
+                names.len() - 2,
+                names[names.len() - 1]
+            )
+        }
+    }
+}
+
+fn plot(
     s: &App,
     p: Paint,
-    rest: &[Item],
-    oracle: &[Item],
+    sc: &Scope,
+    stand: &Standing,
     at: Option<usize>,
     [w, h]: [f32; 2],
 ) -> El {
+    let st = &s.pareto;
     let hair = p.hair.max(0.5);
-    let plot_h = h - HEAD;
-    let (left, right, top, base) = (42.0, w - 14.0, 36.0, plot_h - 52.0);
-    let y = |a: f64| base - a.clamp(0.0, 1.0) as f32 * (base - top);
+    let v = verdict(p);
+    let (left, right, top, base) = (50.0, w - 12.0, 38.0, h - 66.0);
+    // Every mark is centred on a pixel, so a hairline through it is one row of them.
+    let snap = |v: f32| v.floor() + 0.5;
+    let (top, base) = (snap(top), snap(base));
+    let y = |a: f64| snap(base - a.clamp(0.0, 1.0) as f32 * (base - top));
 
-    let drawn: Vec<_> = rest.iter().enumerate().collect();
-    let costs: Vec<f64> = drawn.iter().map(|(_, i)| i.x).collect();
-    let under = |i: &Item| {
-        let mut line = format!("{:.2}  {}", i.y, s.pareto.format_x(i.x));
-        if !i.complete() {
-            let status = match i.run.status {
-                RunStatus::Running if s.offline() => "was running",
-                RunStatus::Completed => "partial",
-                status => status.as_str(),
-            };
-            line.push_str(&format!("  {status} · {}", i.coverage()));
-        }
-        line
+    let drawn: Vec<(usize, &Item)> = stand.shown.iter().map(|&n| (n, &sc.roster[n])).collect();
+    let xs: Vec<f64> = drawn.iter().map(|(_, i)| i.x).collect();
+    let label_w = |i: &Item| {
+        point_lines(s, sc, i)
+            .iter()
+            .map(|l| mono_w(l, FIG))
+            .fold(0.0, f32::max)
     };
-    let label_w = |i: &Item| mono_w(&i.label, FIG).max(mono_w(&under(i), FIG));
     let room = drawn
         .iter()
         .max_by(|a, b| a.1.x.total_cmp(&b.1.x))
         .map_or(0.0, |(_, i)| label_w(i) + CLEAR + 4.0);
-    let axis = cost_axis(&costs, !s.pareto.log, room, left + 10.0, right);
-    let xy = |i: &Item| [axis.at(i.x), y(i.y)];
-    let of = |ids: &[usize]| -> Vec<[f32; 2]> {
-        ids.iter().filter_map(|&i| rest.get(i)).map(&xy).collect()
-    };
-    let on_solid = frontier(rest);
-    let solid_line = steps(&of(&on_solid));
-    let hi = at.and_then(|a| rest.get(a));
+    let axis = cost_axis(&xs, !st.log, room, left + 16.0, right);
+    let xy = |i: &Item| [snap(axis.at(i.x)), y(i.y)];
+    let on_frontier = |n: usize| stand.frontier.contains(&n);
+    let line: Vec<[f32; 2]> = steps(
+        &stand
+            .frontier
+            .iter()
+            .map(|&n| xy(&sc.roster[n]))
+            .collect::<Vec<_>>(),
+    );
+    // The crosshair belongs to the selection, and only while it is on the chart.
+    let hi = at
+        .filter(|a| stand.shown.contains(a))
+        .map(|a| &sc.roster[a]);
+    let chosen = |i: &Item| hi.is_some_and(|h| h.index == i.index);
 
     let mut shape = Shape::new();
     let mut marks = Vec::new();
-    let ticks = if costs.is_empty() {
-        Vec::new()
-    } else {
-        cost_ticks(&axis)
-    };
-    let grid = p.spec.border.alpha(0.55);
+    let grid = p.spec.border.alpha(0.6);
     for a in [0.0, 0.2, 0.4, 0.6, 0.8, 1.0] {
         let ty = y(a);
         shape = shape
-            .line([left + 10.0, ty], [right, ty], hair, LineCap::Butt, grid)
+            .line([left + 16.0, ty], [right, ty], hair, LineCap::Butt, grid)
             .line(
                 [left, ty],
                 [left + 5.0, ty],
@@ -1146,43 +1671,42 @@ fn hero(
                 LineCap::Butt,
                 p.spec.border_strong,
             );
-        let clash = hi.is_some_and(|i| (xy(i)[1] - ty).abs() < 13.0);
-        if !clash {
+        if !hi.is_some_and(|i| (xy(i)[1] - ty).abs() < TICK_CLEAR) {
             marks.push(at_right(
                 p,
-                format!("{a:.1}"),
-                left - 6.0,
+                ui::pct(a),
+                left - 7.0,
                 ty - 8.0,
                 FIG,
                 p.muted(),
             ));
         }
     }
+    let ticks = if xs.is_empty() {
+        Vec::new()
+    } else {
+        x_ticks(st, &axis)
+    };
     let mut tick_edge = 0.0;
-    for t in &ticks {
-        let tx = axis.at(*t);
+    for (t, copy) in &ticks {
+        let tx = snap(axis.at(*t));
         shape = shape
             .line([tx, top], [tx, base], hair, LineCap::Butt, grid)
             .line(
-                [tx, base + 5.0],
-                [tx, base + 10.0],
+                [tx, base + 6.0],
+                [tx, base + 11.0],
                 1.0,
                 LineCap::Butt,
                 p.spec.border_strong,
             );
-        let copy = if s.pareto.x_axis < 2 {
-            tick_usd(*t)
-        } else {
-            s.pareto.format_x(*t)
-        };
-        let half = mono_w(&copy, FIG) / 2.0;
+        let half = mono_w(copy, FIG) / 2.0;
         let x = tx.min(w - half);
         let clash = hi.is_some_and(|i| {
-            let reach = half + mono_w(&s.pareto.format_x(i.x), FIG) / 2.0 + 8.0;
-            (xy(i)[0] - x).abs() < reach
+            let reach = half + mono_w(&st.format_x(i.x), FIG) / 2.0 + 8.0;
+            (xy(i)[0] - x).abs() < reach.max(TICK_CLEAR)
         });
         if !clash && x - half >= tick_edge {
-            marks.push(at_mid(p, copy, x, base + 11.0, FIG, p.muted()));
+            marks.push(at_mid(p, copy.clone(), x, base + 13.0, FIG, p.muted()));
             tick_edge = x + half + 10.0;
         }
     }
@@ -1194,8 +1718,8 @@ fn hero(
     };
     if let Some((a, b)) = span(&mut drawn.iter().map(|(_, i)| xy(i)[0])) {
         shape = shape.line(
-            [a, base + 5.0],
-            [b, base + 5.0],
+            [a, base + 6.0],
+            [b, base + 6.0],
             1.0,
             LineCap::Butt,
             p.muted(),
@@ -1211,32 +1735,31 @@ fn hero(
         );
     }
 
-    // The reference ceiling.
+    // The axis titles: what is up, and what is across.
     let mut soft: Vec<Rect> = Vec::new();
-    let mut solid: Vec<Rect> = vec![[left + 10.0, top - 17.0, 60.0, 16.0]];
-    marks.push(at_left(
-        p,
-        Y[s.pareto.y_axis],
-        left + 10.0,
-        top - 17.0,
-        FIG,
-        p.muted(),
-    ));
-    if let Some(o) = oracle
-        .iter()
-        .filter(|o| o.complete())
-        .max_by_key(|o| o.run.started_unix)
+    let y_title = format!("{} \u{2191}", st.y_head());
+    let mut solid: Vec<Rect> = vec![[left, top - 28.0, mono_w(&y_title, FIG) + 8.0, 18.0]];
+    marks.push(at_left(p, y_title, left + 5.0, top - 26.0, FIG, p.muted()));
+    let x_title = format!(
+        "{}, {} \u{2192}",
+        st.x_title(),
+        if st.log { "log" } else { "linear" }
+    );
+    let note_w = (right - left - mono_w(&x_title, FIG) - 29.0).max(120.0);
+    marks.push(at_right(p, x_title, right, base + 36.0, FIG, p.muted()));
+
+    // The reference ceiling.
+    if st.oracle
+        && let Some(o) = sc
+            .oracle
+            .iter()
+            .filter(|o| o.complete())
+            .max_by_key(|o| o.run.started_unix)
     {
         let oy = y(o.y);
-        shape = shape.line(
-            [left + 10.0, oy],
-            [right, oy],
-            1.0,
-            LineCap::Butt,
-            p.muted(),
-        );
+        shape = dashed(shape, &[[left + 16.0, oy], [right, oy]], p.muted());
         solid.push([left, oy - 1.0, right - left, 2.0]);
-        let copy = format!("oracle {}", ui::rate(o.y));
+        let copy = format!("oracle {}", ui::pct(o.y));
         let copy_w = mono_w(&copy, FIG);
         solid.push([right - copy_w - 4.0, oy - 17.0, copy_w + 4.0, 16.0]);
         marks.push(at_right(p, copy, right, oy - 17.0, FIG, p.muted()));
@@ -1244,63 +1767,64 @@ fn hero(
 
     if let Some(i) = hi {
         let [x, py] = xy(i);
-        let ink = p.accent().alpha(0.6);
+        let ink = p.accent().alpha(0.55);
         shape = shape
-            .line([left + 5.0, py], [x, py], hair, LineCap::Butt, ink)
-            .line([x, py], [x, base + 5.0], hair, LineCap::Butt, ink);
+            .line([left + 5.0, py], [x, py], hair.max(1.0), LineCap::Butt, ink)
+            .line([x, py], [x, base + 6.0], hair.max(1.0), LineCap::Butt, ink);
         soft.push([left, py - 1.0, x - left, 2.0]);
         soft.push([x - 1.0, py, 2.0, base - py]);
-        marks.push(at_right(
-            p,
-            format!("{:.2}", i.y),
-            left - 6.0,
-            py - 8.0,
-            FIG,
-            p.accent(),
-        ));
-        marks.push(at_mid(
-            p,
-            s.pareto.format_x(i.x),
-            x,
-            base + 11.0,
-            FIG,
-            p.accent(),
-        ));
+        marks.push(
+            at_right(p, ui::pct(i.y), left - 7.0, py - 8.0, FIG, p.accent()).key("readout-y"),
+        );
+        let copy = st.format_x(i.x);
+        let half = mono_w(&copy, FIG) / 2.0;
+        marks.push(
+            at_mid(
+                p,
+                copy,
+                x.clamp(left + half, w - half),
+                base + 13.0,
+                FIG,
+                p.accent(),
+            )
+            .key("readout-x"),
+        );
     }
 
-    let chosen = |i: &Item| hi.is_some_and(|h| h.index == i.index);
     let ink_of = |n: usize, i: &Item| {
         if chosen(i) {
             p.accent()
-        } else if on_solid.contains(&n) {
+        } else if on_frontier(n) {
             p.text()
         } else {
             p.faint()
         }
     };
     let mut whiskers: Vec<Rect> = Vec::new();
-    // Whiskers go under the frontier; their caps still show where a riser covers the stem.
-    for (n, i) in &drawn {
-        let x = xy(i)[0];
-        let Some(interval) = i.ci else {
-            continue;
-        };
-        let [lo, up] = interval.map(y);
-        let ink = ink_of(*n, i).alpha(0.6);
-        shape = if i.complete() {
-            shape.line([x, lo], [x, up], 1.0, LineCap::Butt, ink)
-        } else {
-            dashed(shape, &[[x, lo], [x, up]], ink)
-        };
-        for end in [lo, up] {
-            shape = shape.line([x - 3.0, end], [x + 3.0, end], 1.0, LineCap::Butt, ink);
+    if st.wilson {
+        // Whiskers go under the frontier; their caps still show where a riser covers the stem.
+        for (n, i) in &drawn {
+            let x = xy(i)[0];
+            let Some(interval) = i.ci else {
+                continue;
+            };
+            let [lo, up] = interval.map(y);
+            let ink = ink_of(*n, i).alpha(if chosen(i) { 0.7 } else { 0.45 });
+            shape = if i.complete() {
+                shape.line([x, lo], [x, up], 1.0, LineCap::Butt, ink)
+            } else {
+                dashed(shape, &[[x, lo], [x, up]], ink)
+            };
+            for end in [lo, up] {
+                shape = shape.line([x - 3.0, end], [x + 3.0, end], 1.0, LineCap::Butt, ink);
+            }
+            whiskers.push([x - 9.0, up - 4.0, 18.0, lo - up + 8.0]);
         }
-        whiskers.push([x - 9.0, up - 4.0, 18.0, lo - up + 8.0]);
     }
-    if solid_line.len() > 1 {
-        shape = shape.stroke(solid_line.clone(), 1.75, p.text());
+    if line.len() > 1 {
+        shape = shape.stroke(line.clone(), 1.5, p.text());
     }
-    for pair in solid_line.windows(2) {
+    for pair in line.windows(2) {
         let [a, b] = [pair[0], pair[1]];
         soft.push([
             a[0].min(b[0]) - 2.0,
@@ -1310,42 +1834,56 @@ fn hero(
         ]);
     }
 
+    let ground = crate::theme::work_surface(p);
     let mut pulses = Vec::new();
     // A selected point stays visible even when several runs coincide.
     let mut dots = drawn.clone();
     dots.sort_by_key(|(_, i)| chosen(i));
     for (n, i) in &dots {
-        let [x, py] = xy(i);
+        let at = xy(i);
         let ink = ink_of(*n, i);
-        solid.push([x - 6.0, py - 6.0, 12.0, 12.0]);
-        let r = if chosen(i) { 5.0 } else { 4.0 };
-        shape = disc(shape, [x, py], r, ink);
+        solid.push([at[0] - 7.0, at[1] - 7.0, 14.0, 14.0]);
+        if st.peek.as_deref() == Some(i.run.id.as_str()) && !chosen(i) {
+            shape = ring(shape, at, 9.0, 1.0, p.muted());
+        }
         if !i.complete() {
-            shape = disc(shape, [x, py], r - 1.5, p.spec.bg_window);
+            // Hollow and dashed: scored so far, not a finished result.
+            shape = disc(shape, at, 5.0, ground);
+            shape = dashed_ring(shape, at, 5.0, if chosen(i) { ink } else { p.muted() });
             if i.run.live() && !s.offline() {
-                pulses.push(ui::live_dot(p.accent(), 3.0).absolute(x - 1.5, py - 1.5));
+                pulses.push(ui::live_dot(v.live, 3.0).absolute(at[0] - 1.5, at[1] - 1.5));
             }
+            continue;
+        }
+        if chosen(i) {
+            shape = ring(shape, at, 9.0, 1.25, p.accent().alpha(0.45));
+            shape = disc(shape, at, 5.0, ink);
+        } else if on_frontier(*n) {
+            shape = disc(shape, at, 4.5, ground);
+            shape = disc(shape, at, 3.5, ink);
+        } else {
+            shape = disc(shape, at, 3.0, ink);
         }
     }
 
-    // Frontier runs are labelled first, then the rest, so crowding costs the least.
+    // The selection is labelled first, then the frontier, so crowding costs the least.
     let mut order: Vec<&(usize, &Item)> = drawn.iter().collect();
-    order.sort_by_key(|(n, i)| (hi.is_none_or(|h| h.index != i.index), !on_solid.contains(n)));
-    let extra = |i: &Item| (!i.complete()).then(|| i.attempts());
+    order.sort_by_key(|(n, i)| (!chosen(i), !on_frontier(*n)));
     let boxes: Vec<([f32; 2], [f32; 2])> = order
         .iter()
         .map(|(_, i)| {
-            let (w, h) =
-                extra(i).map_or((label_w(i), 2.), |s| (label_w(i).max(mono_w(&s, FIG)), 3.));
-            (xy(i), [w, h * LINE])
+            (
+                xy(i),
+                [label_w(i), point_lines(s, sc, i).len() as f32 * LINE],
+            )
         })
         .collect();
     let spots = place_all(
         &boxes,
         [
-            left + 10.0,
+            left + 16.0,
             top - 16.0,
-            right - left - 10.0,
+            right - left - 16.0,
             base - top + 16.0,
         ],
         &solid,
@@ -1356,12 +1894,13 @@ fn hero(
         let Some([bx, by]) = spot else {
             continue;
         };
-        let (name, figs) = if chosen(i) {
-            (p.accent(), p.text())
-        } else if on_solid.contains(n) {
-            (p.text(), p.muted())
+        let peeked = st.peek.as_deref() == Some(i.run.id.as_str());
+        let name = if chosen(i) {
+            p.accent()
+        } else if on_frontier(*n) || peeked {
+            p.text()
         } else {
-            (p.muted(), p.muted())
+            p.muted()
         };
         // A label on the left reads up to its point.
         let flush = |c: El| {
@@ -1371,140 +1910,304 @@ fn hero(
                 c.items_start()
             }
         };
-        let line = |copy: String, ink: Color| {
+        let mut copy = flush(col().w_full());
+        for (l, line) in point_lines(s, sc, i).into_iter().enumerate() {
             let mut f = ui::fig(p, FIG);
             f.line_height = LINE;
-            text(copy).font(f).color(ink).nowrap()
-        };
+            copy = copy.child(
+                text(line)
+                    .font(f)
+                    .color(if l == 0 { name } else { p.muted() })
+                    .nowrap(),
+            );
+        }
         marks.push(
-            pick(p, col(), &i.run)
+            pick(p, col(), i)
                 .key(format!("label-{}", i.run.id))
                 .absolute(bx, by)
                 .w(size[0])
                 .h(size[1])
-                .child(
-                    flush(col().w_full())
-                        .child(line(i.label.clone(), name))
-                        .child(line(under(i), figs))
-                        .children(extra(i).map(|s| line(s, figs))),
-                ),
+                .child(copy),
         );
     }
     // The dots answer the pointer too, over a target larger than the mark.
     for (_, i) in &dots {
         let [x, py] = xy(i);
         marks.push(
-            pick(p, el(), &i.run)
+            pick(p, el(), i)
                 .key(format!("dot-{}", i.run.id))
-                .absolute(x - 10.0, py - 10.0)
-                .size(20.0, 20.0)
-                .radius(10.0),
+                .absolute(x - 11.0, py - 11.0)
+                .size(22.0, 22.0)
+                .radius(11.0),
         );
     }
-    let copy = if let Some(best) = on_solid.last().and_then(|&n| rest.get(n)) {
-        format!(
-            "Completed frontier · {} · {} {} at {} · {}",
-            best.label,
-            Y[s.pareto.y_axis],
-            ui::rate(best.y),
-            s.pareto.format_x(best.x),
-            best.coverage()
-        )
-    } else {
-        "No completed runs · partial results are unranked".to_owned()
-    };
-    if mono_w(&copy, NOTE) + 120. <= w {
-        marks.push(at_left(p, copy, left, base + 32., NOTE, p.text()));
-    }
-    marks.push(at_right(
-        p,
-        s.pareto.x_label(),
-        right,
-        base + 32.0,
-        NOTE,
-        p.muted(),
-    ));
+    let note = frontier_note(s, sc, stand, note_w);
+    marks.push(
+        text(note)
+            .key("frontier-note")
+            .font(ui::fig(p, FIG))
+            .color(if stand.frontier.len() > 1 {
+                p.muted()
+            } else {
+                p.text()
+            })
+            .truncate()
+            .absolute(left + 5.0, base + 36.0)
+            .w(note_w),
+    );
 
-    let plot = el()
-        .key("scatter")
+    el().key("scatter")
         .role("img")
         .label(format!(
-            "{} against {} for {} runs",
-            Y[s.pareto.y_axis],
-            s.pareto.x_label(),
-            drawn.len()
+            "{} against {} for {}",
+            st.y_head(),
+            st.x_title(),
+            plural(drawn.len(), "run")
         ))
         .w(w)
-        .h(plot_h)
+        .h(h)
         .child(
-            canvas(shape.view_box(w, plot_h))
+            canvas(shape.view_box(w, h))
                 .absolute(0.0, 0.0)
-                .size(w, plot_h)
+                .size(w, h)
                 .a11y_hidden(),
         )
         .children(pulses)
-        .children(marks);
-    let readout = hi.and_then(|i| {
-        let ci = if let Some([lo, up]) = i.ci {
-            format!("  95% CI [{lo:.2}, {up:.2}]")
-        } else {
-            String::new()
-        };
-        let short = format!("{}  {}", i.label, i.attempts());
-        let full = format!("{short}{ci}  median {}", ui::dur(i.stats.median_wall_ms));
-        [full, short, i.label.clone()]
-            .into_iter()
-            .find(|r| mono_w(r, 11.5) + 270.0 <= w)
-    });
-    let trailing = row()
-        .gap(20.0)
-        .center_y()
-        .children(readout.map(|r| ui::word(p, &r, p.accent())))
-        .child(scale_words(p, !s.pareto.log));
-    ui::section(
-        p,
-        "hero",
-        &format!("{} vs {}", Y[s.pareto.y_axis], s.pareto.x_label()),
-        Some(trailing),
-        plot,
-    )
+        .children(marks)
 }
 
-/// A press highlights the run; pressing the highlighted run opens it.
-fn pick(p: Paint, target: El, run: &Run) -> El {
-    let id = run.id.clone();
-    ui::tactile(target, p)
+/// Follows the pointer onto a run and off it again.
+fn peeking(target: El, id: &str) -> El {
+    let id = id.to_owned();
+    target.on_hover_change(move |s: &mut App, over: bool, tx: &mut Tx| {
+        if over {
+            s.pareto.peek = Some(id.clone());
+        } else if s.pareto.peek.as_ref() == Some(&id) {
+            s.pareto.peek = None;
+        }
+        tx.instant();
+    })
+}
+
+/// A press selects the run; pressing the selected run opens it.
+fn pick(p: Paint, target: El, i: &Item) -> El {
+    let id = i.run.id.clone();
+    let said = format!("{} · {} · {}", i.label, ui::pct(i.y), i.attempts());
+    peeking(ui::tactile(target, p), &id)
         .role("button")
-        .label(format!("Highlight {} · {}", run.name, run.id))
+        .label(format!("Select {said}"))
+        .help(said)
         .on_press(move |s: &mut App, tx: &mut Tx| {
             if s.pareto.highlight.as_ref() == Some(&id) {
                 if let Some(i) = s.data.run_index(&id) {
                     open(s, i, tx);
                 }
             } else {
-                s.pareto.highlight = Some(id.clone());
-                tx.instant();
+                select(s, id.clone(), tx);
             }
         })
 }
 
-fn scale_words(p: Paint, linear: bool) -> El {
-    let ink = |on: bool| if on { p.text() } else { p.muted() };
-    ui::tactile(row(), p)
-        .key("scale")
-        .role("button")
-        .label("Toggle log or linear scale")
-        .h(24.0)
-        .pl(6.0)
+// ---------------------------------------------------------------------------------------------
+// The roster
+
+/// A right-aligned figure in a column `w` wide.
+fn figure(p: Paint, copy: String, w: f32, ink: Color) -> El {
+    row()
+        .w(w)
+        .justify_end()
+        .child(text(copy).font(ui::fig(p, NOTE)).color(ink).nowrap())
+}
+
+/// The three figure columns' widths: the score, the horizontal axis, and the one beside it.
+const FIGS: [f32; 3] = [44.0, 68.0, 64.0];
+
+/// Every run in scope, best first: ticked onto the chart or off it, and read across.
+fn roster(
+    s: &App,
+    p: Paint,
+    sc: &Scope,
+    stand: &Standing,
+    at: usize,
+    w: f32,
+    h: Option<f32>,
+) -> El {
+    let st = &s.pareto;
+    let pad = if h.is_some() { SIDE_PAD } else { ui::PAD };
+    // Beside the horizontal axis, the other thing a run costs.
+    let third = if st.x() == 1 { "cost/task" } else { "wall" };
+    let head = |copy: &str, w: f32| {
+        row().w(w).justify_end().child(
+            text(copy.to_owned())
+                .font(ui::fig(p, 10.5))
+                .color(p.faint())
+                .nowrap(),
+        )
+    };
+    let heading = row()
+        .key("roster-head")
+        .w_full()
+        .h(ROSTER_HEAD)
+        .px(pad)
+        .gap(10.0)
         .center_y()
-        .gap(8.0)
-        .on_press(|s: &mut App| s.pareto.log = !s.pareto.log)
-        .child(ui::word(p, "log", ink(!linear)))
-        .child(ui::word(p, "linear", ink(linear)))
+        .child(ui::eyebrow(p, "Models"))
+        .child(
+            text(format!(
+                "{} of {} on chart",
+                stand.shown.len(),
+                sc.roster.len()
+            ))
+            .font(ui::fig(p, 10.5))
+            .color(p.faint())
+            .truncate()
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+        )
+        .child(head(st.y_head(), FIGS[0]))
+        .child(head(st.x_head(), FIGS[1]))
+        .child(head(third, FIGS[2]));
+    let mut rows = col().key("roster-rows").role("list").w_full();
+    if let Some(h) = h {
+        rows = rows
+            .h((h - ROSTER_HEAD).max(ROSTER_ROW))
+            .scroll(ScrollSpec::default());
+    } else {
+        rows = rows.pb(8.0);
+    }
+    for (n, i) in sc.roster.iter().enumerate() {
+        let id = i.run.id.clone();
+        let on = !st.hidden.contains(&id);
+        let chosen = n == at;
+        let frontier = stand.frontier.contains(&n);
+        let name = if !on {
+            p.faint()
+        } else if chosen || frontier {
+            p.text()
+        } else {
+            p.muted()
+        };
+        let figs = if on { p.text() } else { p.faint() };
+        let quiet = if on { p.muted() } else { p.faint() };
+        let toggle = {
+            let id = id.clone();
+            ui::tactile(row(), p)
+                .key(format!("vis-{id}"))
+                .role("checkbox")
+                .label(format!(
+                    "{} {} on the chart",
+                    if on { "Hide" } else { "Show" },
+                    i.label
+                ))
+                .a11y_selected(on)
+                .size(24.0, 24.0)
+                .radius(p.round(3.0))
+                .center()
+                .on_press(move |s: &mut App, tx: &mut Tx| toggle_hidden(s, &id, tx))
+                .child(check(p, on))
+        };
+        // What the run is to the frontier, as a mark after its name.
+        let tag = if !i.complete() {
+            let mut tag = row().gap(5.0).center_y();
+            if i.run.live() && !s.offline() {
+                tag = tag.child(ui::live_dot(verdict(p).live, 5.0));
+            }
+            Some(tag.child(ui::word(p, &i.coverage(), quiet)))
+        } else {
+            // The name comes first: what it met is on the plot and in the inspector too.
+            let room = w - 2.0 * pad - 24.0 - FIGS.iter().sum::<f32>() - 4.0 * 10.0 - 30.0;
+            let narrow = sc
+                .narrow(i)
+                .filter(|n| mono_w(&i.label, NOTE) + mono_w(n, NOTE) <= room);
+            (frontier || narrow.is_some()).then(|| {
+                row()
+                    .gap(7.0)
+                    .center_y()
+                    .children(frontier.then(|| {
+                        row()
+                            .key("frontier-mark")
+                            .label("on the frontier")
+                            .child(ui::dot(p.accent(), 5.0))
+                    }))
+                    .children(narrow.map(|n| ui::word(p, &n, quiet)))
+            })
+        };
+        let third = if st.x() == 1 {
+            ui::usd(i.stats.cost_per_task)
+        } else {
+            ui::dur(i.stats.median_wall_ms)
+        };
+        let select_id = id.clone();
+        let line = peeking(ui::tactile(row(), p), &id)
+            .key(format!("roster-{id}"))
+            .role("listitem")
+            .label(format!(
+                "{} · {} {} · {}",
+                i.label,
+                st.y_head(),
+                ui::pct(i.y),
+                st.format_x(i.x)
+            ))
+            .a11y_selected(chosen)
+            .w_full()
+            .h(ROSTER_ROW)
+            .pl(pad - 5.0)
+            .pr(pad)
+            .gap(10.0)
+            .center_y()
+            .fill(if chosen {
+                p.k.c.hover
+            } else {
+                p.accent().alpha(0.0)
+            })
+            .on_press(move |s: &mut App, tx: &mut Tx| select(s, select_id.clone(), tx))
+            .children(chosen.then(|| {
+                el().key("select-bar")
+                    .absolute(0.0, 0.0)
+                    .size(2.0, ROSTER_ROW)
+                    .fill(p.accent())
+                    .inert()
+                    .a11y_hidden()
+            }))
+            .child(toggle)
+            .child(
+                row()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0)
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(i.label.clone())
+                            .font(ui::fig(p, NOTE))
+                            .color(name)
+                            .truncate()
+                            .shrink()
+                            .min_w(0.0),
+                    )
+                    .children(tag),
+            )
+            .child(figure(p, ui::pct(i.y), FIGS[0], figs))
+            .child(figure(p, st.format_x(i.x), FIGS[1], figs))
+            .child(figure(p, third, FIGS[2], quiet));
+        rows = rows.child(line);
+    }
+    let rows = if h.is_some() {
+        ui::scroller(p, rows)
+    } else {
+        rows
+    };
+    col()
+        .key("roster")
+        .w(w)
+        .children(h.map(|_| el().h(0.0)))
+        .child(heading)
+        .child(rows)
 }
 
 // ---------------------------------------------------------------------------------------------
-// Small multiples
+// The inspector
 
 /// Attempts and passes per task, scored attempts only.
 fn tally(run: &Run) -> BTreeMap<&str, (u64, u64)> {
@@ -1517,387 +2220,450 @@ fn tally(run: &Run) -> BTreeMap<&str, (u64, u64)> {
     out
 }
 
-/// `(pass@k, pass^k)` for k = 1.., averaged over the tasks whose attempts are all in, so every
-/// k is measured on the same tasks.
-fn curves(run: &Run) -> Vec<(f64, f64)> {
-    let tally = tally(run);
-    let k = u64::from(run.k.max(1));
-    let full: Vec<(u64, u64)> = tally.into_values().filter(|t| t.0 >= k).collect();
-    if full.is_empty() {
-        return Vec::new();
-    }
-    (1..=k)
-        .map(|k| {
-            let (any, all) = full
-                .iter()
-                .filter_map(|&(n, c)| task_reliability(n, c, k))
-                .fold((0., 0.), |(a, b), (x, y)| (a + x, b + y));
-            (any / full.len() as f64, all / full.len() as f64)
-        })
-        .collect()
-}
-
-/// Room for the run names at the left of a small multiple.
-fn name_w(items: &[Item], w: f32) -> f32 {
-    let longest = items
+/// One suite of one run: each attempt as an upright tick, task by task, then the score.
+fn suite_row(s: &App, p: Paint, run: &Run, suite: &str, w: f32) -> El {
+    let d = &s.data;
+    let v = verdict(p);
+    let on = s.pareto.suite.as_deref() == Some(suite);
+    let dim = s.pareto.suite.is_some() && !on;
+    // Task by task in the order the run met them, attempts together.
+    let mut by_task: Vec<(&str, Vec<&Trial>)> = Vec::new();
+    for t in run
+        .trials
         .iter()
-        .map(|i| mono_w(&i.label, NOTE))
-        .fold(0.0, f32::max);
-    (longest + 12.0).min(w * 0.50)
-}
-
-fn name(p: Paint, i: &Item, chosen: bool, y: f32, w: f32) -> El {
-    let ink = if chosen { p.accent() } else { p.muted() };
-    let line = |s: &str| {
-        text(s.to_owned())
-            .font(ui::fig(p, NOTE))
-            .color(ink)
-            .truncate()
-    };
-    let content = match i.label.rsplit_once(' ') {
-        Some((model, id)) if mono_w(&i.label, NOTE) > w - 8. => row()
-            .w_full()
-            .gap(6.)
-            .child(line(model).shrink().min_w(0.))
-            .child(line(id).nowrap()),
-        _ => line(&i.label),
-    };
-    pick(p, row(), &i.run)
-        .key(format!("name-{}", i.run.id))
-        .absolute(0.0, y - 8.0)
-        .w(w - 8.0)
-        .h(32.0)
-        .center_y()
-        .child(content)
-}
-
-fn frame(key: &str, [w, h]: [f32; 2], shape: Shape, marks: Vec<El>) -> El {
-    el().key(key.to_owned())
-        .w(w)
-        .h(h)
-        .child(
-            canvas(shape.view_box(w, h))
-                .absolute(0.0, 0.0)
-                .size(w, h)
-                .a11y_hidden(),
-        )
-        .children(marks)
-}
-
-/// One strip per run: pass@k over pass^k, with the gap shaded.
-fn reliability(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El {
-    let hair = p.hair.max(0.5);
-    let names = name_w(items, w);
-    let most = items
-        .iter()
-        .map(|i| i.run.k.max(1))
-        .max()
-        .unwrap_or(1)
-        .max(2);
-    let readout = mono_w(&format!("pass@{most} 0.00"), NOTE);
-    let x0 = names + 4.0;
-    let x1 = (w - readout - 10.0).min(x0 + 168. * (most - 1) as f32);
-    let base = h - 18.0;
-    let pitch = base / items.len().max(1) as f32;
-    let x = |k: usize| x0 + (x1 - x0) * k as f32 / (most - 1) as f32;
-    let mut shape = Shape::new();
-    let mut marks = Vec::new();
-    for (n, i) in items.iter().enumerate() {
-        let chosen = hi == Some(i.index);
-        let (top, foot) = (n as f32 * pitch + 5.0, (n + 1) as f32 * pitch - 5.0);
-        let mid = (top + foot) / 2.0;
-        marks.push(name(p, i, chosen, mid - 8.0, names));
-        let y = |a: f64| foot - a as f32 * (foot - top);
-        for edge in [top, foot] {
-            shape = shape.line([x0, edge], [x1, edge], hair, LineCap::Butt, p.spec.border);
-        }
-        let ink = if chosen { p.accent() } else { p.muted() };
-        let c = curves(&i.run);
-        let any: Vec<[f32; 2]> = c.iter().enumerate().map(|(k, c)| [x(k), y(c.0)]).collect();
-        let all: Vec<[f32; 2]> = c.iter().enumerate().map(|(k, c)| [x(k), y(c.1)]).collect();
-        let Some(&(at, pow)) = c.last() else {
-            marks.push(at_left(
-                p,
-                format!("need k = {}", i.run.k),
-                x0,
-                mid - 8.0,
-                NOTE,
-                p.muted(),
-            ));
-            continue;
-        };
-        if c.len() == 1 {
-            shape = disc(shape, [x(0), y(at)], 2.0, ink);
-            marks.push(at_left(
-                p,
-                format!("pass@1 {at:.2}"),
-                x0 + 8.0,
-                mid - 8.0,
-                NOTE,
-                if chosen { p.accent() } else { p.text() },
-            ));
-            continue;
-        }
-        let mut wash = any.clone();
-        wash.extend(all.iter().rev());
-        shape = shape
-            .fill(wash, ink.alpha(0.16))
-            .stroke(any.clone(), 1.25, ink)
-            .stroke(all.clone(), 1.25, ink);
-        // Two figures a line apart at least, centred on the ends they name.
-        let (ya, yb) = (y(at), y(pow));
-        let half = ((yb - ya) / 2.0).max(8.5).min(pitch / 2.0 - 9.0);
-        let centre = ((ya + yb) / 2.0).clamp(top + half + 3.5, foot - half - 3.5);
-        let end = x(c.len() - 1) + 10.0;
-        let figs = if chosen { p.accent() } else { p.text() };
-        let k = c.len();
-        for (op, value, y) in [('@', at, centre - half), ('^', pow, centre + half)] {
-            let label = format!("pass{op}{k}");
-            let value_x = end + mono_w(&label, NOTE) + NOTE * CELL;
-            marks.push(at_left(p, label, end, y - 8.5, NOTE, ink));
-            marks.push(at_left(
-                p,
-                format!("{value:.2}"),
-                value_x,
-                y - 8.5,
-                NOTE,
-                figs,
-            ));
-        }
-    }
-    // Keep both endpoints when the intermediate ticks would run together.
-    marks.push(at_right(p, "k", x0 - 10.0, base + 2.0, NOTE, p.muted()));
-    let last = most as usize - 1;
-    let spacing = mono_w(&most.to_string(), NOTE) + 10.0;
-    let intervals = ((x1 - x0) / spacing).floor().max(1.0) as usize;
-    let stride = last.div_ceil(intervals);
-    for k in (0..last)
-        .step_by(stride)
-        .filter(|&k| k == 0 || x1 - x(k) >= spacing)
-        .chain([last])
+        .filter(|t| d.suite_of(&t.rec.task_id) == suite)
     {
-        shape = shape.line(
-            [x(k), base - 5.0],
-            [x(k), base - 1.0],
-            1.0,
-            LineCap::Butt,
-            p.spec.border_strong,
-        );
-        let copy = (k + 1).to_string();
-        marks.push(at_mid(p, copy, x(k), base + 2.0, NOTE, p.muted()));
-    }
-    frame("reliability-plot", [w, h], shape, marks)
-}
-
-/// Passes over scored attempts per suite: a band of rows per suite, one row per run.
-fn suites(d: &Dataset, p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El {
-    let hair = p.hair.max(0.5);
-    let rate = |i: &Item, suite: &str| {
-        let (n, c) = tally(&i.run)
-            .into_iter()
-            .filter(|(task, _)| d.suite_of(task) == suite)
-            .fold((0, 0), |a, (_, t)| (a.0 + t.0, a.1 + t.1));
-        if n > 0 {
-            Some((c as f64 / n as f64, c, n))
-        } else {
-            None
+        match by_task.iter_mut().find(|(id, _)| *id == t.rec.task_id) {
+            Some((_, list)) => list.push(t),
+            None => by_task.push((&t.rec.task_id, vec![t])),
         }
-    };
-    let mut names = d.suites();
-    let stray = |i: &Item| {
-        i.run
-            .trials
-            .iter()
-            .any(|t| d.suite_of(&t.rec.task_id) == "other")
-    };
-    if !names.contains(&"other") && items.iter().any(stray) {
-        names.push("other");
     }
-    names.retain(|name| {
-        items.iter().any(|i| {
-            i.run
-                .trials
-                .iter()
-                .any(|t| d.suite_of(&t.rec.task_id) == *name)
-        })
-    });
-    let longest = names.iter().map(|n| mono_w(n, NOTE)).fold(0.0, f32::max);
-    let min_band = 8.0 + 6.0 * items.len().max(2) as f32;
-    let h = h.max(min_band * names.len() as f32 + 18.0);
-    let (x0, x1, base) = ((longest + 20.0).min(w * 0.42), w - 88.0, h - 18.0);
-    let x = |a: f64| x0 + a as f32 * (x1 - x0);
-    let band = base / names.len().max(1) as f32;
-    let pitch = ((band - 8.0) / items.len().max(1) as f32).min(9.0);
+    let (mut scored, mut passed, mut total) = (0, 0, 0);
+    for t in by_task.iter().flat_map(|(_, list)| list) {
+        total += 1;
+        scored += usize::from(t.scored());
+        passed += usize::from(t.passed());
+    }
+    const NAME_W: f32 = 124.0;
+    const FIG_W: f32 = 92.0;
+    let room = (w - NAME_W - FIG_W - 20.0).max(40.0);
+    // The widest tick that lets every attempt stand: 3 on 5, 2 on 3, or a hairline each.
+    let groups = by_task.len().saturating_sub(1) as f32;
+    let (tick, pitch, gap) = [(3.0, 5.0, 4.0), (2.0, 3.0, 3.0), (1.0, 2.0, 2.0)]
+        .into_iter()
+        .find(|(_, pitch, gap)| total as f32 * pitch + groups * gap <= room)
+        .unwrap_or((1.0, (room / total.max(1) as f32).max(1.0), 0.0));
+    let tall = 14.0;
     let mut shape = Shape::new();
-    let mut marks = Vec::new();
-    for a in [0.0, 0.5, 1.0] {
-        shape = shape.line(
-            [x(a), 0.0],
-            [x(a), base],
-            hair,
-            LineCap::Butt,
-            p.spec.border,
-        );
-        marks.push(at_mid(
-            p,
-            format!("{a:.1}"),
-            x(a),
-            base + 2.0,
-            NOTE,
-            p.muted(),
-        ));
+    let mut live = Vec::new();
+    let mut x = 0.0;
+    for (_, list) in &by_task {
+        for t in list {
+            let mid = x + tick / 2.0;
+            if t.live() && !s.offline() {
+                live.push(
+                    el().absolute(x, 0.0)
+                        .size(tick, tall)
+                        .fill(v.live)
+                        .looping(rune::LoopSpec::opacity(1.6, 0.0, 1.0, 0.35))
+                        .a11y_hidden(),
+                );
+            } else {
+                let (ink, from) = if t.scored() && !t.passed() {
+                    (v.fail, 0.0)
+                } else if t.passed() {
+                    (p.muted(), 0.0)
+                } else {
+                    // Never graded: a stub where its result would stand.
+                    (p.spec.border_strong, tall - 5.0)
+                };
+                shape = shape.line([mid, from], [mid, tall], tick, LineCap::Butt, ink);
+            }
+            x += pitch;
+        }
+        x += gap;
     }
-    for (n, suite) in names.iter().enumerate() {
-        let mid = (n as f32 + 0.5) * band;
-        let top = mid - pitch * items.len() as f32 / 2.0;
-        marks.push(
-            row().absolute(0.0, mid - 8.0).w(x0 - 10.0).child(
-                text((*suite).to_owned())
+    let drawn = (x - gap - (pitch - tick)).clamp(1.0, room);
+    let figure = if scored == 0 {
+        row()
+            .w(FIG_W)
+            .justify_end()
+            .child(ui::word(p, "\u{2013}", p.faint()))
+    } else {
+        row()
+            .w(FIG_W)
+            .justify_end()
+            .gap(8.0)
+            .child(ui::word(
+                p,
+                &ui::pct(passed as f64 / scored as f64),
+                if dim { p.muted() } else { p.text() },
+            ))
+            .child(row().w(42.0).justify_end().child(ui::word(
+                p,
+                &format!("{passed}/{scored}"),
+                p.muted(),
+            )))
+    };
+    let name = suite.to_owned();
+    ui::tactile(row(), p)
+        .key(format!("suite-row-{suite}"))
+        .role("button")
+        .label(format!(
+            "{suite}: {passed} of {scored} attempts passed. {}",
+            if on {
+                "Showing every suite again"
+            } else {
+                "Filter Pareto to this suite"
+            }
+        ))
+        .a11y_selected(on)
+        .w_full()
+        .h(SUITE_ROW)
+        .gap(10.0)
+        .center_y()
+        .on_press(move |s: &mut App, tx: &mut Tx| {
+            let to = (s.pareto.suite.as_deref() != Some(name.as_str())).then(|| name.clone());
+            set_suite(s, to, tx);
+        })
+        .child(
+            row().w(NAME_W).child(
+                text(suite.to_owned())
                     .font(ui::fig(p, NOTE))
-                    .color(p.muted())
+                    .color(if on {
+                        p.accent()
+                    } else if dim {
+                        p.faint()
+                    } else {
+                        p.muted()
+                    })
                     .truncate(),
             ),
-        );
-        let mut figure = ("\u{2013}".to_owned(), p.faint());
-        for (r, i) in items.iter().enumerate() {
-            let chosen = hi == Some(i.index);
-            let y = top + (r as f32 + 0.5) * pitch;
-            let Some((a, c, n)) = rate(i, suite) else {
-                continue;
-            };
-            let ink = if chosen { p.accent() } else { p.muted() };
+        )
+        .child(
+            row().grow(1.0).min_w(0.0).child(
+                el().key("units")
+                    .label(format!("{total} attempts"))
+                    .size(drawn, tall)
+                    .opacity(if dim { 0.55 } else { 1.0 })
+                    .child(
+                        canvas(shape.view_box(drawn, tall))
+                            .absolute(0.0, 0.0)
+                            .size(drawn, tall)
+                            .a11y_hidden(),
+                    )
+                    .children(live),
+            ),
+        )
+        .child(figure)
+}
 
-            shape = disc(shape, [x(a), y], if chosen { 3.0 } else { 2.0 }, ink);
-            if chosen {
-                let full = format!("{a:.2} {c:>2}/{n}");
-                figure = (
-                    if mono_w(&full, NOTE) + 10.0 <= w - x1 {
-                        full
-                    } else {
-                        format!("{a:.2}")
-                    },
-                    p.accent(),
-                );
-            }
-        }
-        marks.push(at_right(p, figure.0, w, mid - 8.0, NOTE, figure.1));
+/// The selected run, read out: where it stands, suite by suite, how reliable, and where to go.
+fn inspector(
+    s: &App,
+    p: Paint,
+    sc: &Scope,
+    stand: &Standing,
+    at: usize,
+    w: f32,
+    weak_rows: usize,
+) -> El {
+    let st = &s.pareto;
+    let me = &sc.roster[at];
+    let run = &s.data.runs[me.index];
+    let pad = if w < STACK_AT { SIDE_PAD } else { ui::PAD };
+    let inner = w - 2.0 * pad;
+    let trade = tradeoff(st, &sc.roster, stand, at);
+    let on_frontier = stand.frontier.contains(&at);
+
+    let mut context = vec![ui::short_id(&run.id).to_owned()];
+    if !run.harness.is_empty() {
+        context.push(run.harness.clone());
     }
-    frame("suites-plot", [w, h], shape, marks)
+    if !run.mod_name.is_empty() && run.mod_name != "none" {
+        context.push(run.mod_name.clone());
+    }
+    context.push(format!(
+        "{} ago",
+        ui::age(s.data.now_unix, run.started_unix)
+    ));
+    let title = row()
+        .key("inspector-title")
+        .w_full()
+        .gap(10.0)
+        .center_y()
+        .child(
+            text(model_name(run).to_owned())
+                .role("heading")
+                .level(2)
+                .font(ui::title(p, 15.0))
+                .color(p.text())
+                .truncate()
+                .shrink()
+                .min_w(0.0),
+        )
+        .children(on_frontier.then(|| ui::dot(p.accent(), 6.0)))
+        .child(
+            text(context.join(" · "))
+                .font(ui::fig(p, FIG))
+                .color(p.muted())
+                .truncate()
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0),
+        );
+    let callout = col()
+        .w_full()
+        .gap(3.0)
+        .child(
+            text(trade.line.clone())
+                .key("tradeoff")
+                .font(ui::sans(p, 13.5, 500.0))
+                .color(p.text())
+                .w_full()
+                .wrap(),
+        )
+        .children(sc.narrow(me).map(|_| {
+            text(format!(
+                "Scored on {} of the {} tasks in scope · press s to compare suite by suite",
+                me.total_tasks, sc.tasks
+            ))
+            .key("tradeoff-narrow")
+            .font(ui::sans(p, 12.5, 400.0))
+            .color(p.muted())
+            .w_full()
+            .wrap()
+        }))
+        .children(trade.next.clone().map(|next| {
+            text(next)
+                .key("tradeoff-next")
+                .font(ui::sans(p, 12.5, 400.0))
+                .color(p.muted())
+                .w_full()
+                .wrap()
+        }));
+
+    let mut suites = col().key("suite-rows").w_full();
+    for (suite, _) in suite_counts(&s.data) {
+        if run
+            .trials
+            .iter()
+            .any(|t| s.data.suite_of(&t.rec.task_id) == suite)
+        {
+            suites = suites.child(suite_row(s, p, run, suite, inner));
+        }
+    }
+    let legend = row()
+        .gap(6.0)
+        .center_y()
+        .child(el().size(3.0, 10.0).fill(p.muted()).a11y_hidden())
+        .child(ui::word(p, "pass", p.muted()))
+        .child(el().w(4.0))
+        .child(el().size(3.0, 10.0).fill(verdict(p).fail).a11y_hidden())
+        .child(ui::word(p, "fail", p.muted()));
+
+    let k = run.k.max(1);
+    let mut facts = vec![format!("pass@1 {}", ui::rate(me.stats.pass_at_1))];
+    if k > 1
+        && let (Some(any), Some(all)) = (me.stats.pass_at_k, me.stats.pass_pow_k)
+    {
+        facts.push(format!("pass@{k} {}", ui::rate(any)));
+        facts.push(format!("pass^{k} {}", ui::rate(all)));
+    }
+    let [lo, up] = me.stats.wilson;
+    facts.push(format!("95% CI [{lo:.2}\u{2013}{up:.2}]"));
+
+    let has_neighbor = trade.neighbor.is_some();
+    let actions = row()
+        .key("inspector-actions")
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            Button::new("Open run")
+                .key("pareto-open")
+                .size(ButtonSize::Small)
+                .shortcut_caps(&["\u{21b5}"])
+                .on_press_tx(|s: &mut App, tx: &mut Tx| {
+                    on_key(s, Press::Enter, tx);
+                })
+                .build(p),
+        )
+        .child(
+            Button::new("Diff vs neighbor")
+                .key("pareto-diff")
+                .size(ButtonSize::Small)
+                .shortcut_caps(&["D"])
+                .disabled(!has_neighbor)
+                .help(match trade.neighbor {
+                    Some(n) => format!("Compare against {}", sc.roster[n].label),
+                    None => "No other completed run on the chart".to_owned(),
+                })
+                .on_press_tx(diff_neighbor)
+                .build(p),
+        );
+
+    col()
+        .key("inspector")
+        .w(w)
+        .px(pad)
+        .pt(14.0)
+        .pb(16.0)
+        .gap(12.0)
+        .child(title)
+        .child(callout)
+        .child(ui::section(
+            p,
+            "by-suite",
+            if st.suite.is_some() {
+                "By suite · press one to clear"
+            } else {
+                "By suite · press one to filter"
+            },
+            Some(legend),
+            suites,
+        ))
+        .child(ui::section(
+            p,
+            "reliability",
+            "Reliability",
+            Some(ui::word(p, &me.attempts(), p.muted())),
+            ui::dotted(p, &facts, p.text()),
+        ))
+        .children((weak_rows > 0).then(|| weakest(s, p, me, inner, weak_rows)))
+        .child(actions)
 }
 
-/// Linear-interpolated quantile of sorted times.
-fn quantile(sorted: &[u64], q: f64) -> f64 {
-    let Some(last) = sorted.len().checked_sub(1) else {
-        return 0.0;
-    };
-    let at = q * last as f64;
-    let (lo, up) = (
-        sorted[at.floor() as usize] as f64,
-        sorted[at.ceil() as usize] as f64,
-    );
-    lo + (up - lo) * at.fract()
-}
-
-/// Tufte quartile plots of wall time, on one log axis.
-fn latency(p: Paint, items: &[Item], hi: Option<usize>, [w, h]: [f32; 2]) -> El {
-    let hair = p.hair.max(0.5);
-    let rows: Vec<(&Item, Vec<u64>)> = items
-        .iter()
-        .map(|i| {
-            let mut t: Vec<u64> = i
-                .run
-                .trials
-                .iter()
-                .filter(|t| t.scored())
-                .map(|t| t.wall_ms().max(1))
-                .collect();
-            t.sort_unstable();
-            (i, t)
-        })
+/// The tasks the run fails most, worst first: each attempt a tick, and a press opens the trace.
+fn weakest(s: &App, p: Paint, me: &Item, w: f32, most: usize) -> El {
+    let v = verdict(p);
+    let run = &s.data.runs[me.index];
+    let mut tasks: Vec<(&str, u64, u64)> = tally(&me.run)
+        .into_iter()
+        .filter(|(_, (n, c))| c < n)
+        .map(|(task, (n, c))| (task, c, n))
         .collect();
-    let names = name_w(items, w);
-    let (x0, x1, base) = (names + 4.0, w - 56.0, h - 18.0);
-    let all = || rows.iter().flat_map(|(_, t)| t.iter().copied());
-    let lo = all().min().unwrap_or(1_000) as f64;
-    let up = all().max().unwrap_or(60_000) as f64;
-    let axis = Axis {
-        lo: lo / 1.15,
-        hi: up * 1.15,
-        log: true,
-        from: x0,
-        to: x1,
-    };
-    let mut shape = Shape::new();
-    let mut marks = Vec::new();
-    let mut edge = f32::MIN;
-    for (ms, copy) in [
-        (100.0, "100 ms"),
-        (1_000.0, "1 s"),
-        (10_000.0, "10 s"),
-        (30_000.0, "30 s"),
-        (60_000.0, "1 min"),
-        (120_000.0, "2 min"),
-        (300_000.0, "5 min"),
-        (600_000.0, "10 min"),
-        (1_200_000.0, "20 min"),
-        (3_600_000.0, "1 h"),
-        (10_800_000.0, "3 h"),
-        (36_000_000.0, "10 h"),
-    ] {
-        if !(axis.lo..=axis.hi).contains(&ms) {
-            continue;
-        }
-        let x = axis.at(ms);
-        let half = mono_w(copy, NOTE) / 2.0;
-        if x - half > edge + 10.0 {
-            shape = shape.line([x, 0.0], [x, base], hair, LineCap::Butt, p.spec.border);
-            marks.push(at_mid(p, copy, x, base + 2.0, NOTE, p.muted()));
-            edge = x + half;
-        }
+    tasks.sort_by(|a, b| {
+        (a.1 * b.2)
+            .cmp(&(b.1 * a.2))
+            .then(b.2.cmp(&a.2))
+            .then(a.0.cmp(b.0))
+    });
+    let failing = tasks.len();
+    let trailing = (failing > 0).then(|| {
+        ui::word(
+            p,
+            &if failing > most {
+                format!("{most} of {failing} tasks")
+            } else {
+                plural(failing, "task")
+            },
+            p.muted(),
+        )
+    });
+    let mut rows = col().key("weak-rows").w_full();
+    if tasks.is_empty() {
+        rows = rows.child(row().h(SUITE_ROW).center_y().child(ui::word(
+            p,
+            "Every scored attempt passed",
+            p.muted(),
+        )));
     }
-    let pitch = base / rows.len().max(1) as f32;
-    for (n, (i, t)) in rows.iter().enumerate() {
-        let y = (n as f32 + 0.5) * pitch;
-        let chosen = hi == Some(i.index);
-        marks.push(name(p, i, chosen, y - 8.0, names));
-        let (Some(&first), Some(&last)) = (t.first(), t.last()) else {
-            marks.push(at_right(p, "\u{2013}", w, y - 8.0, NOTE, p.faint()));
-            continue;
-        };
-        let ink = if chosen { p.accent() } else { p.muted() };
-        let at = |v: f64| axis.at(v);
-        // The run's own median, so this figure and every other view's agree.
-        let median = i.stats.median_wall_ms;
-        shape = shape
-            .line(
-                [at(first as f64), y],
-                [at(last as f64), y],
-                1.0,
-                LineCap::Butt,
-                ink.alpha(0.7),
-            )
-            .line(
-                [at(quantile(t, 0.25)), y],
-                [at(quantile(t, 0.75)), y],
-                4.0,
-                LineCap::Butt,
-                ink.alpha(0.5),
-            );
-        shape = disc(
-            shape,
-            [at(median as f64), y],
-            3.5,
-            if chosen { ink } else { p.text() },
+    for (task, passed, scored) in tasks.into_iter().take(most) {
+        let attempts: Vec<&Trial> = run.trials_for(task).map(|(_, t)| t).collect();
+        let mut shape = Shape::new();
+        let tall = 12.0;
+        for (n, t) in attempts.iter().enumerate() {
+            let x = n as f32 * 5.0 + 1.5;
+            let (ink, from) = if t.live() && !s.offline() {
+                (v.live, 0.0)
+            } else if t.scored() && !t.passed() {
+                (v.fail, 0.0)
+            } else if t.passed() {
+                (p.muted(), 0.0)
+            } else {
+                (p.spec.border_strong, tall - 5.0)
+            };
+            shape = shape.line([x, from], [x, tall], 3.0, LineCap::Butt, ink);
+        }
+        let ticks_w = (attempts.len() as f32 * 5.0 - 2.0).max(1.0);
+        let (index, id) = (me.index, task.to_owned());
+        rows = rows.child(
+            ui::tactile(row(), p)
+                .key(format!("weak-{task}"))
+                .role("button")
+                .label(format!(
+                    "{task}: {passed} of {scored} attempts passed. Open its trace"
+                ))
+                .w_full()
+                .h(SUITE_ROW)
+                .gap(10.0)
+                .center_y()
+                .on_press(move |s: &mut App, tx: &mut Tx| {
+                    let trial = s.data.runs.get(index).and_then(|r| r.representative(&id));
+                    if let Some(trial) = trial {
+                        s.select_run(index);
+                        s.open_trial(index, trial, tx);
+                    }
+                })
+                .child(
+                    text(task.to_owned())
+                        .font(ui::fig(p, NOTE))
+                        .color(p.muted())
+                        .truncate()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(
+                    canvas(shape.view_box(ticks_w, tall))
+                        .size(ticks_w, tall)
+                        .a11y_hidden(),
+                )
+                .child(row().w(42.0).justify_end().child(ui::word(
+                    p,
+                    &format!("{passed}/{scored}"),
+                    p.muted(),
+                ))),
         );
-        let figs = if chosen { p.accent() } else { p.text() };
-        marks.push(at_right(p, ui::dur(median), w, y - 8.0, NOTE, figs));
     }
-    frame("latency-plot", [w, h], shape, marks)
+    let _ = w;
+    ui::section(p, "weakest", "Where it fails", trailing, rows)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn demo() -> App {
+        let mut app = App::demo();
+        app.view = View::Pareto;
+        app
+    }
+
+    fn runtime(app: App, size: (f32, f32)) -> rune::Runtime<App> {
+        let mut rt = rune::Runtime::new(app, crate::app::view, size, rune::Env::new(true, 1.));
+        rt.frame(0.);
+        rt.frame(0.2);
+        rt
+    }
+
+    fn rect(rt: &rune::Runtime<App>, key: &str) -> [f32; 4] {
+        rt.elements()
+            .iter()
+            .find(|e| !e.exiting && e.key.as_deref() == Some(key))
+            .unwrap_or_else(|| panic!("{key} missing"))
+            .rect
+    }
+
+    fn label_of(sc: &Scope, id: &str) -> String {
+        sc.roster
+            .iter()
+            .find(|i| i.run.id == id)
+            .unwrap()
+            .label
+            .clone()
+    }
 
     #[test]
     fn labels_never_overlap_each_other_or_the_frame() {
@@ -1926,248 +2692,6 @@ mod tests {
     }
 
     #[test]
-    fn sparse_runs_are_counted_and_single_task_runs_can_be_restored() {
-        let mut d = crate::demo::dataset();
-        let mut st = State::default();
-        d.runs[0].trials.clear();
-        d.runs[1].trials.truncate(1);
-        for r in &mut d.runs {
-            r.model = "provider/same-latest".to_owned();
-        }
-        let (rest, _, counts) = items(&d, &st);
-        assert_eq!((counts.unscored, counts.singles), (1, 1));
-        assert!(rest.iter().all(|i| i.stats.tasks > 1));
-        assert!(rest.iter().all(|i| i.label.starts_with("same #")));
-        st.singles = true;
-        let (shown, _, _) = items(&d, &st);
-        assert_eq!(shown.len(), rest.len() + 1);
-        d.runs.truncate(2);
-        let (only, _, _) = items(&d, &State::default());
-        assert_eq!(only.len(), 1);
-        assert_eq!(only[0].label, "same #0418");
-    }
-
-    #[test]
-    fn partial_runs_never_displace_completed_results() {
-        let mut d = crate::demo::messy();
-        let st = State::default();
-        let (rest, _, _) = items(&d, &st);
-        let best = highlighted(&st, &rest).unwrap();
-        assert_eq!(frontier(&rest), vec![best]);
-        assert_eq!(rest[best].label, "deepseek-flash #554d");
-        let cancelled = rest.iter().find(|i| i.index == 2).unwrap();
-        assert_eq!(cancelled.coverage(), "8/17 tasks");
-        assert_eq!(cancelled.attempts(), "20/21 passed · 30 cancelled");
-        assert!(!cancelled.complete());
-        d.runs
-            .retain(|r| r.live() || r.status == RunStatus::Cancelled);
-        let (partial, _, _) = items(&d, &st);
-        assert!(frontier(&partial).is_empty());
-        for run in &mut d.runs {
-            run.k = 4;
-            assert!(curves(run).is_empty());
-        }
-        let (hidden, _, counts) = items(&d, &State { y_axis: 2, ..st });
-        assert!(hidden.is_empty());
-        assert_eq!(counts.ineligible, 2);
-    }
-
-    #[test]
-    fn the_frontier_climbs_and_leaves_the_oracle_out() {
-        let d = crate::demo::dataset();
-        let (rest, oracle, _) = items(&d, &State::default());
-        assert_eq!(oracle.len(), 1);
-        assert_eq!(rest.len() + oracle.len(), d.runs.len());
-        let on = frontier(&rest);
-        assert!(!on.is_empty());
-        for pair in on.windows(2) {
-            assert!(rest[pair[0]].stats.pass_at_1 < rest[pair[1]].stats.pass_at_1);
-            assert!(rest[pair[0]].stats.cost_per_task < rest[pair[1]].stats.cost_per_task);
-        }
-        assert!(on.iter().all(|&i| !rest[i].run.live()));
-    }
-
-    #[test]
-    fn keyboard_options_reach_every_filter_and_cancel_the_suite_list() {
-        use Press::*;
-        let mut s = App::demo();
-        let mut tx = Tx::default();
-        for key in [
-            Char('o'),
-            Right,
-            Tab,
-            Enter,
-            Down,
-            Enter,
-            Down,
-            Esc,
-            Enter,
-            Down,
-            Enter,
-            Tab,
-            Enter,
-            Down,
-            Left,
-            Tab,
-            Right,
-            Tab,
-            Enter,
-            Esc,
-        ] {
-            assert!(on_key(&mut s, key, &mut tx), "{key:?}");
-        }
-        let st = &s.pareto;
-        assert!(st.option.is_none() && st.picker.is_none());
-        assert_eq!((st.x_axis, st.y_axis), (1, 1));
-        assert!(st.suite.is_some() && !st.wilson && st.oracle && !st.running && st.singles);
-        assert!(on_key(&mut s, Tab, &mut tx));
-        assert_eq!(s.pareto.figure, 1);
-        assert!(on_key(&mut s, Esc, &mut tx));
-        assert_eq!(s.pareto.figure, 0);
-    }
-
-    #[test]
-    fn figure_headers_match_their_plots_and_outer_gutters() {
-        for size in [(720., 540.), (1280., 820.), (1440., 900.)] {
-            let mut app = App::demo();
-            app.view = View::Pareto;
-            let mut rt = rune::Runtime::new(app, crate::app::view, size, rune::Env::new(true, 1.));
-            rt.frame(0.);
-            rt.frame(0.2);
-            let els = rt.elements();
-            let rect = |key: &str| {
-                els.iter()
-                    .find(|e| e.key.as_deref() == Some(key))
-                    .unwrap_or_else(|| panic!("{key} missing"))
-                    .rect
-            };
-            let bounds = rect("pareto-head");
-            for (section, plot) in [
-                ("hero", "scatter"),
-                ("reliability", "reliability-plot"),
-                ("suites", "suites-plot"),
-                ("latency", "latency-plot"),
-            ] {
-                let h = rect(section);
-                let body = rect(plot);
-                assert_eq!((h[0], h[2]), (body[0], body[2]), "{section} at {size:?}");
-            }
-            assert_eq!(rect("hero")[0], bounds[0] + ui::PAD);
-            assert_eq!(rect("reliability")[0], bounds[0] + ui::PAD);
-            let last = rect("latency");
-            assert!((last[0] + last[2] - bounds[0] - bounds[2] + ui::PAD).abs() < 0.1);
-        }
-    }
-
-    #[test]
-    fn controls_update_the_projected_runs() {
-        let mut app = App::demo();
-        app.view = View::Pareto;
-        let mut rt = rune::Runtime::new(
-            app,
-            crate::app::view,
-            crate::app::WINDOW,
-            rune::Env::new(true, 1.),
-        );
-        rt.frame(0.);
-        for key in [
-            "pareto-options",
-            "pareto-x-2",
-            "pareto-y-1",
-            "Wilson",
-            "Oracle",
-            "Running",
-            "pareto-suite-trigger",
-            "pareto-suite-option-1",
-        ] {
-            rt.click(key);
-            rt.frame(0.2);
-        }
-        let st = &rt.state.pareto;
-        assert_eq!((st.x_axis, st.y_axis), (2, 1));
-        assert!(st.suite.is_some() && st.oracle && !st.running && !st.wilson);
-        let (shown, reference, _) = items(&rt.state.data, st);
-        assert!(reference.is_empty() && !shown.is_empty());
-        assert!(shown.iter().all(|i| i.ci.is_none() && !i.run.live()));
-    }
-
-    #[test]
-    fn suite_projection_recomputes_both_axes_and_preserves_the_source_index() {
-        let mut d = crate::demo::dataset();
-        let source = d
-            .runs
-            .iter()
-            .position(|r| !r.live() && !is_oracle(r))
-            .unwrap();
-        let suite = d.suite_of(&d.runs[source].trials[0].rec.task_id).to_owned();
-        d.runs[source].trials[0].rec.tokens_in = 12345;
-        let mut expected = d.runs[source].clone();
-        expected
-            .trials
-            .retain(|t| d.suite_of(&t.rec.task_id) == suite);
-        assert!(expected.trials.len() < d.runs[source].trials.len());
-        let stats = expected.stats();
-        let tokens: u64 = expected
-            .trials
-            .iter()
-            .map(|t| t.rec.tokens_in + t.rec.tokens_out)
-            .sum();
-        let mut st = State {
-            suite: Some(suite),
-            running: false,
-            oracle: true,
-            ..State::default()
-        };
-        assert!(st.log);
-        for (x, value) in [
-            stats.cost_per_task,
-            stats.cost_usd,
-            stats.median_wall_ms as f64,
-            tokens as f64 / stats.tasks as f64,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            st.x_axis = x;
-            for (y, rate) in [
-                stats.pass_at_1,
-                stats.pass_at_k.unwrap(),
-                stats.pass_pow_k.unwrap(),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                st.y_axis = y;
-                let (shown, reference, _) = items(&d, &st);
-                assert!(reference.is_empty());
-                assert!(shown.iter().any(|i| is_oracle(&i.run)));
-                assert!(shown.iter().all(|i| !i.run.live()));
-                let point = shown.iter().find(|i| i.index == source).unwrap();
-                assert_eq!((point.x, point.y), (value, rate));
-                let [lo, hi] = point.ci.unwrap();
-                assert!(lo <= rate && hi >= rate);
-                assert_eq!(curves(&point.run), curves(&expected));
-            }
-        }
-    }
-
-    #[test]
-    fn curves_part_and_agree_with_the_run() {
-        let d = crate::demo::dataset();
-        for r in d.runs.iter().filter(|r| !r.live()) {
-            let c = curves(r);
-            assert_eq!(c.len(), r.k as usize);
-            assert!(c.windows(2).all(|w| w[0].0 <= w[1].0 && w[0].1 >= w[1].1));
-            let (last, s) = (c[c.len() - 1], r.stats());
-            assert!(
-                (last.0 - s.pass_at_k.unwrap()).abs() < 1e-9
-                    && (last.1 - s.pass_pow_k.unwrap()).abs() < 1e-9
-            );
-        }
-        assert!(curves(&Run::default()).is_empty());
-    }
-
-    #[test]
     fn a_crowded_label_gets_a_second_try() {
         // The first box takes the only row the second fits in, until the second goes first.
         let points = [
@@ -2183,15 +2707,555 @@ mod tests {
     }
 
     #[test]
+    fn a_run_is_named_by_its_model_and_numbered_only_beside_a_namesake() {
+        let d = crate::demo::dataset();
+        let sc = scope(&d, &State::default());
+        assert_eq!(label_of(&sc, "r-0417"), "deepseek-v4.1-flash");
+        assert_eq!(label_of(&sc, "r-0419"), "claude-opus-5");
+        assert_eq!(label_of(&sc, "r-0411"), "gpt-6.3-astra #0411");
+        assert_eq!(label_of(&sc, "r-0418"), "gpt-6.3-astra #0418");
+        // With its namesake out of scope the number goes too.
+        let mut alone = crate::demo::dataset();
+        alone.runs.retain(|r| r.id != "r-0418");
+        assert_eq!(
+            label_of(&scope(&alone, &State::default()), "r-0411"),
+            "gpt-6.3-astra"
+        );
+    }
+
+    #[test]
+    fn sparse_runs_are_counted_and_single_task_runs_can_be_restored() {
+        let mut d = crate::demo::dataset();
+        let mut st = State::default();
+        d.runs[0].trials.clear();
+        d.runs[1].trials.truncate(1);
+        let sc = scope(&d, &st);
+        assert_eq!((sc.counts.unscored, sc.counts.singles), (1, 1));
+        assert!(sc.roster.iter().all(|i| i.stats.tasks > 1));
+        st.singles = true;
+        assert_eq!(scope(&d, &st).roster.len(), sc.roster.len() + 1);
+        // A lone one-task run is all there is, so it is never the thing left out.
+        d.runs.truncate(2);
+        assert_eq!(scope(&d, &State::default()).roster.len(), 1);
+    }
+
+    #[test]
+    fn partial_runs_never_displace_completed_results() {
+        let mut d = crate::demo::messy();
+        let st = State::default();
+        let sc = scope(&d, &st);
+        let stand = standing(&sc.roster, &st);
+        assert_eq!(selected(&st, &sc.roster), Some(0));
+        assert_eq!(stand.frontier, vec![0]);
+        assert!(sc.roster[0].complete());
+        let cancelled = sc.roster.iter().find(|i| i.index == 2).unwrap();
+        assert_eq!(cancelled.coverage(), "8/17");
+        assert_eq!(cancelled.attempts(), "20/21 passed · 30 cancelled");
+        assert!(!cancelled.complete());
+        // Ranked after everything that finished, whatever it scored.
+        let first_partial = sc.roster.iter().position(|i| !i.complete()).unwrap();
+        assert!(sc.roster[first_partial..].iter().all(|i| !i.complete()));
+        let off = State {
+            partial: false,
+            ..State::default()
+        };
+        assert!(scope(&d, &off).roster.iter().all(Item::complete));
+
+        d.runs
+            .retain(|r| r.live() || r.status == RunStatus::Cancelled);
+        let sc = scope(&d, &st);
+        assert!(standing(&sc.roster, &st).frontier.is_empty());
+        for run in &mut d.runs {
+            run.k = 4;
+        }
+        let high = State { y_axis: 2, ..st };
+        let sc = scope(&d, &high);
+        assert!(sc.roster.is_empty());
+        assert_eq!(sc.counts.ineligible, 2);
+    }
+
+    #[test]
+    fn the_frontier_climbs_and_leaves_the_oracle_out() {
+        let d = crate::demo::dataset();
+        let st = State::default();
+        let sc = scope(&d, &st);
+        assert_eq!(sc.oracle.len(), 1);
+        assert_eq!(sc.roster.len() + sc.oracle.len(), d.runs.len());
+        let stand = standing(&sc.roster, &st);
+        assert_eq!(stand.frontier.len(), 3);
+        for pair in stand.frontier.windows(2) {
+            let (a, b) = (&sc.roster[pair[0]], &sc.roster[pair[1]]);
+            assert!(a.y < b.y && a.x < b.x);
+        }
+        assert!(stand.frontier.iter().all(|&n| sc.roster[n].complete()));
+        // Left to right on the chart is cheapest to dearest.
+        assert!(
+            stand
+                .shown
+                .windows(2)
+                .all(|w| sc.roster[w[0]].x <= sc.roster[w[1]].x)
+        );
+    }
+
+    #[test]
+    fn a_suite_recomputes_the_frontier_the_roster_and_both_axes() {
+        let mut d = crate::demo::dataset();
+        let source = d
+            .runs
+            .iter()
+            .position(|r| !r.live() && !is_oracle(r))
+            .unwrap();
+        let suite = d.suite_of(&d.runs[source].trials[0].rec.task_id).to_owned();
+        d.runs[source].trials[0].rec.tokens_in = 12345;
+        let mut expected = d.runs[source].clone();
+        expected
+            .trials
+            .retain(|t| d.suite_of(&t.rec.task_id) == suite);
+        assert!(expected.trials.len() < d.runs[source].trials.len());
+        let stats = expected.stats();
+        let mut st = State {
+            suite: Some(suite),
+            ..State::default()
+        };
+        for (x, value) in [
+            stats.cost_per_task,
+            stats.median_wall_ms as f64,
+            tokens_per_task(&expected, &stats),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            st.x_axis = x;
+            for (y, rate) in [
+                stats.pass_at_1,
+                stats.pass_at_k.unwrap(),
+                stats.pass_pow_k.unwrap(),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                st.y_axis = y;
+                let sc = scope(&d, &st);
+                assert!(sc.roster.iter().all(|i| !is_oracle(&i.run)));
+                let point = sc.roster.iter().find(|i| i.index == source).unwrap();
+                assert_eq!((point.x, point.y), (value, rate));
+                assert_eq!(point.total_tasks, 4);
+                let [lo, hi] = point.ci.unwrap();
+                assert!(lo <= rate && hi >= rate);
+            }
+        }
+        // Each suite ranks the runs its own way.
+        let whole = scope(&d, &State::default());
+        let ranks: BTreeSet<Vec<usize>> = suite_counts(&d)
+            .into_iter()
+            .map(|(name, _)| {
+                let st = State {
+                    suite: Some(name.to_owned()),
+                    ..State::default()
+                };
+                scope(&d, &st).roster.iter().map(|i| i.index).collect()
+            })
+            .collect();
+        assert!(ranks.len() > 1);
+        assert_eq!(whole.roster.len(), 5);
+    }
+
+    #[test]
+    fn suites_are_counted_in_catalogue_order() {
+        let d = crate::demo::dataset();
+        assert_eq!(
+            suite_counts(&d),
+            [
+                ("systems-hard", 4),
+                ("perf-extreme", 4),
+                ("git-review-loop", 3),
+                ("debug-nightmare", 3),
+                ("agent-craft", 3),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_tradeoff_reads_in_plain_words_for_every_standing() {
+        let d = crate::demo::dataset();
+        let st = State::default();
+        let sc = scope(&d, &st);
+        let stand = standing(&sc.roster, &st);
+        let of = |id: &str| {
+            let at = sc.roster.iter().position(|i| i.run.id == id).unwrap();
+            tradeoff(&st, &sc.roster, &stand, at)
+        };
+        let top = of("r-0411");
+        assert_eq!(
+            top.line,
+            "+37 pts over deepseek-v4.1-flash at 10.5\u{d7} cost ($0.087 \u{2192} $0.91)"
+        );
+        assert!(top.next.is_none());
+        let cheapest = of("r-0416");
+        assert_eq!(
+            cheapest.line,
+            "Cheapest model on the frontier · $0.046/task"
+        );
+        assert!(
+            cheapest
+                .next
+                .as_deref()
+                .unwrap()
+                .starts_with("Next up: deepseek-v4.1-flash · +14 pts at 1.9\u{d7} cost")
+        );
+        let dominated = of("r-0418");
+        assert_eq!(
+            dominated.line,
+            "Dominated by gpt-6.3-astra #0411 (\u{2212}3 pts, +8% cost)"
+        );
+        assert_eq!(
+            dominated.neighbor.map(|n| sc.roster[n].run.id.as_str()),
+            Some("r-0411")
+        );
+        assert_eq!(
+            of("r-0419").line,
+            "In progress · 14/17 tasks scored (not yet on completed frontier)"
+        );
+
+        // The same standing in the other currencies.
+        let wall = State {
+            x_axis: 1,
+            ..State::default()
+        };
+        let sc = scope(&d, &wall);
+        let stand = standing(&sc.roster, &wall);
+        let first = stand.frontier[0];
+        assert!(
+            tradeoff(&wall, &sc.roster, &stand, first)
+                .line
+                .starts_with("Fastest model on the frontier · ")
+        );
+        // Hidden: said so, and nothing else claimed.
+        let mut hidden = State::default();
+        hidden.hidden.insert("r-0411".to_owned());
+        let sc = scope(&d, &hidden);
+        let stand = standing(&sc.roster, &hidden);
+        let at = sc.roster.iter().position(|i| i.run.id == "r-0411").unwrap();
+        assert!(
+            tradeoff(&hidden, &sc.roster, &stand, at)
+                .line
+                .starts_with("Hidden from the chart")
+        );
+        assert_eq!(points(0.5, 0.5), "same score");
+        assert_eq!(times(24.44), "24.4\u{d7}");
+        assert_eq!(times(240.4), "240\u{d7}");
+    }
+
+    #[test]
+    fn a_run_that_met_fewer_tasks_says_so_wherever_it_is_ranked() {
+        let mut s = demo();
+        // A four-task spot check beside seventeen-task sweeps.
+        let suite = "systems-hard";
+        let keep: Vec<String> = s
+            .data
+            .tasks
+            .iter()
+            .filter(|t| t.suite == suite)
+            .map(|t| t.id.clone())
+            .collect();
+        let run = s.data.runs.iter_mut().find(|r| r.id == "r-0417").unwrap();
+        run.trials.retain(|t| keep.contains(&t.rec.task_id));
+        let sc = scope(&s.data, &s.pareto);
+        let spot = sc.roster.iter().find(|i| i.run.id == "r-0417").unwrap();
+        assert_eq!((sc.tasks, spot.total_tasks), (17, 4));
+        assert_eq!(sc.narrow(spot).as_deref(), Some("4 tasks"));
+        assert_eq!(
+            point_lines(&s, &sc, spot),
+            ["deepseek-v4.1-flash", "4 tasks of 17"]
+        );
+        let whole = sc.roster.iter().find(|i| i.run.id == "r-0411").unwrap();
+        assert_eq!(sc.narrow(whole), None);
+        // In its own suite it is a whole run again.
+        s.pareto.suite = Some(suite.to_owned());
+        let sc = scope(&s.data, &s.pareto);
+        assert!(sc.roster.iter().all(|i| sc.narrow(i).is_none()));
+    }
+
+    #[test]
+    fn hiding_a_run_takes_it_off_the_chart_and_redraws_the_frontier() {
+        let d = crate::demo::dataset();
+        let mut st = State::default();
+        let all = scope(&d, &st);
+        let before = standing(&all.roster, &st);
+        st.hidden.insert("r-0411".to_owned());
+        let sc = scope(&d, &st);
+        let after = standing(&sc.roster, &st);
+        // Still in the roster, off the chart, and its runner-up inherits the frontier.
+        assert_eq!(sc.roster.len(), all.roster.len());
+        assert_eq!(after.shown.len(), before.shown.len() - 1);
+        let ids = |s: &Standing| -> Vec<&str> {
+            s.frontier
+                .iter()
+                .map(|&n| sc.roster[n].run.id.as_str())
+                .collect()
+        };
+        assert_eq!(ids(&before), ["r-0416", "r-0417", "r-0411"]);
+        assert_eq!(ids(&after), ["r-0416", "r-0417", "r-0418"]);
+    }
+
+    #[test]
+    fn every_key_does_its_one_thing() {
+        use Press::*;
+        let mut s = demo();
+        let mut tx = Tx::default();
+        let mut key = |s: &mut App, k: Press| assert!(on_key(s, k, &mut tx), "{k:?}");
+        // Axes and scale.
+        key(&mut s, Char('y'));
+        key(&mut s, Char('y'));
+        assert_eq!(s.pareto.y_axis, 2);
+        key(&mut s, Char('Y'));
+        assert_eq!(s.pareto.y_axis, 1);
+        key(&mut s, Char('x'));
+        assert_eq!(s.pareto.x_axis, 1);
+        key(&mut s, Char('X'));
+        key(&mut s, Char('X'));
+        assert_eq!(s.pareto.x_axis, 2);
+        assert!(s.pareto.log);
+        key(&mut s, Char('L'));
+        assert!(!s.pareto.log);
+        // Suites, round and back.
+        key(&mut s, Char('s'));
+        assert_eq!(s.pareto.suite.as_deref(), Some("systems-hard"));
+        key(&mut s, Char('S'));
+        assert_eq!(s.pareto.suite, None);
+        key(&mut s, Char('S'));
+        assert_eq!(s.pareto.suite.as_deref(), Some("agent-craft"));
+        key(&mut s, Char('s'));
+        assert_eq!(s.pareto.suite, None);
+        // More: every option, by keyboard alone.
+        key(&mut s, Char('o'));
+        for _ in 0..MORE.len() {
+            key(&mut s, Enter);
+            key(&mut s, Down);
+        }
+        assert_eq!(s.pareto.more, Some(0));
+        key(&mut s, Up);
+        key(&mut s, Char(' '));
+        key(&mut s, Esc);
+        let st = &s.pareto;
+        assert!(st.more.is_none());
+        assert!(!st.wilson && !st.oracle && !st.partial && !st.singles);
+        // `h` and `l` stay with the selection, never the scale.
+        assert!(!on_key(&mut s, Tab, &mut tx));
+    }
+
+    #[test]
+    fn the_roster_and_the_axis_are_two_ways_through_the_same_runs() {
+        use Press::*;
+        let mut s = demo();
+        let mut tx = Tx::default();
+        let ranked: Vec<String> = scope(&s.data, &s.pareto)
+            .roster
+            .iter()
+            .map(|i| i.run.id.clone())
+            .collect();
+        assert_eq!(ranked[0], "r-0411");
+        // j walks the ranking to its end, and k back.
+        for id in &ranked[1..] {
+            assert!(on_key(&mut s, Down, &mut tx));
+            assert_eq!(s.pareto.highlight.as_ref(), Some(id));
+        }
+        assert!(on_key(&mut s, Down, &mut tx));
+        assert_eq!(s.pareto.highlight.as_ref(), ranked.last());
+        assert!(on_key(&mut s, Home, &mut tx));
+        assert_eq!(s.pareto.highlight.as_ref(), Some(&ranked[0]));
+        // h and l walk the horizontal axis.
+        assert!(on_key(&mut s, Left, &mut tx));
+        assert_eq!(s.pareto.highlight.as_deref(), Some("r-0417"));
+        assert!(on_key(&mut s, Left, &mut tx));
+        assert_eq!(s.pareto.highlight.as_deref(), Some("r-0416"));
+        assert!(on_key(&mut s, Left, &mut tx));
+        assert_eq!(s.pareto.highlight.as_deref(), Some("r-0416"));
+        for _ in 0..8 {
+            assert!(on_key(&mut s, Right, &mut tx));
+        }
+        assert_eq!(s.pareto.highlight.as_deref(), Some("r-0419"));
+        // Space hides it where it stands and shows it again; the arrows step round it.
+        assert!(on_key(&mut s, Char(' '), &mut tx));
+        assert!(s.pareto.hidden.contains("r-0419"));
+        assert_eq!(s.pareto.highlight.as_deref(), Some("r-0419"));
+        assert!(on_key(&mut s, Char(' '), &mut tx));
+        assert!(s.pareto.hidden.is_empty());
+    }
+
+    #[test]
+    fn d_opens_the_diff_against_the_frontier_neighbour() {
+        let mut s = demo();
+        let mut tx = Tx::default();
+        let index = |s: &App, id: &str| s.data.run_index(id).unwrap();
+        // The best run against the frontier run below it.
+        assert!(on_key(&mut s, Press::Char('d'), &mut tx));
+        assert_eq!(s.view, View::Diff);
+        assert_eq!(
+            (s.diff.a, s.diff.b),
+            (index(&s, "r-0417"), index(&s, "r-0411"))
+        );
+        // A dominated run against the run that dominates it.
+        s.view = View::Pareto;
+        s.pareto.highlight = Some("r-0418".to_owned());
+        assert!(on_key(&mut s, Press::Char('d'), &mut tx));
+        assert_eq!(
+            (s.diff.a, s.diff.b),
+            (index(&s, "r-0411"), index(&s, "r-0418"))
+        );
+        // Nothing to compare: it says so and stays.
+        let mut s = demo();
+        s.data.runs.retain(|r| r.id == "r-0411");
+        assert!(on_key(&mut s, Press::Char('d'), &mut tx));
+        assert_eq!(s.view, View::Pareto);
+    }
+
+    #[test]
+    fn a_single_point_still_draws_and_says_what_would_make_a_frontier() {
+        let mut s = demo();
+        s.data.runs.retain(|r| r.id == "r-0411" || is_oracle(r));
+        let sc = scope(&s.data, &s.pareto);
+        let stand = standing(&sc.roster, &s.pareto);
+        assert_eq!(
+            frontier_note(&s, &sc, &stand, 900.0),
+            "1 completed run · run another model to draw a frontier"
+        );
+        assert_eq!(
+            tradeoff(&s.pareto, &sc.roster, &stand, 0).line,
+            "Only completed run on the chart · $0.91/task"
+        );
+        // With one-task runs left out, the note names the switch that brings them back.
+        let mut s = demo();
+        s.data.runs.retain(|r| !is_oracle(r) && !r.live());
+        for r in s.data.runs.iter_mut().skip(1) {
+            r.trials.truncate(1);
+        }
+        let sc = scope(&s.data, &s.pareto);
+        let stand = standing(&sc.roster, &s.pareto);
+        let note = frontier_note(&s, &sc, &stand, 900.0);
+        assert!(note.starts_with("1 completed multi-task run"), "{note}");
+        assert!(note.contains("Include 1-task runs in More [o]"), "{note}");
+        let rt = runtime(s, crate::app::WINDOW);
+        assert!(rect(&rt, "scatter")[2] > 300.0);
+        assert!(rect(&rt, "frontier-note")[2] > 100.0);
+    }
+
+    #[test]
+    fn the_plot_and_the_side_column_share_the_pane_and_stack_when_it_is_narrow() {
+        for (size, stacked) in [
+            ((1440., 900.), false),
+            ((1280., 820.), false),
+            ((960., 640.), true),
+        ] {
+            let rt = runtime(demo(), size);
+            let head = rect(&rt, "pareto-head");
+            let plot = rect(&rt, "scatter");
+            let side = rect(&rt, "roster");
+            let card = rect(&rt, "inspector");
+            assert_eq!(plot[0], head[0] + ui::PAD, "{size:?}");
+            if stacked {
+                assert!(side[1] >= plot[1] + plot[3], "{size:?}");
+                assert!(card[1] >= side[1] + side[3], "{size:?}");
+                assert_eq!(side[2], head[2]);
+            } else {
+                // Side by side: the plot gets the larger share, and nothing overlaps.
+                assert!(plot[0] + plot[2] <= side[0], "{size:?}");
+                assert!(plot[2] > side[2] * 1.3, "{size:?}");
+                assert!(card[1] >= side[1] + side[3], "{size:?}");
+                assert!((side[0] + side[2] - head[0] - head[2]).abs() < 0.5);
+                assert!(card[1] + card[3] <= size.1, "{size:?} inspector is cut off");
+            }
+        }
+    }
+
+    #[test]
+    fn no_axis_tick_stands_within_reach_of_the_crosshair_readout() {
+        for id in ["r-0411", "r-0418", "r-0417", "r-0416"] {
+            for log in [true, false] {
+                let mut app = demo();
+                app.pareto.highlight = Some(id.to_owned());
+                app.pareto.log = log;
+                let rt = runtime(app, crate::app::WINDOW);
+                let els = rt.elements();
+                let plot = els
+                    .iter()
+                    .find(|e| e.key.as_deref() == Some("scatter"))
+                    .unwrap();
+                let inside: Vec<_> = els
+                    .iter()
+                    .filter(|e| {
+                        e.path.starts_with(&plot.path) && e.text.is_some() && e.key.is_none()
+                    })
+                    .collect();
+                let (ry, rx) = (rect(&rt, "readout-y"), rect(&rt, "readout-x"));
+                for e in inside {
+                    let t = e.text.as_deref().unwrap();
+                    let centre = [e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0];
+                    if t.ends_with('%') && e.rect[0] < ry[0] + ry[2] {
+                        let gap = (centre[1] - ry[1] - ry[3] / 2.0).abs();
+                        assert!(gap >= TICK_CLEAR, "{id} {t} is {gap} from the y readout");
+                    }
+                    if t.starts_with('$') && (e.rect[1] - rx[1]).abs() < 1.0 {
+                        let gap = (centre[0] - rx[0] - rx[2] / 2.0).abs();
+                        assert!(gap >= TICK_CLEAR, "{id} {t} is {gap} from the x readout");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn every_attempt_is_one_tick_in_its_suite() {
+        let rt = runtime(demo(), crate::app::WINDOW);
+        let d = &rt.state.data;
+        let run = d.runs.iter().find(|r| r.id == "r-0411").unwrap();
+        for (suite, tasks) in suite_counts(d) {
+            let n = run
+                .trials
+                .iter()
+                .filter(|t| d.suite_of(&t.rec.task_id) == suite)
+                .count();
+            assert_eq!(n, tasks * 3, "{suite}");
+            let row = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.key.as_deref() == Some(&format!("suite-row-{suite}")))
+                .unwrap();
+            let units = rt
+                .elements()
+                .into_iter()
+                .find(|e| e.path.starts_with(&row.path) && e.key.as_deref() == Some("units"))
+                .unwrap();
+            assert_eq!(
+                units.label.as_deref(),
+                Some(format!("{n} attempts").as_str())
+            );
+            // 3 wide on a pitch of 5, a gap of 4 between tasks.
+            let want = n as f32 * 5.0 - 2.0 + (tasks - 1) as f32 * 4.0;
+            assert!(
+                (units.rect[2] - want).abs() < 0.5,
+                "{suite} {}",
+                units.rect[2]
+            );
+        }
+    }
+
+    #[test]
     fn every_shape_of_data_draws() {
         let p = crate::theme::instrument(true, rune_ui::Density::Compact, 2.0);
         let draw = |edit: &dyn Fn(&mut App)| {
             let mut s = App::demo();
             edit(&mut s);
             for linear in [false, true] {
-                s.pareto.log = !linear;
-                let _ = view(&s, p);
-                let _ = hints(&s);
+                for x in 0..X.len() {
+                    for y in 0..Y.len() {
+                        s.pareto.log = !linear;
+                        s.pareto.x_axis = x;
+                        s.pareto.y_axis = y;
+                        let _ = view(&s, p);
+                        let _ = hints(&s);
+                    }
+                }
             }
         };
         draw(&|_| {});
@@ -2204,6 +3268,13 @@ mod tests {
         draw(&|s| s.data.runs[1].trials.clear());
         draw(&|s| s.data.runs[1].trials.truncate(1));
         draw(&|s| s.pareto.highlight = Some("gone".into()));
+        draw(&|s| s.pareto.suite = Some("perf-extreme".into()));
+        draw(&|s| s.pareto.suite = Some("gone".into()));
+        draw(&|s| s.pareto.more = Some(2));
+        draw(&|s| {
+            s.pareto.hidden = s.data.runs.iter().map(|r| r.id.clone()).collect();
+        });
+        draw(&|s| s.win.set((960.0, 640.0)));
         draw(&|s| {
             for t in s.data.runs.iter_mut().skip(2).flat_map(|r| &mut r.trials) {
                 t.rec.cost_usd = 0.0;
@@ -2221,14 +3292,26 @@ mod tests {
     }
 
     #[test]
-    fn ticks_read_as_money_and_windows_hold_the_highlight() {
+    fn ticks_read_as_money_time_and_tokens() {
         assert_eq!(tick_usd(0.05), "$0.05");
         assert_eq!(tick_usd(0.005), "$0.005");
         assert_eq!(tick_usd(0.5), "$0.50");
         assert_eq!(tick_usd(2.0), "$2.00");
         assert_eq!(tick_usd(20.0), "$20.00");
-        assert_eq!(window(40, Some(39), 6), 34..40);
-        assert_eq!(window(3, None, 6), 0..3);
-        assert_eq!(window(0, None, 6), 0..0);
+        assert_eq!(time_tick(30_000.0), "30 s");
+        assert_eq!(time_tick(300_000.0), "5 min");
+        assert_eq!(time_tick(90_000.0), "1m 30s");
+        assert_eq!(time_tick(7_200_000.0), "2 h");
+        assert_eq!(tokens(812.0), "812");
+        assert_eq!(tokens(41_230.0), "41.2k");
+        assert_eq!(tokens(1_250_000.0), "1.25M");
+        let axis = Axis {
+            lo: 140_000.0,
+            hi: 560_000.0,
+            log: true,
+            from: 0.0,
+            to: 400.0,
+        };
+        assert_eq!(time_ticks(&axis), [180_000.0, 300_000.0]);
     }
 }

@@ -232,13 +232,115 @@ pub struct MineDraftResponse {
     pub task_dir: PathBuf,
     pub warnings: Vec<String>,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EngineStatus {
     pub kind: String,
+    #[serde(default = "default_true")]
+    pub configured: bool,
     pub available: bool,
     pub error: Option<String>,
     pub active: u64,
     pub pool: Option<PoolStats>,
+}
+
+impl Default for EngineStatus {
+    fn default() -> Self {
+        Self {
+            kind: String::new(),
+            configured: true,
+            available: false,
+            error: None,
+            active: 0,
+            pool: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EngineProbeResponse {
+    pub kind: String,
+    pub ok: bool,
+    pub latency_ms: u64,
+    pub detail: String,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogProvider {
+    pub id: String,
+    pub label: String,
+    pub ready: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogModel {
+    pub id: String,
+    pub label: String,
+    pub provider: String,
+    pub family: String,
+    pub ready: bool,
+    pub source: String,
+    pub runs: u64,
+    pub pass_rate: Option<f64>,
+    pub avg_cost_usd: Option<f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogPack {
+    pub id: String,
+    pub name: String,
+    pub description: String,
+    pub models: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogHarness {
+    pub id: String,
+    pub label: String,
+    pub available: bool,
+    pub version: Option<String>,
+    pub takes_model: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogMod {
+    pub name: String,
+    pub path: Option<String>,
+    pub available: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogDefaults {
+    pub engine: String,
+    pub harness: String,
+    pub models: Vec<String>,
+    pub attempts: u32,
+    pub concurrency: u32,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CatalogResponse {
+    pub providers: Vec<CatalogProvider>,
+    pub models: Vec<CatalogModel>,
+    pub packs: Vec<CatalogPack>,
+    pub harnesses: Vec<CatalogHarness>,
+    pub mods: Vec<CatalogMod>,
+    pub defaults: CatalogDefaults,
+}
+
+#[test]
+fn legacy_engine_status_is_configured() {
+    let old = r#"{"kind":"docker","available":true,"active":0}"#;
+    assert!(
+        serde_json::from_str::<EngineStatus>(old)
+            .unwrap()
+            .configured
+    );
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EngineStatusResponse {

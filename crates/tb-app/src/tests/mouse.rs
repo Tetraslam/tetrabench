@@ -428,6 +428,132 @@ fn the_theme_control_toggles_as_t_does_in_the_sidebar_and_the_rail() {
     }
 }
 
+/// The on-screen rectangle of the one live element keyed `key`.
+fn rect(rt: &Rt, key: &str) -> [f32; 4] {
+    found(rt, key)
+        .first()
+        .unwrap_or_else(|| panic!("{key} is not drawn"))
+        .rect
+}
+
+fn overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] < b[0] + b[2] && b[0] < a[0] + a[2] && a[1] < b[1] + b[3] && b[1] < a[1] + a[3]
+}
+
+#[test]
+fn the_wordmark_and_the_collapse_button_share_one_row_with_the_pane_title() {
+    for view in [View::Pareto, View::Tasks] {
+        let rt = at(view);
+        let centre = |key: &str| {
+            let r = rect(&rt, key);
+            r[1] + r[3] / 2.0
+        };
+        let head = rect(&rt, "side-head");
+        assert_eq!(head[3], 52.0);
+        // The mark, the name's block and the button are centred on the same line.
+        let line = centre("side-head");
+        for key in ["mark", "brand", "sidebar-toggle"] {
+            assert!((centre(key) - line).abs() < 0.5, "{key}: {}", centre(key));
+        }
+        // And it is the line the pane's own title stands on.
+        let title = if view == View::Pareto {
+            "pareto-head"
+        } else {
+            "tasks-header"
+        };
+        assert!((centre(title) - line).abs() < 0.5, "{view:?}");
+        // The name on the left, the button on the right, inside the sidebar.
+        let (name, button, side) = (
+            rect(&rt, "brand"),
+            rect(&rt, "sidebar-toggle"),
+            rect(&rt, "sidebar"),
+        );
+        assert!(name[0] + name[2] <= button[0]);
+        assert!(button[0] + button[2] <= side[0] + side[2]);
+        assert!(!overlap(button, rect(&rt, &format!("view-{}", view.key()))));
+    }
+}
+
+#[test]
+fn the_collapse_button_draws_the_sidebar_in_to_a_rail_beside_the_pane() {
+    for view in View::ALL {
+        let mut rt = at(view);
+        let open = rect(&rt, "sidebar");
+        assert_eq!(open[2], app::SIDEBAR_W);
+        let glyph = rect(&rt, &format!("nav-{}", view.key()))[0];
+        click(&mut rt, "sidebar-toggle");
+        rt.settle_all();
+        rt.frame(DT);
+        assert_eq!(rt.state.nav_form(), app::NavForm::Rail, "{view:?}");
+        let pane = format!("view-{}", view.key());
+        let (rail, body, button) = (
+            rect(&rt, "sidebar"),
+            rect(&rt, &pane),
+            rect(&rt, "sidebar-toggle"),
+        );
+        // Never gone, never over the pane: the rail, one hairline, then the pane.
+        assert_eq!((rail[0], rail[2]), (0.0, app::RAIL_W), "{view:?}");
+        assert_eq!(rect(&rt, "side-rule")[0], app::RAIL_W);
+        assert_eq!(body[0], app::RAIL_W + 1.0, "{view:?}");
+        assert!(
+            !overlap(button, body),
+            "{view:?}: the button floats over the pane"
+        );
+        // The button keeps its row and is centred in the rail, as every glyph under it is.
+        assert_eq!(rect(&rt, "side-head")[3], 52.0);
+        let mid = |r: [f32; 4]| r[0] + r[2] / 2.0;
+        assert_eq!(mid(button), app::RAIL_W / 2.0);
+        for v in View::ALL {
+            let key = format!("nav-{}", v.key());
+            let row = rect(&rt, &key);
+            assert!(row[0] + row[2] <= app::RAIL_W, "{key}");
+            assert_eq!(barred_nav(&rt, &key), v == view, "{key}");
+            let named = found(&rt, &key).remove(0);
+            assert_eq!(named.label.as_deref(), Some(v.title()));
+        }
+        // A row's glyph does not move when the sidebar does.
+        assert_eq!(rect(&rt, &format!("nav-{}", view.key()))[0], glyph);
+        for key in ["nav-settings", "theme-toggle"] {
+            let row = rect(&rt, key);
+            assert!(
+                row[0] + row[2] <= app::RAIL_W && row[1] + row[3] <= WINDOW.1,
+                "{key}"
+            );
+        }
+        // Every workspace is one press away from the rail, and the button opens it out again.
+        for v in View::ALL {
+            click(&mut rt, &format!("nav-{}", v.key()));
+            assert_eq!(rt.state.view, v);
+        }
+        click(&mut rt, "sidebar-toggle");
+        rt.settle_all();
+        rt.frame(DT);
+        assert_eq!(rect(&rt, "sidebar")[2], app::SIDEBAR_W);
+        assert!(shown(&rt, "brand"));
+    }
+}
+
+/// Whether the sidebar row `key` carries the open workspace's mark.
+fn barred_nav(rt: &Rt, key: &str) -> bool {
+    shown(rt, &format!("{key}/nav-mark"))
+}
+
+#[test]
+fn the_sidebar_glides_between_its_widths() {
+    let mut rt = at(View::Pareto);
+    click(&mut rt, "sidebar-toggle");
+    let mid = rect(&rt, "sidebar")[2];
+    assert!(mid > app::RAIL_W && mid < app::SIDEBAR_W, "{mid}");
+    // On the way the pane follows the sidebar's edge: never under it, no gap between.
+    let (rule, pane) = (rect(&rt, "side-rule"), rect(&rt, "view-pareto"));
+    assert!((rule[0] - mid).abs() < 0.5, "{rule:?} {mid}");
+    assert!((pane[0] - mid - 1.0).abs() < 0.5, "{pane:?} {mid}");
+    assert!(rect(&rt, "sidebar-toggle")[0] + 28.0 <= mid + 0.5);
+    rt.settle_all();
+    rt.frame(DT);
+    assert_eq!(rect(&rt, "sidebar")[2], app::RAIL_W);
+}
+
 // ---- trajectory ----
 
 #[test]
@@ -806,8 +932,8 @@ fn a_pareto_point_highlights_its_run_and_a_second_click_opens_it() {
 }
 
 #[test]
-fn pareto_labels_and_small_multiple_names_highlight_their_run() {
-    for prefix in ["label", "reliability/name", "latency/name"] {
+fn a_plot_label_and_a_roster_row_each_select_their_run() {
+    for prefix in ["scatter/label", "roster-rows/roster"] {
         let mut rt = at(View::Pareto);
         type_keys(&mut rt, "h");
         let current = rt.state.pareto.highlight.clone();
@@ -820,15 +946,18 @@ fn pareto_labels_and_small_multiple_names_highlight_their_run() {
             .find(|id| Some(id) != current.as_ref() && named(&rt, prefix, id).is_some())
             .unwrap_or_else(|| panic!("{prefix}: nothing else to press"));
         let path = named(&rt, prefix, &id).unwrap();
-        bring_down(&mut rt, "pareto-scroll", &path);
         click(&mut rt, &path);
-        assert_eq!(rt.state.pareto.highlight, Some(id), "{prefix}");
+        assert_eq!(rt.state.pareto.highlight, Some(id.clone()), "{prefix}");
+        // The plot, the roster and the inspector all say the same run.
+        assert!(barred(&rt, &format!("roster-{id}")), "{prefix}");
+        assert!(shown(&rt, "readout-x") && shown(&rt, "tradeoff"));
+        assert_eq!(rt.state.view, View::Pareto);
     }
 }
 
-/// The full path of a figure's mark for run `id`, where `prefix` is `figure/mark` or `mark`.
+/// The full path of the mark for run `id` in the figure `figure/mark`.
 fn named(rt: &Rt, prefix: &str, id: &str) -> Option<String> {
-    let (figure, mark) = prefix.split_once('/').unwrap_or(("scatter", prefix));
+    let (figure, mark) = prefix.split_once('/').unwrap();
     let end = format!("/{mark}-{id}");
     rt.elements()
         .into_iter()
@@ -853,14 +982,148 @@ fn bring_down(rt: &mut Rt, scroll: &str, path: &str) {
 }
 
 #[test]
-fn the_cost_scale_toggles_by_click_as_s_does() {
+fn the_scale_and_both_axes_switch_by_click_as_their_keys_do() {
     let (mut mouse, mut keys) = (at(View::Pareto), at(View::Pareto));
     for linear in [true, false] {
-        click(&mut mouse, "scale");
-        type_keys(&mut keys, "s");
+        click(&mut mouse, &format!("pareto-scale-{}", usize::from(linear)));
+        type_keys(&mut keys, "L");
         assert_eq!(!mouse.state.pareto.log, linear);
         assert_eq!(state(&mouse), state(&keys));
     }
+    for (axis, key, titles) in [
+        (
+            "pareto-y",
+            'y',
+            ["pass@k \u{2191}", "pass^k \u{2191}", "pass@1 \u{2191}"],
+        ),
+        (
+            "pareto-x",
+            'x',
+            [
+                "median wall time, log",
+                "tokens/task, log",
+                "cost/task, log",
+            ],
+        ),
+    ] {
+        for (i, title) in titles.into_iter().enumerate() {
+            click(&mut mouse, &format!("{axis}-{}", (i + 1) % 3));
+            type_keys(&mut keys, &key.to_string());
+            assert!(says(&mouse, title) && says(&keys, title), "{title}");
+            assert_eq!(mouse.state.pareto.x_axis, keys.state.pareto.x_axis);
+        }
+    }
+}
+
+#[test]
+fn a_suite_tab_filters_the_whole_page_as_s_does() {
+    let (mut mouse, mut keys) = (at(View::Pareto), at(View::Pareto));
+    assert!(says(&mouse, "5 runs · 17 tasks"));
+    let whole = says(&mouse, "$0.91");
+    // The running run has scored nothing in agent-craft yet, so it is not in that roster.
+    for (suite, runs, tasks) in [
+        ("systems-hard", 5, 4),
+        ("perf-extreme", 5, 4),
+        ("git-review-loop", 5, 3),
+        ("debug-nightmare", 5, 3),
+        ("agent-craft", 4, 3),
+    ] {
+        click(&mut mouse, &format!("pareto-suite-{suite}"));
+        type_keys(&mut keys, "s");
+        let headline = format!("{runs} runs · {tasks} tasks");
+        assert!(says(&mouse, &headline) && says(&keys, &headline), "{suite}");
+        assert_eq!(shown(&mouse, "roster-r-0419"), runs == 5, "{suite}");
+    }
+    assert!(whole && !says(&mouse, "$0.91"));
+    click(&mut mouse, "pareto-suite-all");
+    type_keys(&mut keys, "s");
+    assert!(says(&mouse, "5 runs · 17 tasks") && says(&keys, "5 runs · 17 tasks"));
+
+    // A suite's row in the inspector is the same switch, and pressing it again lets go.
+    click(&mut mouse, "suite-row-perf-extreme");
+    assert!(says(&mouse, "5 runs · 4 tasks") && says(&mouse, "PRESS ONE TO CLEAR"));
+    click(&mut mouse, "suite-row-perf-extreme");
+    assert!(says(&mouse, "5 runs · 17 tasks") && says(&mouse, "PRESS ONE TO FILTER"));
+}
+
+#[test]
+fn a_tick_box_takes_a_model_off_the_chart_as_space_does() {
+    let (mut mouse, mut keys) = (at(View::Pareto), at(View::Pareto));
+    let id = mouse.state.data.runs[0].id.clone();
+    for rt in [&mut mouse, &mut keys] {
+        rt.state.pareto.highlight = Some(id.clone());
+        rt.frame(DT);
+    }
+    let (dot, row) = (format!("dot-{id}"), format!("roster-{id}"));
+    assert!(shown(&mouse, &dot) && says(&mouse, "5 of 5 on chart"));
+    click(&mut mouse, &format!("vis-{id}"));
+    type_keys(&mut keys, " ");
+    for rt in [&mouse, &keys] {
+        // Off the plot, still in the roster, and counted as hidden.
+        assert!(!shown(rt, &dot) && shown(rt, &row));
+        assert!(says(rt, "4 of 5 on chart") && says(rt, "1 hidden"));
+        assert!(says(rt, "Hidden from the chart"));
+    }
+    click(&mut mouse, &format!("vis-{id}"));
+    type_keys(&mut keys, " ");
+    assert!(shown(&mouse, &dot) && shown(&keys, &dot));
+    assert!(says(&mouse, "5 of 5 on chart") && !says(&mouse, "1 hidden"));
+    // Ticking a box is not selecting its row.
+    let other = mouse.state.data.runs[1].id.clone();
+    click(&mut mouse, &format!("vis-{other}"));
+    assert_eq!(mouse.state.pareto.highlight.as_ref(), Some(&id));
+}
+
+#[test]
+fn more_opens_under_its_button_and_each_option_redraws_the_plot() {
+    let mut rt = at(View::Pareto);
+    assert!(!shown(&rt, "pareto-more-list"));
+    click(&mut rt, "pareto-more");
+    assert!(shown(&rt, "pareto-more-list"));
+    assert!(says(&rt, "oracle 100%") && shown(&rt, "roster-r-0419"));
+    click(&mut rt, "more-oracle");
+    assert!(!says(&rt, "oracle 100%"));
+    click(&mut rt, "more-partial");
+    assert!(!shown(&rt, "roster-r-0419") && says(&rt, "1 partial left out"));
+    click(&mut rt, "more-partial");
+    click(&mut rt, "more-oracle");
+    assert!(says(&rt, "oracle 100%") && shown(&rt, "roster-r-0419"));
+    // A press anywhere else puts it away and does nothing more.
+    let before = state(&rt);
+    click(&mut rt, "more-scrim");
+    assert!(!shown(&rt, "pareto-more-list"));
+    assert_eq!(before, state(&rt));
+}
+
+#[test]
+fn the_inspector_buttons_open_the_run_and_the_diff_as_enter_and_d_do() {
+    let (mut mouse, mut keys) = (at(View::Pareto), at(View::Pareto));
+    click(&mut mouse, "pareto-diff");
+    type_keys(&mut keys, "d");
+    assert_eq!(mouse.state.view, View::Diff);
+    assert_eq!(state(&mouse), state(&keys));
+    let (mut mouse, mut keys) = (at(View::Pareto), at(View::Pareto));
+    click(&mut mouse, "pareto-open");
+    assert!(press(&mut keys, &key(Key::Enter)));
+    assert_eq!(mouse.state.view, View::Runs);
+    assert_eq!(state(&mouse), state(&keys));
+}
+
+#[test]
+fn the_pointer_over_a_point_marks_its_row_and_selects_nothing() {
+    let mut rt = at(View::Pareto);
+    let before = state(&rt);
+    let id = rt.state.data.runs[clear_points(&rt)[0]].id.clone();
+    let (x, y) = rt.find(&format!("dot-{id}")).unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(DT);
+    rt.frame(DT);
+    assert_eq!(before, state(&rt));
+    let (x, y) = rt.find("pareto-head").unwrap();
+    rt.pointer_move(x, y);
+    rt.frame(DT);
+    rt.frame(DT);
+    assert_eq!(before, state(&rt));
 }
 
 // ---- diff ----
@@ -1161,11 +1424,14 @@ fn a_press_inside_a_sheet_keeps_it_and_its_close_button_closes_it() {
 fn the_new_run_sheet_is_composed_and_launched_by_click() {
     let mut rt = at(View::Runs);
     type_keys(&mut rt, "n");
-    click(&mut rt, "harness-2");
-    click(&mut rt, "engine-0");
+    click(&mut rt, "run-harness-codex");
+    click(&mut rt, "run-engine-local-ns");
     click(&mut rt, "attempts-2");
     let n = &rt.state.new_run;
-    assert_eq!((n.harness, n.engine, n.k.value()), (2, 0, 5.));
+    assert_eq!(
+        (n.harness.as_str(), n.engine.as_str(), n.k.value()),
+        ("codex", "local-ns", 5.)
+    );
     let toasts = rt.state.ws.toasts.len();
     click(&mut rt, "new-run-launch");
     assert_eq!(rt.state.dialog, None);
@@ -1195,7 +1461,9 @@ fn controls(app: &App) -> Vec<(View, String)> {
         (View::Trajectory, "step-1".into()),
         (View::Trajectory, buttons(&trace, "attempt-").remove(0)),
         (View::Pareto, format!("dot-{}", runs[dot].id)),
-        (View::Pareto, "scale".into()),
+        (View::Pareto, "pareto-more".into()),
+        (View::Pareto, format!("roster-{}", runs[dot].id)),
+        (View::Pareto, "pareto-suite-perf-extreme".into()),
         (View::Diff, "slot-a".into()),
         (View::Diff, "slot-b".into()),
         (View::Diff, "swap".into()),
@@ -1472,7 +1740,7 @@ fn suite_chips_choose_whole_suites_and_all_of_them() {
     }
     click(&mut rt, &format!("suite-chip-{}", suites[1]));
     assert_eq!(rt.state.new_run.suites, suites[..2]);
-    assert!(says(&rt, &format!("@{}, @{}", suites[0], suites[1])));
+    assert!(says(&rt, &format!("{}, {}", suites[0], suites[1])));
     click(&mut rt, &format!("suite-chip-{}", suites[0]));
     assert_eq!(rt.state.new_run.suites, [suites[1].clone()]);
     assert_eq!(
@@ -1485,7 +1753,7 @@ fn suite_chips_choose_whole_suites_and_all_of_them() {
     assert!(rt.state.new_run.all);
     assert_eq!(rt.state.new_run.targets(), ["@all"]);
     let total = rt.state.data.tasks.len();
-    assert!(says(&rt, &format!("{total} of {total}")));
+    assert!(says(&rt, &format!("{total} tasks \u{b7} all")));
     // From everything, a suite's chip narrows to that suite alone.
     click(&mut rt, &format!("suite-chip-{}", suites[2]));
     assert_eq!(rt.state.new_run.targets(), [format!("@{}", suites[2])]);
@@ -1497,17 +1765,17 @@ fn task_rows_tick_one_by_one_and_split_a_suite() {
     let mut rt = sheet(View::Runs);
     let suites: Vec<String> = rt.state.data.suites().into_iter().map(Into::into).collect();
     let (first, second) = (suite_tasks(&rt, &suites[0]), suite_tasks(&rt, &suites[1]));
-    // Every task is in the list, and the list shows seven rows of them at a time.
+    // Every task is in the list, and the list shows eight rows of them at a time.
     assert_eq!(picks(&rt).len(), rt.state.data.tasks.len());
     let list = found(&rt, crate::overlays::PICK_ROWS).remove(0);
     let row = found(&rt, &pick(&first[0])).remove(0);
-    assert_eq!(list.rect[3], 7.0 * row.rect[3]);
+    assert_eq!(list.rect[3], 8.0 * row.rect[3]);
     for id in [&second[0], &second[1]] {
         click(&mut rt, &pick(id));
     }
     assert_eq!(rt.state.new_run.picked, second[..2]);
     assert_eq!(rt.state.new_run.suites, [suites[0].clone()]);
-    assert!(says(&rt, &format!("@{} + 2 tasks", suites[0])));
+    assert!(says(&rt, &format!("{} + 2 tasks", suites[0])));
     assert!(says(&rt, &format!("2/{}", second.len())), "the chip counts");
     // The row last pressed is where the keys are.
     assert!(barred(&rt, &pick(&second[1])));
@@ -1518,7 +1786,7 @@ fn task_rows_tick_one_by_one_and_split_a_suite() {
     let n = &rt.state.new_run;
     assert_eq!(n.picked.len(), first.len() - 1 + 2);
     assert!(!n.picked.contains(&first[0]));
-    assert!(says(&rt, &format!("{} tasks selected", first.len() + 1)));
+    assert!(says(&rt, &format!("{} tasks", first.len() + 1)));
     click(&mut rt, &pick(&second[0]));
     assert!(!rt.state.new_run.picked.contains(&second[0]));
     let cmd = rt.state.new_run.command();
@@ -1627,36 +1895,152 @@ fn a_typed_selector_is_a_target_as_it_stands() {
     assert_eq!(rt.state.new_run.targets(), ["tag:perf"]);
 }
 
+/// The trial count the sheet's footer shows.
+fn trial_math(rt: &Rt) -> String {
+    found(rt, "trial-count").remove(0).text.unwrap_or_default()
+}
+
 #[test]
-fn a_model_chip_sets_the_model_in_one_click() {
+fn one_click_on_a_pack_launches_four_model_families() {
     let mut rt = sheet(View::Runs);
-    let models = crate::picker::NewRun::model_choices(&rt.state.data);
-    assert!(
-        models.len() > crate::picker::MODELS.len(),
-        "runs add theirs"
+    assert_eq!(rt.state.new_run.models.len(), 1);
+    assert_eq!(
+        trial_math(&rt),
+        "1 model \u{d7} 4 tasks \u{d7} k=1 = 4 trials \u{b7} docker"
     );
-    assert_eq!(rt.state.new_run.model.text, models[0]);
-    for i in [2, models.len() - 1, 0] {
-        click(&mut rt, &format!("model-chip-{i}"));
-        assert_eq!(rt.state.new_run.model.text, models[i]);
-        assert!(
-            rt.state
-                .new_run
-                .command()
-                .contains(&format!("--model {} ", models[i]))
-        );
+    click(&mut rt, "pack-frontier");
+    let pack = rt.state.new_run.catalog.body.packs[0].models.clone();
+    assert_eq!(rt.state.new_run.models, pack);
+    assert_eq!(
+        trial_math(&rt),
+        "4 models \u{d7} 4 tasks \u{d7} k=1 = 16 trials \u{b7} docker"
+    );
+    assert!(says(&rt, "Launch 16 trials"));
+    assert!(says(&rt, "4 selected"));
+    // Every model in the run is a chip naming it and who makes it.
+    for (i, family) in ["Anthropic", "OpenAI", "Google", "DeepSeek"]
+        .iter()
+        .enumerate()
+    {
         let chip = found(&rt, &format!("model-chip-{i}")).remove(0);
-        assert_eq!(chip.label.as_deref(), Some(models[i].as_str()));
+        assert!(chip.label.unwrap().contains(family), "chip {i}");
     }
-    // The field is still free text.
-    click(&mut rt, "new-run-model-input");
-    assert_eq!(focused(&rt).as_deref(), Some("new-run-model-input"));
-    rt.key(key(Key::End));
-    type_text(&mut rt, "-x");
-    assert_eq!(rt.state.new_run.model.text, format!("{}-x", models[0]));
+    // A chip's press takes its model out; a row's puts one in.
+    click(&mut rt, "model-chip-1");
+    assert_eq!(rt.state.new_run.models.len(), 3);
+    assert!(!rt.state.new_run.has_model(&pack[1]));
+    click(&mut rt, "model-~deepseek/deepseek-flash-latest");
+    assert_eq!(rt.state.new_run.models.len(), 4);
+    assert_eq!(
+        trial_math(&rt),
+        "4 models \u{d7} 4 tasks \u{d7} k=1 = 16 trials \u{b7} docker"
+    );
+    // The launch carries every one of them, in one request.
+    let spec = rt.state.new_run.spec();
+    assert_eq!(spec.models.len(), 4);
+    assert!(
+        spec.models
+            .contains(&"~deepseek/deepseek-flash-latest".to_owned())
+    );
+    assert_eq!(
+        spec.expand("preview").unwrap().len(),
+        4,
+        "one variant a model"
+    );
+    let toasts = rt.state.ws.toasts.len();
+    click(&mut rt, "new-run-launch");
+    assert_eq!(rt.state.dialog, None);
+    assert_eq!(rt.state.ws.toasts.len(), toasts + 1);
+}
+
+#[test]
+fn the_model_browser_filters_ticks_and_takes_what_is_typed() {
+    let mut rt = sheet(View::Runs);
+    let all = rt.state.new_run.catalog.body.models.len();
+    let rows = |rt: &Rt| {
+        rt.elements()
+            .into_iter()
+            .filter(|e| !e.exiting && e.path.contains("/model-rows/") && e.role == "checkbox")
+            .count()
+    };
+    assert_eq!(rows(&rt), all);
+    click(&mut rt, "family-Anthropic");
+    assert_eq!(rows(&rt), 3);
+    click(&mut rt, "family-all");
+    assert_eq!(rows(&rt), all);
+
+    click(&mut rt, crate::overlays::MODEL_INPUT);
+    assert_eq!(focused(&rt).as_deref(), Some(crate::overlays::MODEL_INPUT));
+    type_text(&mut rt, "gemini");
+    assert_eq!(rows(&rt), 2);
+    // Enter ticks the top match; the filter stays for the next one.
+    rt.key(key(Key::Enter));
+    rt.frame(DT);
+    assert!(rt.state.new_run.has_model("google/gemini-3.5-pro"));
+    rt.key(key(Key::Down));
+    rt.frame(DT);
+    rt.key(key(Key::Enter));
+    rt.frame(DT);
+    assert!(rt.state.new_run.has_model("google/gemini-3.5-flash"));
+    assert_eq!(rt.state.new_run.models.len(), 3);
+    assert_eq!(
+        rt.state.dialog,
+        Some(Dialog::NewRun),
+        "Enter never launches"
+    );
+
+    // A provider/model nobody listed is added exactly as typed.
+    for _ in 0.."gemini".len() {
+        rt.key(key(Key::Backspace));
+    }
+    type_text(&mut rt, "openrouter/acme/new-9");
+    assert_eq!(rt.state.new_run.model_filter.text, "openrouter/acme/new-9");
+    assert!(says(&rt, "add as typed"));
+    rt.key(key(Key::Enter));
+    rt.frame(DT);
+    assert!(rt.state.new_run.has_model("openrouter/acme/new-9"));
+    assert!(rt.state.new_run.model_filter.text.is_empty());
+    rt.frame(DT);
+    assert_eq!(
+        focused(&rt).as_deref(),
+        Some(crate::overlays::MODEL_INPUT),
+        "the field keeps the keyboard for the next model"
+    );
+    assert!(
+        rt.state
+            .new_run
+            .command()
+            .contains("--model openrouter/acme/new-9 ")
+    );
+
     // The oracle takes no model and no mods: neither is offered.
-    click(&mut rt, "harness-4");
-    assert!(!shown(&rt, "model-chip-0") && !shown(&rt, "mod-0"));
+    click(&mut rt, "run-harness-oracle");
+    assert!(!shown(&rt, "pack-frontier") && !shown(&rt, "run-mod-none"));
+    assert!(!shown(&rt, crate::overlays::MODEL_INPUT));
+    assert!(says(&rt, "no model, no mods"));
+    assert_eq!(
+        trial_math(&rt),
+        "4 tasks \u{d7} k=1 = 4 trials \u{b7} docker"
+    );
+    assert!(rt.state.new_run.spec().models.is_empty());
+    // Coming back, the models chosen are still there.
+    click(&mut rt, "run-harness-opencode");
+    assert_eq!(rt.state.new_run.models.len(), 4);
+}
+
+#[test]
+fn harnesses_and_engines_say_what_cannot_run_without_alarm() {
+    let mut rt = sheet(View::Runs);
+    let label = |rt: &Rt, key: &str| found(rt, key).remove(0).label.unwrap_or_default();
+    // The chosen harness carries its version; one that is not installed is still a choice.
+    assert_eq!(label(&rt, "run-harness-opencode"), "opencode, 2.6.7");
+    click(&mut rt, "run-harness-pi");
+    assert_eq!(rt.state.new_run.harness, "pi");
+    // An engine nobody configured says so beside its name once chosen.
+    assert_eq!(label(&rt, "run-engine-ssh"), "ssh");
+    click(&mut rt, "run-engine-ssh");
+    assert_eq!(label(&rt, "run-engine-ssh"), "ssh, not configured");
+    assert!(trial_math(&rt).ends_with("\u{b7} ssh"));
 }
 
 #[test]
@@ -1664,8 +2048,11 @@ fn the_mod_stack_switches_and_custom_asks_for_its_path() {
     let mut rt = sheet(View::Runs);
     assert!(rt.state.new_run.command().contains(" --mod none "));
     assert!(!shown(&rt, "new-run-mod-input"));
-    click(&mut rt, "mod-1");
-    assert_eq!(rt.state.new_run.mods, 1);
+    // The command the sheet stands for is one of the rare options.
+    assert!(!shown(&rt, "new-run-command"));
+    click(&mut rt, "more-options");
+    click(&mut rt, "run-mod-dotagents");
+    assert_eq!(rt.state.new_run.mods, "dotagents");
     assert!(
         rt.state
             .new_run
@@ -1674,7 +2061,7 @@ fn the_mod_stack_switches_and_custom_asks_for_its_path() {
     );
     assert!(says(&rt, "--mod ~/Programming/dotagents"), "in the preview");
 
-    click(&mut rt, "mod-2");
+    click(&mut rt, "run-mod-custom");
     rt.settle_all();
     rt.frame(DT);
     assert!(shown(&rt, "new-run-mod-input"));
@@ -1693,7 +2080,7 @@ fn the_mod_stack_switches_and_custom_asks_for_its_path() {
     assert!(previews(&rt).contains(" --mod ./mods/lean --engine"));
     assert_eq!(previews(&rt), rt.state.new_run.command());
 
-    click(&mut rt, "mod-0");
+    click(&mut rt, "run-mod-none");
     assert!(!shown(&rt, "new-run-mod-input"));
     assert_eq!(rt.state.new_run.spec().mods, ["none"]);
     let toasts = rt.state.ws.toasts.len();
@@ -1716,8 +2103,9 @@ fn run_in_the_task_pane_opens_the_sheet_on_that_task_as_n_does() {
         rt.frame(DT);
         assert_eq!(rt.state.dialog, Some(Dialog::NewRun));
         assert_eq!(rt.state.new_run.targets(), std::slice::from_ref(&id));
-        assert!(says(rt, "1 task selected"));
-        assert!(previews(rt).starts_with(&format!("tb run {id} --harness")));
+        assert!(says(rt, "1 task"));
+        let cmd = rt.state.new_run.command();
+        assert!(cmd.starts_with(&format!("tb run {id} --harness")));
         assert!(barred(rt, &pick(&id)), "the list is on that task");
     }
     assert_eq!(state(&mouse), state(&keys));
@@ -1745,13 +2133,15 @@ fn run_in_the_task_pane_opens_the_sheet_on_that_task_as_n_does() {
 #[test]
 fn the_sheet_fits_the_window_without_scrolling_its_body() {
     for size in [WINDOW, (960.0, 640.0)] {
-        for custom in [false, true] {
+        for pack in [false, true] {
             let mut app = App::demo();
             app.view = View::Runs;
             let mut rt = runtime(app, size, true);
             rt.frame(0.0);
             type_keys(&mut rt, "n");
-            rt.update(|s, _| s.new_run.mods = if custom { 2 } else { 0 });
+            if pack {
+                rt.update(|s, _| s.new_run.toggle_pack("frontier"));
+            }
             rt.settle_all();
             rt.frame(DT);
             let edge = |key: &str| {
@@ -1760,18 +2150,19 @@ fn the_sheet_fits_the_window_without_scrolling_its_body() {
             };
             let (top, bottom) = edge("new-run-dialog");
             assert!(top >= 0.0 && bottom <= size.1, "{size:?}: {top}..{bottom}");
-            // The command and the footer are both on screen, whole.
-            let (_, cmd) = edge("new-run-command");
+            // One model or four, everything down to the rare options is on screen, whole.
             let (launch, _) = edge("new-run-launch");
-            assert!(
-                cmd < launch,
-                "{size:?} custom={custom}: {cmd} over {launch}"
-            );
+            let (_, more) = edge("more-options");
+            assert!(more <= launch, "{size:?} pack={pack}: {more} over {launch}");
             let (_, fields) = edge("new-run-fields");
-            assert!(
-                fields <= launch,
-                "{size:?} custom={custom}: the body is cut"
-            );
+            assert!(fields <= launch, "{size:?} pack={pack}: the body is cut");
+            for key in ["new-run-runtime", "model-chips", "new-run-k", "trial-count"] {
+                let e = found(&rt, key).remove(0);
+                assert!(
+                    e.visible[3] >= e.rect[3] - 0.5,
+                    "{size:?} pack={pack}: {key} is cut"
+                );
+            }
         }
     }
 }

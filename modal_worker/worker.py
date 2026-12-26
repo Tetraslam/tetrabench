@@ -1,4 +1,4 @@
-"""Public JSON in, detached Modal map, Tigris artifacts out.
+"""Public JSON in, detached Modal map, artifacts out.
 
 From the repo root: uv run --project modal_worker python -m modal_worker.cli submit -
 Example stdin: {"run_id":"r1","trials":[{"trial_id":"t1","harness":"custom",
@@ -8,7 +8,11 @@ All input is public, including argv and the UTF-8 workspace/tests/overlay file m
 Overlay paths and secret_files destinations are relative to the agent's HOME.
 Use secret_keys: ["OPENAI_API_KEY"] and secret_files: {"OPENAI_API_KEY": ".key"}
 for keys from Modal Secret tetrabench-agent. Never inline credentials in files or argv.
-Configure tetrabench-tigris (and local pull) with BUCKET_NAME and AWS credentials.
+
+Artifacts go to the Modal Volume tetrabench-runs, which needs no setup. To use Tigris
+instead, create the Modal Secret tetrabench-tigris with BUCKET_NAME and AWS credentials,
+export the same variables locally for pull, and deploy. TB_MODAL_STORAGE=volume|tigris
+overrides the choice.
 """
 
 import base64
@@ -35,9 +39,35 @@ PACKAGES = {
     "oracle": (None, None),
 }
 app = modal.App(APP)
+TIGRIS_SECRET = "tetrabench-tigris"
+VOLUME_ROOT = Path("/vol")
+
+
+def storage_mode(env):
+    mode = env.get("TB_MODAL_STORAGE")
+    if not mode:
+        keys = ("BUCKET_NAME", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY")
+        mode = "tigris" if all(env.get(k) for k in keys) else "volume"
+    if mode not in ("volume", "tigris"):
+        raise ValueError("TB_MODAL_STORAGE must be volume or tigris")
+    return mode
+
+
+STORAGE = storage_mode(os.environ)
 state = modal.Dict.from_name(APP, create_if_missing=True)
-storage = modal.Secret.from_name("tetrabench-tigris")
-controller = modal.Image.debian_slim(python_version="3.12").pip_install("boto3>=1.35")
+# Version 2 allows commits from hundreds of trials at once.
+volume = modal.Volume.from_name("tetrabench-runs", create_if_missing=True, version=2)
+artifacts = (
+    {"secrets": [modal.Secret.from_name(TIGRIS_SECRET)]}
+    if STORAGE == "tigris"
+    else {"volumes": {str(VOLUME_ROOT): volume}}
+)
+controller = (
+    modal.Image.debian_slim(python_version="3.12")
+    .pip_install("boto3>=1.35")
+    # Containers import this module again and must make the same choice as the deploy.
+    .env({"TB_MODAL_STORAGE": STORAGE})
+)
 base = (
     modal.Image.from_registry("node:22-bookworm-slim", add_python="3.12")
     .apt_install("git", "ca-certificates")
@@ -130,10 +160,23 @@ def s3():
     return boto3.client("s3", endpoint_url="https://t3.storage.dev", region_name="auto")
 
 
-def put(key, value):
-    if not isinstance(value, (bytes, str)):
-        value = json.dumps(value, allow_nan=False)
-    s3().put_object(Bucket=os.environ["BUCKET_NAME"], Key=key, Body=value)
+def save(files):
+    """Returns once every file is visible to pull."""
+    data = {
+        key: value if isinstance(value, (bytes, str)) else json.dumps(value, allow_nan=False)
+        for key, value in files.items()
+    }
+    if STORAGE == "tigris":
+        client = s3()
+        bucket = os.environ["BUCKET_NAME"]
+        with ThreadPoolExecutor(len(data)) as pool:
+            list(pool.map(lambda key: client.put_object(Bucket=bucket, Key=key, Body=data[key]), data))
+        return
+    for key, value in data.items():
+        path = VOLUME_ROOT / key
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(value.encode() if isinstance(value, str) else value)
+    volume.commit()
 
 
 def event(kind, **fields):
@@ -200,7 +243,7 @@ def phase(tags, image, payload, timeout, logs):
         sb.terminate(wait=True)
 
 
-@app.function(image=controller, secrets=[storage], timeout=86400)
+@app.function(image=controller, timeout=86400, **artifacts)
 def run_trial(t, run, images):
     tid = t["trial_id"]
     if state.get((run, "cancel")):
@@ -264,6 +307,7 @@ def run_trial(t, run, images):
         "agent": {"name": t["harness"], "version": PACKAGES[t["harness"]][1] or "custom"},
         "steps": [{"step_id": i, "source": "agent", "message": line} for i, line in enumerate(agent, 1)],
     }
+    prefix = f"runs/{run}/trials/{tid}/"
     files = {
         "agent.log": "".join(agent),
         "verifier.log": "".join(verifier),
@@ -271,24 +315,29 @@ def run_trial(t, run, images):
         "trajectory.atif.json": trajectory,
         "reward.json": reward,
     }
-    prefix = f"runs/{run}/trials/{tid}/"
-    s3()  # Initialize the shared client before starting upload threads.
-    with ThreadPoolExecutor(len(files)) as pool:
-        list(pool.map(lambda key: put(prefix + key, files[key]), files))
-    put(prefix + "trial.json", info)
+    save({prefix + name: value for name, value in files.items()})
+    # Saved separately because its presence marks the trial's artifacts as complete.
+    save({prefix + "trial.json": info})
     event("trial.finished", **info)
     return info
 
 
-@app.function(image=controller, secrets=[storage], timeout=86400)
+@app.function(image=controller, timeout=86400, **artifacts)
 def run_batch(spec):
     run = parse_spec(spec)["run_id"]
-    summary = {"run_id": run, "total": len(spec["trials"]), "completed": 0, "failed": 0, "status": "running"}
+    summary = {
+        "run_id": run,
+        "total": len(spec["trials"]),
+        "completed": 0,
+        "failed": 0,
+        "status": "running",
+        "storage": STORAGE,
+    }
     if not state.put(run, summary, skip_if_exists=True):
         raise ValueError("Duplicate run")
     event("run.started", **summary)
     try:
-        put(f"runs/{run}/run.json", spec)
+        save({f"runs/{run}/run.json": spec})
         harnesses = {"custom"} | {t["harness"] for t in spec["trials"] if PACKAGES[t["harness"]][0]}
 
         def build(h):
@@ -313,13 +362,13 @@ def run_batch(spec):
             if time.monotonic() >= next_update:
                 state[run] = summary
                 next_update = time.monotonic() + 0.25
-        put(f"runs/{run}/metrics.jsonl", "".join(metrics))
+        save({f"runs/{run}/metrics.jsonl": "".join(metrics)})
         summary["status"] = "failed" if summary["failed"] else "completed"
     except Exception as exc:
         summary.update(status="failed", error=type(exc).__name__)
     state[run] = summary
     summary = status.local(run)
-    put(f"runs/{run}/meta.json", summary)
+    save({f"runs/{run}/meta.json": summary})
     event("run.finished", **summary)
     return summary
 

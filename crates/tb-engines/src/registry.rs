@@ -30,9 +30,7 @@ impl Default for EngineConfig {
         };
         Self {
             ssh_host: env::var("TB_SSH_HOST").unwrap_or_default(),
-            plugin: env::var_os("TB_ENGINE_PLUGIN")
-                .unwrap_or_else(|| "tb-engine-plugin".into())
-                .into(),
+            plugin: env::var_os("TB_ENGINE_PLUGIN").unwrap_or_default().into(),
             plugin_args: vec![],
             harbor,
             harbor_args,
@@ -128,6 +126,18 @@ impl EngineRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn empty_ssh_host_needs_configuration() -> Result<()> {
+        let health = SshEngine::new("").health().await?;
+        let status: tb_core::EngineStatus = health.into();
+        assert!(!status.configured && !status.available);
+        assert_eq!(
+            status.error.as_deref(),
+            Some("Not configured — set TB_SSH_HOST=<user@host>")
+        );
+        Ok(())
+    }
 
     #[test]
     fn routing_preserves_shared_lifecycle() -> Result<()> {

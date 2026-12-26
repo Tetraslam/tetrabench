@@ -227,10 +227,16 @@ pub struct ExecOutput {
     pub duration_ms: u64,
 }
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct EngineHealth {
     pub kind: String,
+    #[serde(default = "default_true")]
+    pub configured: bool,
     pub available: bool,
     pub error: Option<String>,
     pub active: u64,
@@ -238,10 +244,25 @@ pub struct EngineHealth {
     pub capabilities: Vec<String>,
 }
 
+impl Default for EngineHealth {
+    fn default() -> Self {
+        Self {
+            kind: String::new(),
+            configured: true,
+            available: false,
+            error: None,
+            active: 0,
+            pool: None,
+            capabilities: vec![],
+        }
+    }
+}
+
 impl From<EngineHealth> for tb_core::EngineStatus {
     fn from(value: EngineHealth) -> Self {
         Self {
             kind: value.kind,
+            configured: value.configured,
             available: value.available,
             error: value.error,
             active: value.active,

@@ -97,6 +97,7 @@ impl Key {
             // Equal to Memory means no swap; zero keeps Docker's default.
             "MemorySwap": self.memory,
             "PidsLimit": 8192,
+            "Ulimits": [{"Name": "core", "Soft": 0, "Hard": 0}],
             "LogConfig": {"Type": "none"},
         });
         if self.gpus > 0 {
@@ -203,6 +204,22 @@ impl Drop for Container {
         if !*self.buried.get_mut() || self.reaper.has_failed(&self.id) {
             self.reaper.bury(&self.id);
         }
+    }
+}
+
+#[test]
+fn containers_disable_core_dumps_in_both_phases() {
+    for phase in [SandboxPhase::Agent, SandboxPhase::Verifier] {
+        let request = SandboxRequest {
+            phase,
+            network: NetworkPolicy::None,
+            ..Default::default()
+        };
+        let spec = Key::new(&request, "image".into()).unwrap().spec();
+        assert_eq!(
+            spec["HostConfig"]["Ulimits"],
+            json!([{"Name": "core", "Soft": 0, "Hard": 0}])
+        );
     }
 }
 

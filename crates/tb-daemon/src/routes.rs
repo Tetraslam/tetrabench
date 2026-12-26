@@ -4,6 +4,7 @@
 //! only through `RunLayout`, which validates them, and through [`files`], which refuses
 //! symlinks.
 
+mod catalog;
 mod engines;
 mod files;
 mod http;
@@ -58,6 +59,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/mine/sessions/{id}", get(mine::session))
         .route("/api/mine/draft", post(mine::draft))
         .route("/api/engines", get(engines::status))
+        .route("/api/engines/{kind}/probe", post(engines::probe))
+        .route("/api/catalog", get(catalog::get))
+        .layer(Extension(catalog::Cache::default()))
         .route("/api/events", get(events))
         .layer(Extension(tasks::Indexed::default()))
         .layer(Extension(telemetry))

@@ -24,7 +24,8 @@ use tb_core::{
     TrialRecord, TrialStatus, atomic_write_json, read_json,
 };
 use tb_engines::{
-    ModalBatch, ModalEngine, ModalHarness, ModalRunState, ModalStatus, ModalTrial, modal::MAX_BATCH,
+    ModalBatch, ModalEngine, ModalHarness, ModalRunState, ModalStatus, ModalTrial,
+    modal::{MAX_BATCH, NotDeployed},
 };
 use tb_harnesses::{HarnessRunContext, Provider, ResolvedModBundle, lookup, split_model};
 use tokio::task::spawn_blocking;
@@ -232,6 +233,11 @@ impl Batches<'_> {
         };
         match self.engine.dispatch_batch(&request).await {
             Ok(_) => self.follow(batch, START_LIMIT).await,
+            Err(error) if error.is::<NotDeployed>() => {
+                // Nothing was submitted, so a resume must not wait for this batch.
+                self.settle(&batch.id)?;
+                Err(error)
+            }
             Err(error) => {
                 // The request may have got through, so look for the batch before giving up.
                 tracing::warn!(batch = batch.id, "submission failed: {error:#}");
@@ -245,10 +251,7 @@ impl Batches<'_> {
                     Ok(Outcome::Settled) if !lost || job.token.is_cancelled() => {
                         Ok(Outcome::Settled)
                     }
-                    _ => Err(error.context(
-                        "is the worker deployed? \
-                         (uv run --project modal_worker python -m modal_worker.cli deploy)",
-                    )),
+                    _ => Err(error),
                 }
             }
         }
@@ -315,6 +318,7 @@ impl Batches<'_> {
                         _ => {}
                     }
                 }
+                Err(error) if error.is::<NotDeployed>() => return Err(error),
                 Err(error) => {
                     errors += 1;
                     tracing::warn!(batch = batch.id, errors, "Modal is unreachable: {error:#}");

@@ -8,20 +8,24 @@ use rune_ui::{
     ShortcutSheet, TextField, icons, interact, modal, ornament, surface,
 };
 
-use crate::app::{ATTEMPTS, App, Dialog, ENGINES};
+use crate::app::{ATTEMPTS, App, Dialog};
 use crate::data::TaskInfo;
-use crate::picker::{MODS, NewRun};
+use crate::picker::NewRun;
 use crate::ui;
 
 /// The new-run sheet's filter field, which has the keyboard when the sheet opens.
 pub const FILTER_INPUT: &str = "new-run-filter-input";
 /// The custom mod's path field.
 pub const MOD_INPUT: &str = "new-run-mod-input";
+/// The model filter, where a model is found or typed.
+pub const MODEL_INPUT: &str = "new-run-model-filter-input";
 /// The scrolling list of tasks in the new-run sheet.
 pub const PICK_ROWS: &str = "new-run-tasks";
+/// The scrolling list of models.
+pub const MODEL_ROWS: &str = "new-run-models";
 const PICK_H: f32 = 32.0;
-/// The sheet is two columns wide: what to run, and how.
-const SHEET_W: f32 = 1080.0;
+/// The sheet is two columns wide: what to run, and what runs it.
+const SHEET_W: f32 = 1120.0;
 /// Under this window width the two columns stand one over the other.
 const SHEET_SPLIT_W: f32 = 900.0;
 const CHIP_H: f32 = 26.0;
@@ -56,6 +60,16 @@ pub fn mount(s: &App, p: Paint, layer: &mut Vec<El>) {
     let panel = panel.on_key_preview(|s: &mut App, ev, tx| {
         if ev.key == Key::Escape {
             s.close_dialog(tx);
+            return true;
+        }
+        if s.dialog == Some(Dialog::NewRun)
+            && ev.mods.alt
+            && let Key::Text(t) = &ev.key
+            && let Some(at) = t.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+            && let Some(pack) = s.new_run.catalog.body.packs.get(at)
+        {
+            let id = pack.id.clone();
+            s.new_run.toggle_pack(&id);
             return true;
         }
         if s.dialog == Some(Dialog::NewRun) && ev.key == Key::Enter && (ev.mods.ctrl || ev.mods.cmd)
@@ -126,7 +140,7 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
             "Window",
             &[
                 (&["Ctrl", "K"], "Commands"),
-                (&["Ctrl", "B"], "Toggle sidebar"),
+                (&["Ctrl", "B"], "Sidebar or icon rail"),
                 (&[","], "Settings"),
                 (&["T"], "Dark or light"),
                 (&["["], "Prev theme outside 2 / 4"),
@@ -147,9 +161,10 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
         (
             "In the new-run sheet",
             &[
-                (&["\u{2191}", "\u{2193}"], "Move between tasks"),
+                (&["\u{2191}", "\u{2193}"], "Move between tasks or models"),
                 (&["Space"], "Toggle task"),
-                (&["\u{21b5}"], "Toggle task or add selector"),
+                (&["\u{21b5}"], "Toggle, or add what is typed"),
+                (&["Alt", "1\u{2013}9"], "Take a model pack"),
                 (&["Ctrl", "\u{21b5}"], "Launch run"),
             ],
         ),
@@ -246,18 +261,24 @@ pub const SHORTCUTS: [&[(&str, &[Binding])]; 3] = [
         (
             "Pareto",
             &[
-                (&["S"], "Log or linear cost"),
-                (&["O"], "Options"),
-                (&["Tab"], "Next chart"),
+                (&["Space"], "Show or hide model"),
+                (&["S"], "Next suite"),
+                (&["Shift", "S"], "Previous suite"),
+                (&["Y"], "Cycle Y axis"),
+                (&["X"], "Cycle X axis"),
+                (&["Shift", "L"], "Log or linear"),
+                (&["O"], "More options"),
+                (&["D"], "Diff vs neighbor"),
             ],
         ),
         (
             "Engines",
             &[
-                (&["I"], "Options"),
-                (&["O"], "Options"),
-                (&["Tab"], "Next action"),
-                (&["↵"], "Copy smoke test"),
+                (&["J", "K"], "Select engine"),
+                (&["↵"], "Run live probe"),
+                (&["P"], "Probe every engine"),
+                (&["C"], "Copy smoke command"),
+                (&["O"], "Polling options"),
             ],
         ),
         (
@@ -368,17 +389,49 @@ pub fn on_list_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx, typing: bool) -> boo
     true
 }
 
-/// How many task rows the sheet shows at once: fewer where the columns are stacked.
+/// The arrows and Enter in the model list. `typing` is the model filter having the keyboard.
+pub fn on_model_key(s: &mut App, ev: &KeyEvent, tx: &mut Tx, typing: bool) -> bool {
+    if ev.mods.ctrl || ev.mods.cmd || ev.mods.alt {
+        return false;
+    }
+    let by = match &ev.key {
+        Key::Up => -1,
+        Key::Down => 1,
+        Key::Enter => {
+            let taken = s.new_run.submit_model();
+            // A typed model clears the field, which would otherwise drop the keyboard.
+            if typing {
+                tx.focus_when_shown(MODEL_INPUT, false);
+            }
+            return taken;
+        }
+        Key::Text(t) if t == " " && !typing => return s.new_run.submit_model(),
+        _ => return false,
+    };
+    if let Some(id) = s.new_run.step_model(by) {
+        tx.instant();
+        tx.scroll_into_view_in(MODEL_ROWS, format!("model-{id}"));
+    }
+    true
+}
+
+/// How many task rows the sheet shows at once: fewer in a short window.
 fn pick_rows(s: &App) -> usize {
-    let (w, h) = s.win.get();
-    if studio::compact(s) {
-        2
-    } else if w < SHEET_SPLIT_W || h < 680. || (s.new_run.advanced && h < 880.) {
-        4
-    } else if h < 740. || s.new_run.advanced {
-        5
-    } else {
-        7
+    match s.win.get().1 {
+        h if h < 680. => 4,
+        h if h < 760. => 5,
+        h if h < 860. => 7,
+        _ => 8,
+    }
+}
+
+/// How many model rows show at once.
+fn model_rows(s: &App) -> usize {
+    match s.win.get().1 {
+        h if h < 680. => 3,
+        h if h < 760. => 4,
+        h if h < 860. => 5,
+        _ => 6,
     }
 }
 
@@ -672,47 +725,68 @@ fn choice(p: Paint, key: &str, label: &str, control: El) -> El {
         .child(control)
 }
 
+/// `4 tasks · systems-hard`: how many the run covers, and what was chosen to get there.
+fn selection_pill(s: &App, p: Paint) -> El {
+    let n = &s.new_run;
+    let (count, more) = n.count(&s.data);
+    let empty = n.targets().is_empty();
+    let copy = if empty {
+        "nothing selected".to_owned()
+    } else {
+        let tasks = match (count, more) {
+            (0, true) => "tasks pending".to_owned(),
+            (n, true) => format!("{n}+ tasks"),
+            (1, false) => "1 task".to_owned(),
+            (n, false) => format!("{n} tasks"),
+        };
+        let what = n.summary().replace('@', "");
+        // "2 tasks selected" would only repeat the count.
+        if what.ends_with(" selected") {
+            tasks
+        } else {
+            format!("{tasks} \u{b7} {what}")
+        }
+    };
+    row()
+        .key("new-run-pill")
+        .h(22.)
+        .px(8.)
+        .center_y()
+        .radius(p.round(11.))
+        .shrink()
+        .min_w(0.)
+        .border(
+            p.spec.border_width.max(1.),
+            mix_srgb(p.spec.border, p.faint(), 0.35),
+        )
+        .child(
+            text(copy)
+                .key("summary")
+                .font(ui::fig(p, 11.5))
+                .color(if empty { p.faint() } else { p.text() })
+                .truncate()
+                .min_w(0.)
+                .shrink(),
+        )
+}
+
 /// What to run: suites at a click, a filter, and the tasks to tick.
 fn task_picker(s: &App, p: Paint) -> El {
     let n = &s.new_run;
-    let (count, more) = n.count(&s.data);
-    let total = s.data.tasks.len();
-    let tally = match (total, more) {
-        (0, _) => String::new(),
-        (_, true) => format!("{count}+ of {total}"),
-        (_, false) => format!("{count} of {total}"),
-    };
     let mut head = row()
         .key("new-run-summary")
         .w_full()
+        .h(26.)
         .gap(10.0)
         .center_y()
         .child(ui::eyebrow(p, "Tasks"))
-        .child(
-            text(n.summary())
-                .key("summary")
-                .font(ui::fig(p, 11.5))
-                .color(if n.targets().is_empty() {
-                    p.faint()
-                } else {
-                    p.text()
-                })
-                .truncate()
-                .grow(1.0)
-                .shrink()
-                .min_w(0.0),
-        )
-        .child(
-            text(tally)
-                .key("tally")
-                .font(ui::fig(p, 11.5))
-                .color(p.muted())
-                .nowrap(),
-        );
+        .child(selection_pill(s, p))
+        .child(row().grow(1.0).min_w(0.0).child(ui::hrule(p)));
     if !n.targets().is_empty() {
         head = head.child(
             Button::new("Clear")
                 .key("clear-targets")
+                .tone(rune_ui::ButtonTone::Ghost)
                 .size(ButtonSize::Small)
                 .on_press_tx(|s: &mut App, tx| {
                     s.new_run.clear();
@@ -724,7 +798,7 @@ fn task_picker(s: &App, p: Paint) -> El {
     }
     col()
         .key("new-run-tasks-pane")
-        .gap(if studio::compact(s) { 4. } else { 10. })
+        .gap(if studio::compact(s) { 8. } else { 10. })
         .child(head)
         .child(suite_chips(s, p))
         .child(filter_field(s, p))
@@ -806,6 +880,52 @@ fn command(p: Paint, n: &NewRun) -> El {
     )
 }
 
+/// The one quiet toggle everything rare sits behind.
+fn more_toggle(s: &App, p: Paint) -> El {
+    let n = &s.new_run;
+    let applied = !n.advanced && n.has_advanced_options(&s.settings.defaults);
+    let note = if applied {
+        "options applied"
+    } else if n.advanced {
+        ""
+    } else {
+        "concurrency \u{b7} timeout \u{b7} name \u{b7} tags \u{b7} notify \u{b7} harness matrix \u{b7} mod ablation"
+    };
+    interact::focus_ring(ui::tactile(row(), p), p, 0.)
+        .focusable(true)
+        .keyboard_focus_only()
+        .key("more-options")
+        .role("button")
+        .label("More options")
+        .expanded(n.advanced)
+        .w_full()
+        .h(28.)
+        .gap(10.)
+        .center_y()
+        .radius(p.round(4.))
+        .on_press(|s: &mut App| s.new_run.advanced ^= true)
+        .child(
+            text(if n.advanced {
+                "\u{2212} Fewer options"
+            } else {
+                "+ More options"
+            })
+            .font(ui::sans(p, 12.5, 500.))
+            .color(p.text())
+            .nowrap(),
+        )
+        .child(
+            text(note)
+                .key("more-note")
+                .font(ui::fig(p, 11.))
+                .color(if applied { p.text() } else { p.faint() })
+                .truncate()
+                .shrink()
+                .min_w(0.),
+        )
+        .child(row().grow(1.0).min_w(0.0).child(ui::hrule(p)))
+}
+
 fn new_run(s: &App, p: Paint) -> El {
     let n = &s.new_run;
     let stacked = s.win.get().0 < SHEET_SPLIT_W;
@@ -814,89 +934,81 @@ fn new_run(s: &App, p: Paint) -> El {
         col()
             .key("new-run-panes")
             .w_full()
-            .gap(24.0)
+            .gap(20.0)
             .child(tasks.w_full())
             .child(settings.w_full())
     } else {
         row()
             .key("new-run-panes")
             .w_full()
-            .gap(28.0)
+            .gap(32.0)
             .items_start()
-            .child(tasks.grow(1.).flex_basis(0.0).min_w(0.0))
-            .child(settings.grow(1.0).flex_basis(0.0).min_w(0.0))
+            .child(tasks.grow(0.42).flex_basis(0.0).min_w(0.0))
+            .child(settings.grow(0.58).flex_basis(0.0).min_w(0.0))
     };
-    let fields = col()
+    let mut fields = col()
         .key("new-run-fields")
         .w_full()
         .px(p.m.row_px)
-        .child(panes);
+        .gap(if studio::compact(s) { 6. } else { 12. })
+        .child(panes)
+        .child(more_toggle(s, p));
+    if n.advanced {
+        fields = fields.child(studio::more(s, p, stacked));
+    }
+    let total = n.trial_total(&s.data);
     let summary = if s.offline() {
-        "Offline · reconnect to launch".into()
-    } else if !n.advanced && n.has_advanced_options(&s.settings.defaults) {
-        format!("{} · advanced options applied", n.trials(&s.data))
+        "Offline \u{b7} reconnect to launch".into()
     } else {
         n.trials(&s.data)
     };
     let mut lead = row()
-        .key("new-run-mode")
-        .gap(14.)
+        .key("launch-bar")
+        .gap(12.)
         .center_y()
-        .shrink()
-        .min_w(0.)
-        .child(
-            Segmented::new(
-                "run-mode",
-                &["Simple", "Advanced"],
-                Some(usize::from(n.advanced)),
-            )
-            .compact(true)
-            .label("Run controls")
-            .on_pick(|s: &mut App, i, _| s.new_run.advanced = i == 1)
-            .build(p),
-        )
+        .w_full()
         .child(
             text(summary)
                 .key("trial-count")
-                .font(ui::fig_strong(p, 12.))
+                .font(ui::fig_strong(p, 13.))
                 .color(p.text())
                 .wrap()
                 .min_w(0.)
                 .grow(1.)
                 .shrink(),
         )
-        .w_full()
         .child(
             Button::new("Cancel")
                 .key("new-run-cancel")
+                .shortcut_caps(&["Esc"])
                 .on_press_tx(App::close_dialog)
                 .build(p),
         );
     if !s.offline() {
+        let label = match total {
+            Some(1) => "Launch 1 trial".to_owned(),
+            Some(n) if n > 0 => format!("Launch {} trials", ui::thousands(n as u64)),
+            _ => "Launch".to_owned(),
+        };
         lead = lead.child(ui::primary(
             p,
-            Button::new(if s.is_demo() { "Preview run" } else { "Launch" })
+            Button::new(label)
                 .key("new-run-launch")
+                .shortcut_caps(&["Ctrl", "\u{21b5}"])
                 .on_press_tx(|s: &mut App, tx: &mut Tx| s.launch(tx)),
         ));
     }
-    let footer = col()
-        .key("launch-bar")
-        .w_full()
-        .gap(10.)
-        .child(command(p, n))
-        .child(lead);
     ModalPanel::new(
         "new-run-dialog",
         if s.is_demo() {
-            "New run · demo only"
+            "New run \u{b7} demo only"
         } else {
             "New run"
         },
         ModalWidth::Wide,
     )
     .body(fields)
-    .footer_lead(footer)
+    .footer_lead(lead)
     .build(p)
     .max_w(if stacked {
         ModalWidth::Wide.px()
@@ -958,17 +1070,55 @@ mod tests {
         press(&mut rt, Key::Down);
         press(&mut rt, Key::Text(" ".into()));
         assert!(!rt.state.new_run.all);
-        tab_to(&mut rt, "new-run-model-input");
-        tab_to(&mut rt, "model-chip-");
-        tab_to(&mut rt, "harness-");
-        tab_to(&mut rt, "engine-");
-        tab_to(&mut rt, "run-mode-0");
+        // Attempts: the presets answer the arrows, the figure takes a typed count.
+        tab_to(&mut rt, "attempts-");
         press(&mut rt, Key::Right);
+        assert_eq!(rt.state.new_run.spec().k, 3);
+        // A pack is one key: four models across four families.
+        tab_to(&mut rt, "pack-");
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.new_run.models.len(), 4);
+        tab_to(&mut rt, "model-chip-");
+        tab_to(&mut rt, MODEL_INPUT);
+        for c in "flash".chars() {
+            press(&mut rt, Key::Text(c.to_string()));
+        }
+        press(&mut rt, Key::Enter);
+        assert!(
+            rt.state
+                .new_run
+                .has_model("~deepseek/deepseek-flash-latest")
+        );
+        assert_eq!(rt.state.new_run.models.len(), 5);
+        tab_to(&mut rt, "family-");
+        tab_to(&mut rt, MODEL_ROWS);
+        press(&mut rt, Key::Down);
+        press(&mut rt, Key::Text(" ".into()));
+        assert_eq!(rt.state.new_run.models.len(), 6);
+        // Harness and engine: Tab in, arrows across, Enter to choose.
+        tab_to(&mut rt, "run-harness-");
+        press(&mut rt, Key::Right);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.new_run.harness, "claude-code");
+        tab_to(&mut rt, "run-engine-");
+        press(&mut rt, Key::Home);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.new_run.engine, "local-ns");
+        tab_to(&mut rt, "run-mod-");
+        tab_to(&mut rt, "more-options");
+        press(&mut rt, Key::Enter);
         assert!(rt.state.new_run.advanced);
         tab_to(&mut rt, "auto-j");
         press(&mut rt, Key::Enter);
         assert!(rt.state.new_run.auto);
         tab_to(&mut rt, "run-name-input");
+        // Alt and a digit takes a pack from anywhere in the sheet.
+        let mut pack: KeyEvent = Key::Text("2".into()).into();
+        pack.mods.alt = true;
+        rt.key(pack);
+        rt.frame(0.1);
+        let fast = rt.state.new_run.catalog.body.packs[1].models.clone();
+        assert_eq!(rt.state.new_run.models, fast);
         tab_to(&mut rt, "run-k");
         press(&mut rt, Key::Enter);
         press(&mut rt, Key::Text("7".into()));
@@ -1113,20 +1263,22 @@ mod tests {
                 };
                 for key in keys {
                     let [left, top, width, height] = rect(key);
+                    // The rare options are the one part of the sheet that may scroll.
+                    let fits = advanced || top + height <= y + h;
                     assert!(
-                        left >= x && top >= y && left + width <= x + w && top + height <= y + h,
+                        left >= x && top >= y && left + width <= x + w && fits,
                         "{size:?} {key} {:?} outside {:?}",
                         rect(key),
                         rect("modal-body")
                     );
                 }
                 if advanced {
-                    rt.click("run-mode-0");
+                    rt.click("more-options");
                     rt.frame(0.1);
                     assert!(rt.elements().iter().any(|e| {
                         e.text
                             .as_deref()
-                            .is_some_and(|t| t.contains("advanced options applied"))
+                            .is_some_and(|t| t.contains("options applied"))
                     }));
                     rt.settle_all();
                     rt.frame(0.1);
@@ -1187,12 +1339,7 @@ mod tests {
             rt.frame(0.1);
             rt.settle_all();
             rt.frame(0.1);
-            for key in [
-                "new-run-command",
-                "new-run-copy",
-                "new-run-launch",
-                "trial-count",
-            ] {
+            for key in ["new-run-launch", "new-run-cancel", "trial-count"] {
                 let rect = rt
                     .elements()
                     .into_iter()

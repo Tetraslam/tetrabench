@@ -586,6 +586,69 @@ async fn engines_report_measured_telemetry() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+async fn probes_run_and_reject_unknown_engines() -> Result<()> {
+    let f = Fixture::new().await?;
+    let probe = |kind: &str| f.client.post(format!("{}/engines/{kind}/probe", f.base));
+    let measured = probe("local-ns")
+        .send()
+        .await?
+        .error_for_status()?
+        .json::<EngineProbeResponse>()
+        .await?;
+    assert!(measured.ok && measured.error.is_none(), "{measured:?}");
+    assert_eq!(measured.kind, "local-ns");
+    assert_eq!(probe("unknown").send().await?.status(), 404);
+    Ok(())
+}
+
+#[tokio::test]
+async fn catalog_refresh_aggregates_finished_trials_without_query_values() -> Result<()> {
+    let f = Fixture::new().await?;
+    let old: CatalogResponse = f.get("/catalog").await?;
+    assert_eq!(old.defaults.harness, f.state.config.defaults.harness);
+    assert!(
+        old.harnesses
+            .iter()
+            .any(|h| h.id == "oracle" && h.available && !h.takes_model)
+    );
+    let run = RunRecord {
+        run_id: "catalog-run".into(),
+        ..Default::default()
+    };
+    f.state.db.upsert_run(&run)?;
+    let model = "test/model";
+    for (i, status) in [
+        TrialStatus::Passed,
+        TrialStatus::Failed,
+        TrialStatus::Preparing,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        f.state.db.upsert_trial(&TrialRecord {
+            trial_id: format!("trial-{i}"),
+            run_id: run.run_id.clone(),
+            model: model.into(),
+            status,
+            cost_usd: i as f64,
+            mod_name: "/tmp/example?set=private-value".into(),
+            ..Default::default()
+        })?;
+    }
+    let cached: CatalogResponse = f.get("/catalog").await?;
+    assert!(!cached.models.iter().any(|m| m.id == model));
+    let fresh: CatalogResponse = f.get("/catalog?refresh=1").await?;
+    let row = fresh.models.iter().find(|m| m.id == model).unwrap();
+    assert_eq!(
+        (row.runs, row.pass_rate, row.avg_cost_usd),
+        (1, Some(0.5), Some(0.5))
+    );
+    assert!(!row.ready);
+    assert!(!serde_json::to_string(&fresh)?.contains("private-value"));
+    Ok(())
+}
+
 #[test]
 fn startup_recovers_a_run_without_a_database() -> Result<()> {
     let dir = tempfile::tempdir()?;

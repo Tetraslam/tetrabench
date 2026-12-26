@@ -808,6 +808,37 @@ impl Db {
         })
     }
 
+    /// Distinct models, most recently used first. Rates are per finished trial.
+    pub(crate) fn catalog_history(&self) -> Result<(Vec<tb_core::CatalogModel>, Vec<String>)> {
+        self.read(|tx| {
+            let mut query = tx.prepare_cached(
+                "SELECT model, count(DISTINCT run_id),
+                        avg(passed) FILTER (WHERE finished),
+                        avg(cost_usd) FILTER (WHERE finished)
+                 FROM trials WHERE model <> '' GROUP BY model
+                 ORDER BY max(started_at) DESC, max(trial_key) DESC",
+            )?;
+            let models = query
+                .query_map([], |row| {
+                    Ok(tb_core::CatalogModel {
+                        id: row.get(0)?,
+                        runs: row.get(1)?,
+                        pass_rate: row.get(2)?,
+                        avg_cost_usd: row.get(3)?,
+                        source: "history".into(),
+                        ..Default::default()
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut query =
+                tx.prepare_cached("SELECT DISTINCT mod_name FROM trials WHERE mod_name <> ''")?;
+            let mods = query
+                .query_map([], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((models, mods))
+        })
+    }
+
     /// Finished trials among the `limit` most recently added ones.
     pub fn recent_timings(&self, limit: usize) -> Result<Vec<Timing>> {
         self.read(|tx| {

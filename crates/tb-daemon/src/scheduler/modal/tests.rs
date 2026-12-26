@@ -146,8 +146,8 @@ struct Worker {
     submissions: usize,
     /// Never finish on their own.
     hang: bool,
-    /// Reject submissions, as when the app is not deployed.
-    down: bool,
+    /// Reject submissions with this error.
+    down: Option<&'static str>,
     build_failed: bool,
 }
 
@@ -162,8 +162,8 @@ impl Fake {
         let arg = |index: usize| args[index].to_str().unwrap().to_owned();
         if arg(0) == "submit" {
             worker.submissions += 1;
-            if worker.down {
-                return serde_json::json!({"error": "NotFoundError"});
+            if let Some(error) = worker.down {
+                return serde_json::json!({"error": error});
             }
             let batch: ModalBatch = serde_json::from_slice(stdin).unwrap();
             let id = batch.run_id.clone();
@@ -385,7 +385,7 @@ async fn a_lost_submission_fails_the_trials_and_poisons_the_batch() {
     let (state, job, pending) = open(dir.path());
     let fake = Fake::default();
     let engine = ModalEngine::new(fake.clone());
-    locked(&fake.0).down = true;
+    locked(&fake.0).down = Some("ConnectionError");
     assert!(drive(&job, &engine, pending).await.unwrap() == Outcome::Settled);
     assert_eq!(job.close().unwrap().status, RunStatus::Failed);
     // A late start would spend money on results nobody reads.
@@ -393,6 +393,29 @@ async fn a_lost_submission_fails_the_trials_and_poisons_the_batch() {
     let trials = state.db.trials("r1", &Default::default()).unwrap();
     assert!(trials.iter().all(|trial| {
         trial.status == TrialStatus::Errored
-            && trial.error.as_ref().unwrap().contains("NotFoundError")
+            && trial.error.as_ref().unwrap().contains("ConnectionError")
+    }));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_missing_app_fails_at_once_and_leaves_nothing_to_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let (state, job, pending) = open(dir.path());
+    let fake = Fake::default();
+    let engine = ModalEngine::new(fake.clone());
+    locked(&fake.0).down = Some("NotFoundError");
+    assert!(drive(&job, &engine, pending).await.unwrap() == Outcome::Settled);
+    assert_eq!(job.close().unwrap().status, RunStatus::Failed);
+    assert_eq!(locked(&fake.0).submissions, 1);
+    assert!(locked(&fake.0).cancelled.is_empty());
+    assert!(ledger(&job).batches.iter().all(|batch| batch.settled));
+    let trials = state.db.trials("r1", &Default::default()).unwrap();
+    assert!(trials.iter().all(|trial| {
+        trial.status == TrialStatus::Errored
+            && trial
+                .error
+                .as_ref()
+                .unwrap()
+                .contains("modal_worker.cli deploy")
     }));
 }

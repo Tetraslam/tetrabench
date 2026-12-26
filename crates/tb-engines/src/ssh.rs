@@ -79,6 +79,9 @@ discard() {
 /// Builds the local process that runs `remote` through the remote login shell, over the
 /// numbered shared connection.
 trait Transport: Send + Sync {
+    fn configured(&self) -> bool {
+        true
+    }
     fn command(&self, remote: &str, tty: bool, connection: usize) -> Result<Command>;
 }
 
@@ -90,6 +93,9 @@ struct OpenSsh {
 }
 
 impl Transport for OpenSsh {
+    fn configured(&self) -> bool {
+        !self.host.trim().is_empty()
+    }
     fn command(&self, remote: &str, tty: bool, connection: usize) -> Result<Command> {
         ensure!(
             !self.host.is_empty()
@@ -414,8 +420,16 @@ impl SandboxEngine for SshEngine {
     }
 
     async fn health(&self) -> Result<EngineHealth> {
+        if !self.core.transport.configured() {
+            return Ok(EngineHealth {
+                kind: self.kind().into(),
+                configured: false,
+                error: Some("Not configured — set TB_SSH_HOST=<user@host>".into()),
+                ..Default::default()
+            });
+        }
         let script = "for t in tar grep cut env; do command -v $t >/dev/null || { echo \"missing $t\" >&2; exit 1; }; done\n\
-                      [ -r /proc/self/environ ] || { echo 'remote host has no Linux /proc' >&2; exit 1; }";
+                      [ -r /proc/self/environ ] || { echo 'remote host has no Linux /proc' >&2; exit 1; }\ntrue";
         let error = self
             .core
             .control(&format!("exec sh -c {}", quote(script)), b"")
@@ -424,6 +438,7 @@ impl SandboxEngine for SshEngine {
             .map(|e| format!("{e:#}"));
         Ok(EngineHealth {
             kind: self.kind().into(),
+            configured: true,
             available: error.is_none(),
             error,
             active: self.core.active().len() as u64,

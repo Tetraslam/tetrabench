@@ -19,6 +19,21 @@ use std::{
 };
 use tokio::{io::AsyncWriteExt, process::Command};
 
+/// The worker app does not exist in the active Modal environment. Retrying cannot help.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NotDeployed;
+
+impl std::fmt::Display for NotDeployed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "Modal worker \"tetrabench-worker\" is not deployed — run: \
+             uv run --project modal_worker python -m modal_worker.cli deploy",
+        )
+    }
+}
+
+impl std::error::Error for NotDeployed {}
+
 /// Most trials accepted in one submission.
 pub const MAX_BATCH: usize = 500;
 
@@ -232,7 +247,8 @@ pub trait ModalTransport: Send + Sync {
 }
 
 /// Runs `uv run --project modal_worker python -m modal_worker.cli` from the repo root.
-/// `pull` inherits `BUCKET_NAME` and the AWS credentials from this process.
+/// `pull` reads the Modal Volume, or for runs stored in Tigris, inherits `BUCKET_NAME` and
+/// the AWS credentials from this process.
 #[derive(Clone, Debug)]
 pub struct ModalCli {
     root: PathBuf,
@@ -361,7 +377,12 @@ impl ModalEngine {
         let sent: ModalSubmission = self
             .request("submit", vec!["-".into()], spec, 300)
             .await
-            .context("the batch may still have been submitted; check its status")?;
+            .map_err(|error| {
+                if error.is::<NotDeployed>() {
+                    return error;
+                }
+                error.context("the batch may still have been submitted; check its status")
+            })?;
         ensure!(
             sent.run_id == batch.run_id,
             "Modal worker answered for another run"
@@ -403,6 +424,24 @@ impl ModalEngine {
         Ok(deployed.app)
     }
 
+    /// Asks Modal whether the worker app is deployed, without starting a container.
+    pub async fn probe(&self) -> Result<()> {
+        #[derive(Deserialize)]
+        struct Health {
+            deployed: bool,
+            #[serde(default)]
+            reason: Option<String>,
+        }
+        // The first call may also have to create the worker's virtual environment.
+        let health: Health = self.request("health", vec![], Vec::new(), 60).await?;
+        ensure!(
+            health.deployed,
+            "Modal worker is unavailable: {}",
+            health.reason.as_deref().unwrap_or("unknown")
+        );
+        Ok(())
+    }
+
     async fn run_status(&self, op: &str, run_id: &str, secs: u64) -> Result<ModalStatus> {
         check_id(run_id)?;
         let status: ModalStatus = self
@@ -435,6 +474,10 @@ impl ModalEngine {
         // A failed run's summary also has `error` and exits 1, but it is a valid status.
         if value.get("status").is_none() {
             if let Some(error) = value.get("error") {
+                // Only these look up the deployed app, and nothing else in them.
+                if error == "NotFoundError" && matches!(op, "submit" | "status" | "cancel") {
+                    return Err(NotDeployed.into());
+                }
                 bail!("modal {op} failed: {}", error.as_str().unwrap_or("unknown"));
             }
             ensure!(reply.success, "modal {op}: worker exited with an error");
@@ -449,13 +492,14 @@ impl SandboxEngine for ModalEngine {
         "modal"
     }
 
-    /// Local check only: Modal credentials and the deployed app are not verified, and
+    /// Local check only: [`Self::probe`] verifies the credentials and the deployed app.
     /// `active` stays 0 because sandboxes are tracked remotely.
     async fn health(&self) -> Result<EngineHealth> {
         let error = self.transport.check().await.err();
         Ok(EngineHealth {
             kind: self.kind().into(),
             available: error.is_none(),
+            configured: true,
             error: error.map(|e| format!("{e:#}")),
             capabilities: vec!["detached-batch".into()],
             ..Default::default()
@@ -660,6 +704,33 @@ mod tests {
         let error = broken.dispatch_batch(&batch(1)).await.unwrap_err();
         assert!(format!("{error:#}").contains("may still have been submitted"));
         assert!(!broken.health().await.unwrap().available);
+    }
+
+    #[tokio::test]
+    async fn a_missing_app_is_a_typed_error() {
+        let engine = Fake::new(false, json!({"error": "NotFoundError"})).engine();
+        for error in [
+            engine.dispatch_batch(&batch(1)).await.unwrap_err(),
+            engine.status("r1").await.unwrap_err(),
+            engine.cancel("r1").await.unwrap_err(),
+        ] {
+            assert!(error.is::<NotDeployed>());
+            assert!(format!("{error:#}").ends_with("modal_worker.cli deploy"));
+        }
+        // Elsewhere something other than the app is missing.
+        let error = engine.pull("r1", Path::new("runs")).await.unwrap_err();
+        assert!(!error.is::<NotDeployed>());
+        assert!(!engine.deploy().await.unwrap_err().is::<NotDeployed>());
+    }
+
+    #[tokio::test]
+    async fn probe_reports_the_reason() {
+        let fake = Fake::new(true, json!({"deployed": true, "app": "tetrabench-worker"}));
+        fake.engine().probe().await.unwrap();
+        assert_eq!(fake.calls()[0].0, ["health"]);
+        let reply = json!({"deployed": false, "app": "tetrabench-worker", "reason": "AuthError"});
+        let error = Fake::new(true, reply).engine().probe().await.unwrap_err();
+        assert!(error.to_string().contains("AuthError"));
     }
 
     #[tokio::test]

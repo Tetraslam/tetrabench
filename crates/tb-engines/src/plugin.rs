@@ -81,6 +81,7 @@ type Registry = Arc<Mutex<HashMap<String, Active>>>;
 /// on the next `health` or `prepare` if it exits.
 pub struct PluginEngine {
     program: PathBuf,
+    fallback: bool,
     args: Vec<String>,
     harbor: bool,
     connection: tokio::sync::Mutex<Option<Arc<Connection>>>,
@@ -89,8 +90,15 @@ pub struct PluginEngine {
 
 impl PluginEngine {
     pub fn new(program: impl Into<PathBuf>, args: Vec<String>) -> Self {
+        let program = program.into();
+        let fallback = program.as_os_str().is_empty();
         Self {
-            program: program.into(),
+            program: if fallback {
+                "tb-engine-plugin".into()
+            } else {
+                program
+            },
+            fallback,
             args,
             harbor: false,
             connection: tokio::sync::Mutex::new(None),
@@ -156,12 +164,24 @@ impl SandboxEngine for PluginEngine {
             let connection = self.connect().await?;
             self.query_health(&connection).await
         };
-        Ok(health.await.unwrap_or_else(|error| EngineHealth {
-            kind: self.kind().into(),
-            available: false,
-            error: Some(format!("{error:#}")),
-            active: lock(&self.active).len() as u64,
-            ..EngineHealth::default()
+        Ok(health.await.unwrap_or_else(|error| {
+            let missing = self.fallback
+                && !self.harbor
+                && error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            EngineHealth {
+                kind: self.kind().into(),
+                configured: !missing,
+                available: false,
+                error: Some(if missing {
+                    "Not configured — set TB_ENGINE_PLUGIN=<path>".into()
+                } else {
+                    format!("{error:#}")
+                }),
+                active: lock(&self.active).len() as u64,
+                ..EngineHealth::default()
+            }
         }))
     }
 
@@ -1062,12 +1082,22 @@ os._exit(0)
     #[tokio::test]
     async fn health_reports_failures() {
         let missing = PluginEngine::new("/nonexistent/plugin", Vec::new());
-        assert!(!missing.health().await.unwrap().available);
+        let health = missing.health().await.unwrap();
+        assert!(!health.available && health.configured);
+        let mut fallback = PluginEngine::new("", Vec::new());
+        fallback.program = "/nonexistent/plugin".into();
+        let health = fallback.health().await.unwrap();
+        assert!(!health.available && !health.configured);
+        assert_eq!(
+            health.error.as_deref(),
+            Some("Not configured — set TB_ENGINE_PLUGIN=<path>")
+        );
         let sick = Fixture::new("sick").engine.health().await.unwrap();
         assert!(sick.error.unwrap().contains("no daemon"));
 
         let mut fixture = Fixture::new("harbor");
         let health = fixture.engine.health().await.unwrap();
+        assert!(health.configured);
         assert_eq!((health.kind.as_str(), health.available), ("harbor", true));
         // A plain plugin must not pass as a Harbor bridge.
         *fixture.engine.args.last_mut().unwrap() = "ok".into();

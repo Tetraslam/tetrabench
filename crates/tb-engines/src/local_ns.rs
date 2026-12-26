@@ -174,6 +174,7 @@ impl SandboxEngine for LocalNsEngine {
             .count();
         Ok(EngineHealth {
             kind: KIND.into(),
+            configured: true,
             available: true,
             error: error.map(|error| format!("running without isolation: {error}")),
             active: active as u64,
@@ -344,7 +345,13 @@ impl Sandbox {
             dir,
             workdir,
             env,
-            limits: request.resources,
+            limits: ResourceLimits {
+                memory_mb: match request.phase {
+                    crate::SandboxPhase::Agent => None,
+                    crate::SandboxPhase::Verifier => request.resources.memory_mb,
+                },
+                ..request.resources
+            },
             isolate_network: request.network != NetworkPolicy::Public,
             mounts,
             task: request.task,

@@ -401,7 +401,7 @@ pub fn panel(s: &App, p: Paint) -> El {
             p,
             "settings-axis",
             "X axis",
-            &["Cost/task", "Total cost", "Median wall", "Tokens/task"],
+            &["Cost/task", "Wall time", "Tokens"],
             s.pareto.x_axis,
             |s, i| {
                 s.pareto.x_axis = i;

@@ -4,8 +4,8 @@
 use std::collections::BTreeMap;
 
 use tb_core::{
-    AtifStep, DbStats, GateResult, MineSessionSummary, RunStatus, StepKind, TrialRecord,
-    TrialStatus, pass_at_k, pass_pow_k, wilson_ci_95,
+    AtifStep, CatalogResponse, DbStats, EngineProbeResponse, GateResult, MineSessionSummary,
+    RunStatus, StepKind, TrialRecord, TrialStatus, pass_at_k, pass_pow_k, wilson_ci_95,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -16,6 +16,39 @@ pub struct Dataset {
     pub tasks: Vec<TaskInfo>,
     pub sessions: Vec<MineSession>,
     pub engines: Engines,
+}
+
+/// What the daemon can launch right now: `/api/catalog`, and whether it has answered. The
+/// new-run sheet owns the one copy.
+#[derive(Clone, Debug, Default)]
+pub struct Catalog {
+    pub body: CatalogResponse,
+    /// The daemon has answered at least once; before that the sheet works from run history.
+    pub loaded: bool,
+    /// A fetch is out.
+    pub loading: bool,
+    /// Why the latest fetch failed; `body` is then the older answer.
+    pub fault: Option<String>,
+}
+
+/// A live smoke test of one engine: asked for, or answered.
+#[derive(Clone, Debug)]
+pub enum Probe {
+    Running,
+    Done(EngineProbeResponse),
+    /// The request itself failed, so the engine was never tried.
+    Unreached(String),
+}
+
+impl Probe {
+    pub fn running(&self) -> bool {
+        matches!(self, Self::Running)
+    }
+
+    /// The engine was tried and failed.
+    pub fn failed(&self) -> bool {
+        matches!(self, Self::Done(r) if !r.ok) || matches!(self, Self::Unreached(_))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -400,38 +433,6 @@ impl<T> From<T> for Reading<T> {
     }
 }
 
-/// Recent samples of one reading, oldest first. NaN marks a stretch with nothing to measure.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct History {
-    pub samples: Vec<f32>,
-    /// The daemon kept these; otherwise they are what this window saw, one per poll.
-    pub from_daemon: bool,
-}
-
-impl History {
-    pub const CAP: usize = 48;
-
-    /// Samples that measured something.
-    pub fn measured(&self) -> usize {
-        self.samples.iter().filter(|v| v.is_finite()).count()
-    }
-
-    /// Takes the daemon's own series when it sends one, else appends this poll's sample.
-    pub fn record(&mut self, series: Option<Vec<f32>>, sample: Option<f32>) {
-        if let Some(series) = series {
-            self.samples = series;
-            self.from_daemon = true;
-        } else {
-            if std::mem::take(&mut self.from_daemon) {
-                self.samples.clear();
-            }
-            self.samples.extend(sample);
-        }
-        let over = self.samples.len().saturating_sub(Self::CAP);
-        self.samples.drain(..over);
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Slot {
     /// Checked out by a trial.
@@ -448,11 +449,7 @@ pub enum Slot {
 pub struct Sandbox {
     pub id: String,
     pub task: String,
-    pub run: Option<String>,
-    pub state: Option<String>,
     pub age_secs: Option<u64>,
-    pub cpu: Option<f32>,
-    pub region: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -467,9 +464,11 @@ pub struct Layer {
     pub built_unix: Option<i64>,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct EngineRow {
     pub kind: String,
+    /// Set up to be used at all. An optional backend nobody configured is not a fault.
+    pub configured: bool,
     pub available: bool,
     /// Why it is down, or what it does without; empty when all is well.
     pub note: String,
@@ -479,13 +478,30 @@ pub struct EngineRow {
     pub p99_ms: Reading<f32>,
 }
 
+impl Default for EngineRow {
+    fn default() -> Self {
+        Self {
+            kind: String::new(),
+            configured: true,
+            available: false,
+            note: String::new(),
+            active: 0,
+            p50_ms: Reading::Absent,
+            p99_ms: Reading::Absent,
+        }
+    }
+}
+
 /// What an engine is good for right now. Everything that says or counts it asks here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EngineState {
     Ready,
     /// Usable, without something it should have; the note says what.
     Degraded,
+    /// Configured and broken: the only state that is a fault.
     Down,
+    /// Optional and never set up.
+    Unconfigured,
 }
 
 impl EngineState {
@@ -494,12 +510,16 @@ impl EngineState {
             Self::Ready => "ready",
             Self::Degraded => "degraded",
             Self::Down => "down",
+            Self::Unconfigured => "not configured",
         }
     }
 }
 
 impl EngineRow {
     pub fn state(&self) -> EngineState {
+        if !self.configured && !self.available {
+            return EngineState::Unconfigured;
+        }
         match (self.available, self.note.is_empty()) {
             (false, _) => EngineState::Down,
             (true, false) => EngineState::Degraded,
@@ -526,12 +546,13 @@ pub struct Engines {
     pub events_per_sec: Reading<f32>,
     pub search_p99_ms: Reading<f32>,
     pub rows: Vec<EngineRow>,
+    /// The latest live probe of each engine, by kind.
+    pub probes: BTreeMap<String, Probe>,
     /// Docker's containers: those checked out, then the warm pool's slots.
     pub pool: Vec<Slot>,
     pub pool_hit_rate: Reading<f32>,
     /// Checkouts since the daemon started that found a warm container, of how many.
     pub pool_checkouts: Reading<(u64, u64)>,
-    pub pool_hits: History,
     /// Passed oracle trials on Docker, cold starts included.
     pub oracle_p50_ms: Reading<f32>,
     pub ns_isolated: Reading<bool>,
@@ -543,7 +564,6 @@ pub struct Engines {
     pub ns_snapshots: Reading<u64>,
     pub ns_free_bytes: Reading<u64>,
     pub ns_spawn_p50_ms: Reading<f32>,
-    pub ns_spawns: History,
     pub sandboxes: Option<Vec<Sandbox>>,
     /// `None` until an upload has reached storage or failed to.
     pub tigris_healthy: Option<bool>,
@@ -552,8 +572,6 @@ pub struct Engines {
     pub pending_uploads: u64,
     /// Uploaded since the daemon started.
     pub synced_bytes: Reading<u64>,
-    /// Upload queue depth.
-    pub queue: History,
     pub layers: Option<Vec<Layer>>,
 }
 

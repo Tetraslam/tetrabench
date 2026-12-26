@@ -145,7 +145,7 @@ pub fn items(s: &App) -> Vec<PaletteItem> {
             .icon(&icons::SLIDERS)
             .keys(&[","])
             .aliases(&["preferences", "defaults", "connection"]),
-        PaletteItem::new("sidebar", "Hide or show the sidebar", "Window")
+        PaletteItem::new("sidebar", "Collapse or expand the sidebar", "Window")
             .icon(&icons::LAYOUT_LEFT)
             .keys(&["Ctrl", "B"]),
         PaletteItem::new("shortcuts", "Show every key", "Window")

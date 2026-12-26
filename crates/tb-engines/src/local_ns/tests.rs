@@ -353,9 +353,24 @@ async fn dropping_the_future_or_handle_kills_everything() {
 }
 
 #[tokio::test]
+async fn agent_allows_jit_reservations_but_disables_core_dumps() {
+    let fixture = Fixture::new();
+    let mut request = fixture.request();
+    request.resources.memory_mb = Some(512);
+    let sandbox = fixture.engine.prepare(request).await.unwrap();
+    assert_eq!(
+        sh(sandbox.as_ref(), "ulimit -d; ulimit -c").await.1,
+        "unlimited\n0\n"
+    );
+    sandbox.destroy().await.unwrap();
+}
+
+#[tokio::test]
 async fn setup_requirements_and_limits_apply() {
     let fixture = Fixture::new();
     let mut request = fixture.request();
+    request.phase = SandboxPhase::Verifier;
+    request.network = NetworkPolicy::None;
     request.resources.cpu = Some(1.0);
     request.resources.memory_mb = Some(256);
     let spec = request.task.config.local_ns.as_mut().unwrap();

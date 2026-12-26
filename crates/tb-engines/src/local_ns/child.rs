@@ -228,6 +228,8 @@ unsafe fn become_command(plan: &Plan) -> io::Result<()> {
                 Step::Limits,
             )?;
         }
+        // Verifiers only: DATA charges anonymous virtual reservations, including
+        // the large, mostly untouched address ranges JIT agents need at startup.
         if let Some(bytes) = plan.memory_bytes {
             set_limit(libc::RLIMIT_DATA, bytes)?;
         }
