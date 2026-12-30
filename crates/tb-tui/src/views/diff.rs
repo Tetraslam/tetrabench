@@ -3,7 +3,8 @@ use crate::app::{Line, State};
 use crate::{charts, labels};
 use opentui::prelude::KeyEvent;
 use tb_core::{
-    Interval, RunDiff, TaskOutcome, TrialRecord, TrialStatus, paired_bootstrap_diff_with_level,
+    Interval, RunDiff, TaskOutcome, TrialRecord, TrialStatus, Verdict,
+    paired_bootstrap_diff_with_level,
 };
 
 #[derive(Default)]
@@ -24,6 +25,8 @@ struct Summary {
     delta: f64,
     ci: Interval,
     p: f64,
+    /// Pass-rate verdict at the chosen level; cost and wall time have none.
+    verdict: Option<Verdict>,
 }
 
 #[derive(Default, Copy, Clone, PartialEq)]
@@ -135,6 +138,7 @@ pub(crate) fn compute(s: &State) -> RunDiff {
         delta: b.delta,
         ci: b.ci95,
         p: b.p_value,
+        verdict: (o.metric == Metric::Pass).then(|| b.verdict(level as f64 / 100.)),
     });
     d
 }
@@ -431,11 +435,14 @@ pub(crate) fn render(s: &State, width: usize, height: usize) -> Vec<Line> {
         ],
         vec![(
             format!(
-                "{metric}  {}% bootstrap CI [{}, {}] {unit}   sign-flip p={:.4}",
+                "{metric}  {}% bootstrap CI [{}, {}] {unit}   sign-flip p={:.4}{}",
                 LEVELS[o.level],
                 signed(scale * summary.ci.low, prec),
                 signed(scale * summary.ci.high, prec),
-                summary.p
+                summary.p,
+                summary
+                    .verdict
+                    .map_or(String::new(), |v| format!("   {}", v.as_str()))
             ),
             p.muted,
         )],
@@ -717,6 +724,12 @@ mod tests {
                 if metric == Metric::Pass {
                     assert!(text.contains("3/3 → 2/3"));
                 }
+                // Two of eight tasks dipping is noise, and only pass rate gets a verdict.
+                assert_eq!(
+                    text.contains("inconclusive"),
+                    metric == Metric::Pass,
+                    "{text}"
+                );
             }
         }
         s.unchanged = true;

@@ -126,6 +126,9 @@ pub struct LogsQuery {
 pub struct DiffQuery {
     pub a: String,
     pub b: String,
+    /// Interval level for the pass-rate delta and verdict, from 0.5 to 0.999. Defaults to 0.95.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence: Option<f64>,
 }
 pub type DiffResponse = RunDiff;
 #[derive(Debug, Clone, Serialize, Deserialize)]

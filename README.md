@@ -35,7 +35,7 @@ Measured on this Rust 2024 release build:
 
 `tbd` serves HTTP + SSE over `127.0.0.1:4740` and `$XDG_RUNTIME_DIR/tetrabench.sock`, backed by SQLite WAL + FTS5. Every surface reads the same API, and `tb` also operates offline directly on local run directories.
 
-- **`tb` / `tetrabench` CLI**: full `--json` parity, offline direct-directory mode, Cartesian sweeps (`--matrix`), ablations (`tb ablate`), paired bootstrap comparison (`tb diff`), failure clustering (`tb failures`), ATIF inspection (`tb trace`), read-only SQL (`tb sql`), interactive sandbox shells (`tb task shell`), and session mining (`tb mine`).
+- **`tb` / `tetrabench` CLI**: full `--json` parity, offline direct-directory mode, Cartesian sweeps (`--matrix`), ablations (`tb ablate`), paired bootstrap comparison of runs or models with an improved/regressed/inconclusive verdict and a CI gate (`tb diff --fail-on-regression`), failure clustering (`tb failures`), ATIF inspection (`tb trace`), read-only SQL (`tb sql`), interactive sandbox shells (`tb task shell`), and session mining (`tb mine`).
 - **`tb-app` desktop cockpit**: native GPU app built on Rune and `rune-ui` with six keyboard-first views (Runs & Matrix, Trajectory Inspector, Pareto & Analytics, Diff Lab, Tasks & Mine, Engines).
 - **`tb tui` terminal cockpit**: native OpenTUI (`0.9.17`) cockpit with Retina Kitty graphics charts and Braille fallback.
 - **Agent ecosystem**: OpenCode V2 sidebar plugin ([`plugins/opencode`](plugins/opencode)), agent skill ([`skill/tetrabench/SKILL.md`](skill/tetrabench/SKILL.md)), `eventsd` wake-on-finish events, `runs`-compatible `metrics.jsonl` / `config.json` / `meta.json`, `opa` runtime secret resolution, and optional `ntfy` completion alerts (`--notify`).
@@ -134,6 +134,9 @@ tb task check ./benchmarks/systems-hard/authority-fencing-v2
 # Run an oracle check or a model x harness sweep
 tb run ./benchmarks/systems-hard/authority-fencing-v2 --oracle
 tb run @systems-hard --matrix "agent=opencode,codex;model=openai/gpt-6.3-astra,~deepseek/deepseek-flash-latest" -k 3 -j 8
+
+# Compare two models of that sweep; exit 3 only if B regressed beyond noise
+tb diff <run-id> <run-id> --a model=openai/gpt-6.3-astra --b model=~deepseek/deepseek-flash-latest --fail-on-regression
 
 # Inspect runs in the terminal or desktop cockpit
 tb tui

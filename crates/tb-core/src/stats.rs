@@ -226,12 +226,62 @@ pub fn paired_bootstrap_diff_with_level(
     }
 }
 
+/// Whether B differs from A beyond resampling noise, for a metric where higher is better.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Verdict {
+    Improved,
+    Regressed,
+    #[default]
+    Inconclusive,
+}
+
+impl Verdict {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Improved => "improved",
+            Self::Regressed => "regressed",
+            Self::Inconclusive => "inconclusive",
+        }
+    }
+}
+
+impl PairedBootstrap {
+    /// Whether the difference is real at `confidence`, the level the interval was computed at.
+    ///
+    /// Both tests must agree: the percentile interval excludes zero and the sign-flip
+    /// p-value is below `1 - confidence`. One task is never evidence.
+    pub fn significant(&self, confidence: f64) -> bool {
+        self.n_pairs >= 2
+            && (self.ci95.low > 0.0 || self.ci95.high < 0.0)
+            && self.p_value < 1.0 - confidence
+    }
+
+    /// [`Verdict`] for a metric where higher is better, such as pass rate.
+    pub fn verdict(&self, confidence: f64) -> Verdict {
+        if !self.significant(confidence) {
+            Verdict::Inconclusive
+        } else if self.delta > 0.0 {
+            Verdict::Improved
+        } else {
+            Verdict::Regressed
+        }
+    }
+}
+
 /// Linearly interpolated quantile of a non-empty sorted slice.
 fn quantile(sorted: &[f64], q: f64) -> f64 {
     let position = q * (sorted.len() - 1) as f64;
     let low = sorted[position.floor() as usize];
     let high = sorted[position.ceil() as usize];
     low + (high - low) * position.fract()
+}
+
+/// Interval level used when a caller does not choose one.
+pub const DEFAULT_CONFIDENCE: f64 = 0.95;
+
+fn default_confidence() -> f64 {
+    DEFAULT_CONFIDENCE
 }
 
 /// Candidate for [`pareto_frontier`]. Higher accuracy is better; lower cost and
@@ -378,8 +428,14 @@ pub struct RunDiff {
     /// Tasks scored in only one run. They do not affect any other field.
     pub only_in_a: Vec<String>,
     pub only_in_b: Vec<String>,
-    /// Paired comparison of per-task pass rates.
+    /// Paired comparison of per-task pass rates, with its interval at `confidence`.
     pub pass_rate: PairedBootstrap,
+    /// Level of `pass_rate.ci95`, e.g. `0.95`.
+    #[serde(default = "default_confidence")]
+    pub confidence: f64,
+    /// `pass_rate` judged at `confidence`; see [`PairedBootstrap::verdict`].
+    #[serde(default)]
+    pub verdict: Verdict,
     /// Mean change in per-task average cost and wall time.
     pub cost_delta_usd: f64,
     pub wall_delta_ms: f64,
@@ -392,6 +448,17 @@ impl RunDiff {
     /// unfinished ones are ignored. For matrix runs, filter each side to one
     /// model/harness/mod cell first, otherwise cells are averaged together.
     pub fn compute(a: &[TrialRecord], b: &[TrialRecord], n_resamples: usize, seed: u64) -> Self {
+        Self::compute_at(a, b, n_resamples, seed, DEFAULT_CONFIDENCE)
+    }
+
+    /// Like [`RunDiff::compute`], with the pass-rate interval and verdict at `confidence`.
+    pub fn compute_at(
+        a: &[TrialRecord],
+        b: &[TrialRecord],
+        n_resamples: usize,
+        seed: u64,
+        confidence: f64,
+    ) -> Self {
         let outcomes_a = task_outcomes(a);
         let mut outcomes_b = task_outcomes(b);
         let mut diff = Self::default();
@@ -428,7 +495,9 @@ impl RunDiff {
             .iter()
             .map(|task| (task.a.pass_rate(), task.b.pass_rate()))
             .collect();
-        diff.pass_rate = paired_bootstrap_diff(&pairs, n_resamples, seed);
+        diff.pass_rate = paired_bootstrap_diff_with_level(&pairs, n_resamples, seed, confidence);
+        diff.confidence = confidence;
+        diff.verdict = diff.pass_rate.verdict(confidence);
         // Stable sort: task ids stay alphabetical within each flip kind.
         diff.tasks.sort_by_key(|task| task.flip);
         diff
@@ -1159,5 +1228,62 @@ mod tests {
             serde_json::from_str::<Vec<FailureCluster>>(&json).unwrap(),
             clusters
         );
+    }
+
+    #[test]
+    fn verdict_needs_two_tasks_and_both_tests() {
+        let shift: Vec<(f64, f64)> = (0..30).map(|_| (1.0, 0.0)).collect();
+        let down = paired_bootstrap_diff(&shift, 2000, 1);
+        assert!(down.significant(0.95));
+        assert_eq!(down.verdict(0.95), Verdict::Regressed);
+        let up: Vec<(f64, f64)> = shift.iter().map(|&(a, b)| (b, a)).collect();
+        assert_eq!(
+            paired_bootstrap_diff(&up, 2000, 1).verdict(0.95),
+            Verdict::Improved
+        );
+
+        // One task: the interval excludes zero, but it is not evidence.
+        let single = paired_bootstrap_diff(&[(1.0, 0.0)], 2000, 1);
+        assert!(single.ci95.high < 0.0);
+        assert_eq!(single.verdict(0.95), Verdict::Inconclusive);
+
+        // Three unanimous tasks: the interval is [-1, -1], but p = 0.25 fails at 95%.
+        let three = paired_bootstrap_diff(&[(1.0, 0.0); 3], 2000, 1);
+        assert!(three.ci95.high < 0.0 && three.p_value > 0.05);
+        assert_eq!(three.verdict(0.95), Verdict::Inconclusive);
+        assert_eq!(three.verdict(0.5), Verdict::Regressed);
+    }
+
+    #[test]
+    fn run_diff_judges_pass_rate_at_its_level() {
+        use TrialStatus::{Failed, Passed};
+        let tasks: Vec<String> = (0..12).map(|i| format!("t{i:02}")).collect();
+        let a: Vec<_> = tasks.iter().map(|t| trial(t, 0, Passed)).collect();
+        let b: Vec<_> = tasks
+            .iter()
+            .enumerate()
+            .map(|(i, t)| trial(t, 0, if i < 9 { Failed } else { Passed }))
+            .collect();
+        let diff = RunDiff::compute(&a, &b, 2000, 1);
+        assert_eq!((diff.confidence, diff.verdict), (0.95, Verdict::Regressed));
+        assert_close(diff.pass_rate.delta, -0.75);
+
+        let strict = RunDiff::compute_at(&a, &b, 2000, 1, 0.99);
+        assert_eq!(strict.confidence, 0.99);
+        assert!(strict.pass_rate.ci95.low <= diff.pass_rate.ci95.low);
+        assert!(strict.pass_rate.ci95.high >= diff.pass_rate.ci95.high);
+
+        let same = RunDiff::compute(&a, &a, 2000, 1);
+        assert_eq!(same.verdict, Verdict::Inconclusive);
+    }
+
+    #[test]
+    fn run_diff_without_a_verdict_reads_as_95_percent_inconclusive() {
+        let mut json = serde_json::to_value(RunDiff::compute(&[], &[], 10, 1)).unwrap();
+        let fields = json.as_object_mut().unwrap();
+        fields.remove("confidence");
+        fields.remove("verdict");
+        let old: RunDiff = serde_json::from_value(json).unwrap();
+        assert_eq!((old.confidence, old.verdict), (0.95, Verdict::Inconclusive));
     }
 }

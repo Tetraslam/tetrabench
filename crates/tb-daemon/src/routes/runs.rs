@@ -11,9 +11,9 @@ use axum::{
     http::StatusCode,
 };
 use tb_core::{
-    CancelRunResponse, CreateRunRequest, CreateRunResponse, DiffQuery, DiffResponse,
-    FailuresResponse, MatrixQuery, MatrixResponse, ResumeRunResponse, RunDetail, RunDiff,
-    RunLayout, RunRecord, RunSummary, RunsQuery, TrialRecord, TrialsQuery,
+    CancelRunResponse, CreateRunRequest, CreateRunResponse, DEFAULT_CONFIDENCE, DiffQuery,
+    DiffResponse, FailuresResponse, MatrixQuery, MatrixResponse, ResumeRunResponse, RunDetail,
+    RunDiff, RunLayout, RunRecord, RunSummary, RunsQuery, TrialRecord, TrialsQuery,
 };
 
 const MAX_RUNS: usize = 5000;
@@ -103,17 +103,24 @@ pub async fn trials(
 
 pub async fn diff(
     State(state): State<AppState>,
-    Params(DiffQuery { a, b }): Params<DiffQuery>,
+    Params(DiffQuery { a, b, confidence }): Params<DiffQuery>,
 ) -> ApiResult<Json<DiffResponse>> {
+    let confidence = confidence.unwrap_or(DEFAULT_CONFIDENCE);
+    if !(0.5..=0.999).contains(&confidence) {
+        return Err(ApiError::bad_request(
+            "`confidence` takes a level from 0.5 to 0.999",
+        ));
+    }
     let diff = blocking(move || {
         let all = TrialsQuery::default();
         let (_, a) = load(&state, &a, &all)?;
         let (_, b) = load(&state, &b, &all)?;
-        Ok(RunDiff::compute(
+        Ok(RunDiff::compute_at(
             &a,
             &b,
             BOOTSTRAP_RESAMPLES,
             BOOTSTRAP_SEED,
+            confidence,
         ))
     });
     Ok(Json(diff.await?))

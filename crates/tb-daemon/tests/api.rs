@@ -695,3 +695,47 @@ fn startup_recovers_a_run_without_a_database() -> Result<()> {
     assert_eq!(layout.read_record()?, trial);
     Ok(())
 }
+
+#[tokio::test]
+async fn diff_reports_a_verdict_at_the_requested_level() -> Result<()> {
+    let f = Fixture::new().await?;
+    for (run_id, failing) in [("base", 0), ("worse", 9)] {
+        f.state.db.upsert_run(&RunRecord {
+            run_id: run_id.into(),
+            ..Default::default()
+        })?;
+        for task in 0..12 {
+            f.state.db.upsert_trial(&TrialRecord {
+                trial_id: format!("{run_id}-{task}"),
+                run_id: run_id.into(),
+                task_id: format!("task-{task:02}"),
+                status: if task < failing {
+                    TrialStatus::Failed
+                } else {
+                    TrialStatus::Passed
+                },
+                ..Default::default()
+            })?;
+        }
+    }
+    let down: DiffResponse = f.get("/diff?a=base&b=worse").await?;
+    assert_eq!((down.confidence, down.verdict), (0.95, Verdict::Regressed));
+    assert_eq!((down.regressions, down.pass_rate.n_pairs), (9, 12));
+    let up: DiffResponse = f.get("/diff?a=worse&b=base&confidence=0.99").await?;
+    assert_eq!((up.confidence, up.verdict), (0.99, Verdict::Improved));
+    let same: DiffResponse = f.get("/diff?a=base&b=base").await?;
+    assert_eq!(same.verdict, Verdict::Inconclusive);
+    for level in ["2", "0.1", "nan"] {
+        let response = f
+            .client
+            .get(format!("{}/diff?a=base&b=worse&confidence={level}", f.base))
+            .send()
+            .await?;
+        assert_eq!(
+            response.status(),
+            reqwest::StatusCode::BAD_REQUEST,
+            "{level}"
+        );
+    }
+    Ok(())
+}
