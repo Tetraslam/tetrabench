@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use rune::{Color, El, ScrollSpec, Tx, col, el, row, text};
 use rune_ui::{EmptyState, Paint, ScrubNumber, Segmented, icons, interact, ornament};
-use tb_core::{GateResult, RunDiff, TaskDiff, TaskFlip, TaskOutcome, TrialStatus};
+use tb_core::{GateResult, RunDiff, TaskDiff, TaskFlip, TaskOutcome, TrialStatus, Verdict};
 
 use super::Hint;
 use crate::app::{App, Press};
@@ -1067,12 +1067,12 @@ fn finding_copy(lab: &Lab) -> (String, &'static str) {
         Metric::Cost => format!("Paired cost/task  B − A  {delta}"),
         Metric::Wall => format!("Paired wall/attempt  B − A  {delta}"),
     };
-    let weight = if n < 2 {
-        "Too few tasks for inference"
-    } else if e.significant() {
-        "Statistically significant"
-    } else {
-        "Not statistically significant"
+    let weight = match (e.metric, e.verdict) {
+        _ if n < 2 => "Too few tasks for inference",
+        (Metric::Rate, Verdict::Regressed) => "B regressed beyond noise",
+        (Metric::Rate, Verdict::Improved) => "B improved beyond noise",
+        _ if e.significant() => "Statistically significant",
+        _ => "Not statistically significant",
     };
     (head, weight)
 }
@@ -2225,6 +2225,7 @@ mod tests {
         let reference = RunDiff::compute(&a.records(), &b.records(), 10_000, SEED);
         assert_eq!(initial.estimate.ci, reference.pass_rate.ci95);
         assert_eq!(initial.estimate.p, reference.pass_rate.p_value);
+        assert_eq!(initial.estimate.verdict, reference.verdict);
         s.diff.controls.samples.set(0.);
         let (a, b) = pair(&s).unwrap();
         let (left, right) = costs(a, b, &initial.diff);

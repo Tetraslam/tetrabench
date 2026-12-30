@@ -1,6 +1,6 @@
 //! Confidence intervals over paired tasks. The scale changes, never the sampling unit.
 use super::{Run, RunDiff, SEED, signed, signed_dur, signed_usd, task_cost};
-use tb_core::{Interval, paired_bootstrap_diff_with_level};
+use tb_core::{Interval, Verdict, paired_bootstrap_diff_with_level};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(super) enum Metric {
@@ -27,6 +27,9 @@ pub(super) struct Estimate {
     pub ci: Interval,
     pub level: usize,
     pub metric: Metric,
+    /// The shared rule `tb diff` and `/api/diff` apply, for a metric where higher is better.
+    pub verdict: Verdict,
+    significant: bool,
 }
 
 impl Estimate {
@@ -50,8 +53,11 @@ impl Estimate {
                 Metric::Wall => (t.a.mean_wall_ms, t.b.mean_wall_ms),
             })
             .collect();
-        let boot = paired_bootstrap_diff_with_level(&pairs, samples, SEED, level as f64 / 100.);
+        let confidence = level as f64 / 100.;
+        let boot = paired_bootstrap_diff_with_level(&pairs, samples, SEED, confidence);
         Self {
+            verdict: boot.verdict(confidence),
+            significant: boot.significant(confidence),
             delta: boot.delta,
             p: boot.p_value,
             ci: boot.ci95,
@@ -59,7 +65,8 @@ impl Estimate {
             metric,
         }
     }
+    /// Lower cost and wall time are better, so only their sign differs from `verdict`.
     pub fn significant(&self) -> bool {
-        (self.ci.low > 0. || self.ci.high < 0.) && self.p < (100 - self.level) as f64 / 100.
+        self.significant
     }
 }

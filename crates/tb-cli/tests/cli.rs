@@ -411,3 +411,111 @@ fn unix_socket_status_and_offline_override() {
     assert_eq!(status["health"]["version"], "socket");
     server.join().unwrap();
 }
+/// A finished run on disk: `tasks` maps each task to its attempt outcomes.
+fn write_run(root: &Path, id: &str, tasks: &[(&str, &[bool])]) {
+    use tb_core::{RunRecord, TrialRecord, TrialStatus};
+    let dir = root.join("runs").join(id);
+    let run = RunRecord {
+        run_id: id.into(),
+        ..Default::default()
+    };
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join("run.json"), serde_json::to_vec(&run).unwrap()).unwrap();
+    for (task, attempts) in tasks {
+        for (attempt, passed) in attempts.iter().enumerate() {
+            let trial = TrialRecord {
+                trial_id: format!("{task}-{attempt}"),
+                run_id: id.into(),
+                task_id: (*task).into(),
+                attempt: attempt as u32,
+                status: if *passed {
+                    TrialStatus::Passed
+                } else {
+                    TrialStatus::Failed
+                },
+                ..Default::default()
+            };
+            let trial_dir = dir.join("trials").join(&trial.trial_id);
+            fs::create_dir_all(&trial_dir).unwrap();
+            fs::write(
+                trial_dir.join("trial.json"),
+                serde_json::to_vec(&trial).unwrap(),
+            )
+            .unwrap();
+        }
+    }
+}
+#[test]
+fn diff_verdict_gates_regressions() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let names: Vec<String> = (0..12).map(|i| format!("task-{i:02}")).collect();
+    let all = |pass: &'static [bool]| names.iter().map(|n| (n.as_str(), pass)).collect();
+    let base: Vec<(&str, &[bool])> = all(&[true, true]);
+    // Nine tasks drop to one pass in two, the rest stay perfect.
+    let mut worse: Vec<(&str, &[bool])> = all(&[true, true]);
+    for row in &mut worse[..9] {
+        row.1 = &[true, false];
+    }
+    write_run(root, "base", &base);
+    write_run(root, "worse", &worse);
+
+    let down = json(tb(root).args(["--offline", "--json", "diff", "base", "worse"]));
+    assert_eq!(down["verdict"], "regressed", "{down}");
+    assert_eq!(down["confidence"], 0.95);
+    // Half of two attempts still counts as a pass, so no task flips; the rate still moved.
+    assert_eq!(down["regressions"], 0);
+    assert_eq!(down["pass_rate"]["n_pairs"], 12);
+
+    let gated = tb(root)
+        .args([
+            "--offline",
+            "--json",
+            "diff",
+            "base",
+            "worse",
+            "--fail-on-regression",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(gated.status.code(), Some(3), "{gated:?}");
+    let report: Value = serde_json::from_slice(&gated.stdout).unwrap();
+    assert_eq!(report["verdict"], "regressed");
+
+    let up = json(tb(root).args([
+        "--offline",
+        "--json",
+        "diff",
+        "worse",
+        "base",
+        "--fail-on-regression",
+        "--confidence",
+        "0.99",
+    ]));
+    assert_eq!(up["verdict"], "improved", "{up}");
+    assert_eq!(up["confidence"], 0.99);
+
+    let same = json(tb(root).args(["--offline", "--json", "diff", "base", "base"]));
+    assert_eq!(same["verdict"], "inconclusive");
+
+    let human = tb(root)
+        .args(["--offline", "diff", "base", "worse"])
+        .output()
+        .unwrap();
+    let text = String::from_utf8(human.stdout).unwrap();
+    assert!(human.status.success(), "{text}");
+    for part in [
+        "-37.5 points, 95% CI",
+        "verdict    regressed (interval and sign-flip test agree)",
+        "DELTA",
+        "-50.0 pts",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+
+    let wild = tb(root)
+        .args(["--offline", "diff", "base", "worse", "--confidence", "2"])
+        .output()
+        .unwrap();
+    assert_eq!(wild.status.code(), Some(2), "{wild:?}");
+}

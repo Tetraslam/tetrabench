@@ -35,6 +35,8 @@ tb resume <run-id>
 
 # Compare runs, cluster failures, inspect ATIF trajectories, search, and query SQL
 tb diff <run-a> <run-b>                 # task flip table, paired bootstrap p-value & 95% CI, cost/time deltas
+tb diff <run> <run> --a model=x --b model=y   # two models of one matrix run; verdict improved|regressed|inconclusive
+tb diff <base> <new> --fail-on-regression    # CI gate: exit 3 only when the paired CI and sign-flip test agree B regressed (--confidence 0.99)
 tb failures <run-id>                    # clustered failure modes by verifier gate & error signature
 tb trace <trial-id>                     # ATIF v1 steps, tool calls, observations, verifier gates (--diff, --logs agent|verifier)
 tb search "panic" --run <run-id>        # sub-5ms SQLite FTS5 across trajectories, logs, instructions, diffs

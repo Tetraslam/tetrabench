@@ -154,7 +154,7 @@ All UIs (`tb`, `tb tui`, `tb-app`, OpenCode plugin) speak this exact API (over l
 - `GET  /api/trials/{trial_id}/trajectory?offset=&limit=` — paginated/streaming ATIF steps
 - `GET  /api/trials/{trial_id}/diff` — unified workspace diff
 - `GET  /api/trials/{trial_id}/logs?stream=agent|verifier&tail=` — live or final logs
-- `GET  /api/diff?a={run_a}&b={run_b}` — task-by-task flip table, paired bootstrap p-value & CI, cost/time deltas
+- `GET  /api/diff?a={run_a}&b={run_b}&confidence=0.95` — task-by-task flip table, paired bootstrap p-value & CI at `confidence`, `verdict` (`improved`/`regressed`/`inconclusive`), cost/time deltas
 - `GET  /api/matrix?runs={id1,id2,...}` — cross-run leaderboard + Pareto frontier points
 - `GET  /api/failures/{run_id}` — clustered failure modes by verifier gate & error signature
 - `GET  /api/tasks?suite=&tag=&q=` — discovered tasks & suites

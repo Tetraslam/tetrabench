@@ -20,14 +20,16 @@ use std::{
 use tb_core::{
     AggregateStats, AtifStep, FailureCluster, LogStream, MatrixCell, MatrixResponse, ParetoPoint,
     RunDiff, RunRecord, RunStatus, RunSummary, RunsQuery, SearchHit, SearchQuery, SqlRequest,
-    SqlResponse, TaskFlip, TrialRecord, TrialStatus, cluster_failures, pareto_frontier, pass_at_k,
-    pass_pow_k, wilson_ci_95, write_trials_parquet,
+    SqlResponse, TaskFlip, TrialRecord, TrialStatus, Verdict, cluster_failures, pareto_frontier,
+    pass_at_k, pass_pow_k, wilson_ci_95, write_trials_parquet,
 };
 use urlencoding::encode;
 
 /// The same as the daemon, so `/api/diff` reports identical intervals.
 const RESAMPLES: usize = 10_000;
 const SEED: u64 = 0x7e72_abe2;
+/// `tb diff --fail-on-regression` status when B regressed. Errors exit 1 and usage 2.
+const REGRESSION_EXIT: i32 = 3;
 /// Lines shown per block of a trace before `--full` is needed.
 const PREVIEW_LINES: usize = 12;
 
@@ -78,7 +80,10 @@ pub enum Inspect {
         #[arg(long)]
         full: bool,
     },
-    /// Compare two runs task by task. Deltas are B minus A.
+    /// Compare two runs or models task by task. Deltas are B minus A.
+    ///
+    /// The verdict is improved or regressed only when the paired interval excludes zero
+    /// and the sign-flip test agrees; otherwise it is inconclusive.
     Diff {
         run_a: String,
         run_b: String,
@@ -88,6 +93,12 @@ pub enum Inspect {
         /// Use only part of run B.
         #[arg(long, value_name = "FILTER")]
         b: Option<Filter>,
+        /// Interval level for the pass-rate delta and verdict.
+        #[arg(long, default_value_t = tb_core::DEFAULT_CONFIDENCE, value_parser = confidence)]
+        confidence: f64,
+        /// Exit with status 3 when B regressed, for CI gates.
+        #[arg(long)]
+        fail_on_regression: bool,
     },
     /// Rank every model, harness and mod across runs and mark the Pareto frontier.
     Matrix {
@@ -223,7 +234,25 @@ pub async fn run(cmd: Inspect, ctx: &crate::Context) -> Result<Value> {
             };
             trace(ctx, &trial, view).await
         }
-        Inspect::Diff { run_a, run_b, a, b } => diff(ctx, [(run_a, a), (run_b, b)]).await,
+        Inspect::Diff {
+            run_a,
+            run_b,
+            a,
+            b,
+            confidence,
+            fail_on_regression,
+        } => {
+            let diff = diff(ctx, [(run_a, a), (run_b, b)], confidence).await?;
+            let value = serde_json::to_value(&diff)?;
+            if fail_on_regression && diff.verdict == Verdict::Regressed {
+                // A gate needs both the full document and a failing status.
+                if ctx.json {
+                    println!("{value}");
+                }
+                std::process::exit(REGRESSION_EXIT);
+            }
+            Ok(value)
+        }
         Inspect::Matrix { runs } => matrix(ctx, &runs).await,
         Inspect::Failures { run } => failures(ctx, &run).await,
         Inspect::Search { query, run, limit } => search(ctx, query.join(" "), run, limit).await,
@@ -618,7 +647,18 @@ fn show_step(step: &AtifStep, lines: usize) {
     }
 }
 
-async fn diff(ctx: &crate::Context, sides: [(String, Option<Filter>); 2]) -> Result<Value> {
+fn confidence(text: &str) -> Result<f64, String> {
+    match text.parse::<f64>() {
+        Ok(level) if (0.5..=0.999).contains(&level) => Ok(level),
+        _ => Err("expected a level from 0.5 to 0.999, e.g. 0.95".into()),
+    }
+}
+
+async fn diff(
+    ctx: &crate::Context,
+    sides: [(String, Option<Filter>); 2],
+    confidence: f64,
+) -> Result<RunDiff> {
     let mut picked = vec![];
     for (name, filter) in &sides {
         let run = source::find_run(ctx, name).await?;
@@ -640,11 +680,17 @@ async fn diff(ctx: &crate::Context, sides: [(String, Option<Filter>); 2]) -> Res
         }
         picked.push((run.id, trials));
     }
-    let diff = RunDiff::compute(&picked[0].1, &picked[1].1, RESAMPLES, SEED);
+    let diff = RunDiff::compute_at(&picked[0].1, &picked[1].1, RESAMPLES, SEED, confidence);
     if !ctx.json {
         show_diff(&diff, &picked[0].0, &picked[1].0);
     }
-    Ok(serde_json::to_value(diff)?)
+    Ok(diff)
+}
+
+/// A level as a percentage without float noise: `95`, `99.9`.
+fn level_percent(level: f64) -> String {
+    let text = format!("{:.1}", level * 100.0);
+    text.strip_suffix(".0").unwrap_or(&text).to_owned()
 }
 
 fn show_diff(diff: &RunDiff, a: &str, b: &str) {
@@ -654,12 +700,22 @@ fn show_diff(diff: &RunDiff, a: &str, b: &str) {
         say("\nno tasks were scored in both runs");
     } else {
         say(&format!(
-            "\n  pass rate  {:+.1} points, 95% CI [{:+.1}, {:+.1}], p={:.3}, {} tasks",
+            "\n  pass rate  {:+.1} points, {}% CI [{:+.1}, {:+.1}], p={:.3}, {} tasks",
             rate.delta * 100.0,
+            level_percent(diff.confidence),
             rate.ci95.low * 100.0,
             rate.ci95.high * 100.0,
             rate.p_value,
             rate.n_pairs
+        ));
+        let reason = match diff.verdict {
+            _ if rate.n_pairs < 2 => "one task is not evidence",
+            Verdict::Inconclusive => "within resampling noise",
+            Verdict::Improved | Verdict::Regressed => "interval and sign-flip test agree",
+        };
+        say(&format!(
+            "  verdict    {} ({reason})",
+            diff.verdict.as_str()
         ));
         let sign = |x: f64| if x < 0.0 { "-" } else { "+" };
         say(&format!(
@@ -689,6 +745,7 @@ fn show_diff(diff: &RunDiff, a: &str, b: &str) {
                 t.task_id.clone(),
                 format!("{}/{}", t.a.passes, t.a.trials),
                 format!("{}/{}", t.b.passes, t.b.trials),
+                points(t.b.pass_rate() - t.a.pass_rate()),
                 money(t.a.mean_cost_usd),
                 money(t.b.mean_cost_usd),
                 duration(t.a.mean_wall_ms as u64),
@@ -697,7 +754,9 @@ fn show_diff(diff: &RunDiff, a: &str, b: &str) {
         });
         let title = format!("{title} ({count})");
         crate::table(
-            &[&title, "A", "B", "COST A", "COST B", "TIME A", "TIME B"],
+            &[
+                &title, "A", "B", "DELTA", "COST A", "COST B", "TIME A", "TIME B",
+            ],
             rows.collect(),
         );
     }
@@ -705,6 +764,15 @@ fn show_diff(diff: &RunDiff, a: &str, b: &str) {
         if !tasks.is_empty() {
             say(&format!("\nonly in {side}: {}", tasks.join(", ")));
         }
+    }
+}
+
+/// A pass-rate delta in percentage points; unchanged rates stay blank.
+fn points(delta: f64) -> String {
+    if delta.abs() < 5e-4 {
+        String::new()
+    } else {
+        format!("{:+.1} pts", delta * 100.0)
     }
 }
 
